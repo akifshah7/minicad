@@ -192,12 +192,12 @@ mod tests {
             },
             // the arched opening: a 60 chord rising 20 has radius 32.5
             line(p(90.0, -50.0), p(150.0, -50.0)),
-            Entity::Arc {
-                center: p(120.0, -62.5),
-                radius: 32.5,
-                start: p(120.0, -62.5).angle_to(p(150.0, -50.0)),
-                end: p(120.0, -62.5).angle_to(p(90.0, -50.0)),
-            },
+            Entity::arc(
+                p(120.0, -62.5),
+                32.5,
+                p(120.0, -62.5).angle_to(p(150.0, -50.0)),
+                p(120.0, -62.5).angle_to(p(90.0, -50.0)),
+            ),
             Entity::straight(vec![p(-70.0, -30.0), p(-55.0, -30.0), p(-55.0, 30.0), p(-70.0, 20.0)], true),
             circle(p(165.0, 55.0), 4.0),
             circle(p(-65.0, 55.0), 4.0),
@@ -213,9 +213,9 @@ mod tests {
             app.drawing.entities[8].sides(),
             [
                 line(p(90.0, 17.0), p(150.0, 17.0)),
-                Entity::Arc { center: p(150.0, 25.0), radius: 8.0, start: 270.0, end: 90.0 },
+                Entity::arc(p(150.0, 25.0), 8.0, 270.0, 90.0),
                 line(p(150.0, 33.0), p(90.0, 33.0)),
-                Entity::Arc { center: p(90.0, 25.0), radius: 8.0, start: 90.0, end: 270.0 },
+                Entity::arc(p(90.0, 25.0), 8.0, 90.0, 270.0),
             ]
         );
         // zoom extents shows the whole plate
@@ -269,7 +269,7 @@ mod tests {
         // from the end of the base; about 80,40 from the end of that; from the end of the arc to
         // the end of the left side
         assert_eq!(e[2], line(p(100.0, 0.0), p(100.0, 40.0)));
-        assert_eq!(e[3], Entity::Arc { center: p(80.0, 40.0), radius: 20.0, start: 0.0, end: 90.0 });
+        assert_eq!(e[3], Entity::arc(p(80.0, 40.0), 20.0, 0.0, 90.0));
         assert_eq!(e[4], line(p(80.0, 60.0), p(0.0, 60.0)));
         // about the centre of the arc
         let hole = p(80.0, 40.0);
@@ -407,7 +407,9 @@ mod tests {
         match entity {
             Entity::Line { a, b } => Entity::Line { a: at(*a), b: at(*b) },
             Entity::Circle { center, radius } => Entity::Circle { center: at(*center), radius: *radius },
-            Entity::Arc { center, radius, start, end } => Entity::Arc { center: at(*center), radius: *radius, start: *start, end: *end },
+            Entity::Arc { center, radius, start, end, from, to } => {
+                Entity::Arc { center: at(*center), radius: *radius, start: *start, end: *end, from: at(*from), to: at(*to) }
+            }
             Entity::Polyline { verts, closed } => {
                 Entity::Polyline { verts: verts.iter().map(|v| Vertex { p: at(v.p), bulge: v.bulge }).collect(), closed: *closed }
             }
@@ -490,5 +492,742 @@ mod tests {
         );
         assert_eq!(app.marked(), [5, 6]);
         assert_eq!(app.commands.prompt(), "Command:");
+    }
+
+    fn line(x0: f64, y0: f64, x1: f64, y1: f64) -> Entity {
+        Entity::Line { a: Point::new(x0, y0), b: Point::new(x1, y1) }
+    }
+
+    /// The two ends of an arc.
+    fn arc_ends(e: &Entity) -> (Point, Point) {
+        let Entity::Arc { from, to, .. } = e else { panic!("{e:?} is no arc") };
+        (*from, *to)
+    }
+
+    /// The same script after three different views.
+    fn at_three_zooms(script: &str) -> Vec<App> {
+        ["", "zoom 0.01", "zoom 250"]
+            .iter()
+            .map(|view| {
+                let mut app = App::new(1280, 800, 2);
+                play(&mut app, view);
+                play(&mut app, script);
+                assert_eq!(errors(&app), [""; 0], "after {view:?}");
+                app
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_trim_example_cuts_at_the_points_worked_out_by_hand_at_any_zoom() {
+        let runs = at_three_zooms(include_str!("../examples/trim.cmd"));
+        let e = &runs[0].drawing.entities;
+        assert_eq!(e.len(), 7);
+        // 1. the circle about 0,0 cut by the upright at x = 30, and the upright by what is left
+        assert!(matches!(e[0], Entity::Arc { center, radius, .. } if center == Point::new(0.0, 0.0) && radius == 50.0));
+        assert_eq!(arc_ends(&e[0]), (Point::new(30.0, 40.0), Point::new(30.0, -40.0)));
+        assert_eq!(e[1], line(30.0, -40.0, 30.0, 40.0));
+        // 2. the sloping line in two pieces that end on the circle about 150,0, and the circle
+        // between those ends
+        assert_eq!(e[3], line(90.0, -70.0, 120.0, -40.0));
+        assert_eq!(e[4], line(190.0, 30.0, 220.0, 60.0));
+        assert_eq!(arc_ends(&e[2]), (Point::new(190.0, 30.0), Point::new(120.0, -40.0)));
+        // 3. the line and the half circle about 300,0, both ending on the one point they share
+        assert_eq!(e[6], line(370.0, 10.0, 330.0, 40.0));
+        assert_eq!(arc_ends(&e[5]), (Point::new(350.0, 0.0), Point::new(330.0, 40.0)));
+        // said as it went: the places are the meeting points in full, and the one arc end that
+        // an angle cannot put on its point says how far off it is
+        let said: Vec<&str> = runs[0].commands.log.iter().map(|l| l.text.as_str()).filter(|t| t.contains("trimmed")).collect();
+        assert_eq!(
+            said,
+            [
+                "Object 1 (circle) trimmed between 30,-40 and 30,40; it is now an arc.",
+                "Object 2 (line) trimmed at 30,40.",
+                "Object 2 (line) trimmed at 30,-40.",
+                "Object 4 (line) trimmed between 120,-40 and 190,30; the piece beyond is object 5.",
+                "Object 3 (circle) trimmed between 120,-40 and 190,30; it is now an arc.",
+                "Object 7 (line) trimmed at 330,40.",
+                "Object 6 (arc) trimmed at 330,40.",
+            ]
+        );
+        // list went through all seven
+        let numbers: Vec<String> = listed(&runs[0]).iter().map(|l| l.split(':').next().unwrap().to_string()).collect();
+        assert_eq!(numbers, (1..=7).map(|i| format!("object {i} of 7")).collect::<Vec<_>>());
+        assert!(listed(&runs[0])[1].starts_with("object 2 of 7: line from 30,-40 to 30,40 "));
+        assert!(listed(&runs[0])[2].ends_with("from 190,30 to 120,-40"));
+        for other in &runs[1..] {
+            assert_eq!(other.drawing.entities, runs[0].drawing.entities);
+            assert_eq!(listed(other), listed(&runs[0]));
+        }
+    }
+
+    #[test]
+    fn the_extend_example_stops_each_end_at_the_first_boundary_at_any_zoom() {
+        let runs = at_three_zooms(include_str!("../examples/extend.cmd"));
+        let e = &runs[0].drawing.entities;
+        assert_eq!(e.len(), 5);
+        // the line through the circle from its first crossing on to its second; the level line
+        // to the top of the circle; the boundaries untouched
+        assert_eq!(e[0], Entity::Circle { center: Point::new(0.0, 0.0), radius: 50.0 });
+        assert_eq!(e[1], line(-70.0, -60.0, 30.0, 40.0));
+        assert_eq!(e[2], line(-90.0, 50.0, 0.0, 50.0));
+        assert_eq!(e[4], line(180.0, -70.0, 180.0, 70.0));
+        // the quarter circle, each end on the crossing it came to first
+        assert_eq!(arc_ends(&e[3]), (Point::new(180.0, 40.0), Point::new(180.0, -40.0)));
+        let said: Vec<&str> = runs[0].commands.log.iter().map(|l| l.text.as_str()).filter(|t| t.contains("extended")).collect();
+        assert_eq!(
+            said,
+            [
+                "Object 2 (line) extended to -40,-30.",
+                "Object 2 (line) extended to 30,40.",
+                "Object 3 (line) extended to 0,50.",
+                "Object 4 (arc) extended to 180,40.",
+                "Object 4 (arc) extended to 180,-40.",
+            ]
+        );
+        assert_eq!(listed(&runs[0]).len(), 3);
+        for other in &runs[1..] {
+            assert_eq!(other.drawing.entities, runs[0].drawing.entities);
+            assert_eq!(listed(other), listed(&runs[0]));
+        }
+    }
+
+    #[test]
+    fn the_refused_example_says_why_six_times_and_leaves_the_drawing_alone() {
+        let mut app = App::new(1280, 800, 2);
+        let script = include_str!("../examples/trim-refused.cmd");
+        // up to the first list ends: the drawing before anything is asked of it
+        let asked = script.find("select 50,0").unwrap();
+        play(&mut app, &script[..asked]);
+        let before = app.drawing.entities.clone();
+        let listed_before = listed(&app);
+        assert_eq!((before.len(), listed_before.len()), (6, 6));
+        play(&mut app, &script[asked..]);
+        assert_eq!(
+            errors(&app),
+            [
+                "Object 2 (line) carried on from its end at -70,60 never meets a boundary. Nothing changed.",
+                "Object 3 (line) carried on from its end at -70,-60 never meets a boundary. Nothing changed.",
+                "Object 4 (arc) carried on round from its end at 150,50 meets no boundary before it is back at its other end. Nothing changed.",
+                "Object 1 (circle) has no end to carry on. Nothing changed.",
+                "Object 1 (circle) meets the boundaries at one point only, 0,-50; a piece of a circle lies between two. Nothing changed.",
+                "Object 2 (line) is not crossed by a boundary between its ends, so there is no piece to cut off. Nothing changed.",
+            ]
+        );
+        assert_eq!(app.drawing.entities, before);
+        // and list prints the same six lines twice over
+        assert_eq!(listed(&app), [listed_before.clone(), listed_before].concat());
+    }
+
+    #[test]
+    fn the_trim_clicks_example_opens_a_crossroads_with_the_mouse() {
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, include_str!("../examples/trim-clicks.cmd"));
+        assert_eq!(errors(&app), [""; 0]);
+        let e = &app.drawing.entities;
+        assert_eq!(e.len(), 12);
+        // each road line in two pieces, either side of the crossing
+        let roads = [
+            line(-70.0, 20.0, -20.0, 20.0),
+            line(-70.0, -20.0, -20.0, -20.0),
+            line(-20.0, -70.0, -20.0, -20.0),
+            line(20.0, -70.0, 20.0, -20.0),
+        ];
+        let beyond = [line(20.0, 20.0, 70.0, 20.0), line(20.0, -20.0, 70.0, -20.0), line(-20.0, 20.0, -20.0, 70.0), line(20.0, 20.0, 20.0, 70.0)];
+        assert_eq!(e[..4], roads);
+        assert_eq!(e[5..9], beyond);
+        // the circle in three arcs, each from the edge of one road to the edge of the next; the
+        // one across the road to the south is still whole
+        let far = 3200f64.sqrt();
+        let at = Point::new;
+        assert_eq!(arc_ends(&e[4]), (at(far, 20.0), at(20.0, far)));
+        assert_eq!(arc_ends(&e[9]), (at(-far, -20.0), at(far, -20.0)));
+        assert_eq!(arc_ends(&e[10]), (at(-20.0, far), at(-far, 20.0)));
+        // the stop line, carried on both ways to the edges of the road
+        assert_eq!(e[11], line(30.0, -20.0, 30.0, 20.0));
+        // the boundaries are the eight pieces of road, and the script stops with trim asking and
+        // the mouse over the piece of the circle that crosses the road to the south
+        assert_eq!(app.commands.selection(), [0, 1, 2, 3, 5, 6, 7, 8]);
+        assert_eq!(app.commands.prompt(), "trim - click the piece to cut off (or type a point on it; Enter ends):");
+        let (piece, added) = app.piece().expect("a piece under the mouse");
+        assert!(!added);
+        assert_eq!(arc_ends(&piece), (at(-20.0, -far), at(20.0, -far)));
+    }
+
+    #[test]
+    fn the_offset_example_makes_the_copies_worked_out_by_hand_at_any_zoom() {
+        let runs = at_three_zooms(include_str!("../examples/offset.cmd"));
+        let e = &runs[0].drawing.entities;
+        let at = Point::new;
+        assert_eq!(e.len(), 21);
+        // 1. the 3-4-5 line 5 to each side, and through -6,8
+        assert_eq!(e[1..4], [line(-3.0, 4.0, 37.0, 34.0), line(3.0, -4.0, 43.0, 26.0), line(-6.0, 8.0, 34.0, 38.0)]);
+        // 2. the circle 5 inside, 5 outside, and through 103,24
+        let radii: Vec<f64> = e[5..8].iter().map(|c| if let Entity::Circle { radius, .. } = c { *radius } else { f64::NAN }).collect();
+        assert_eq!(radii, [20.0, 30.0, 5.0]);
+        // 3. the arc 10 outside and 25 inside: the same angles, the ends on the same lines from the centre
+        let Entity::Arc { start, end, .. } = e[8] else { panic!("{:?}", e[8]) };
+        assert_eq!(e[9], Entity::Arc { center: at(200.0, 0.0), radius: 60.0, start, end, from: at(236.0, 48.0), to: at(152.0, 36.0) });
+        assert_eq!(e[10], Entity::Arc { center: at(200.0, 0.0), radius: 25.0, start, end, from: at(215.0, 20.0), to: at(180.0, 15.0) });
+        // 4. the slot 2 outside and 3 inside: half circles still
+        let v = |x: f64, y: f64, bulge: f64| Vertex { p: at(x, y), bulge };
+        assert_eq!(e[12], Entity::Polyline { verts: vec![v(90.0, -82.0, 0.0), v(150.0, -82.0, 1.0), v(150.0, -62.0, 0.0), v(90.0, -62.0, 1.0)], closed: true });
+        assert_eq!(e[13], Entity::Polyline { verts: vec![v(90.0, -77.0, 0.0), v(150.0, -77.0, 1.0), v(150.0, -67.0, 0.0), v(90.0, -67.0, 1.0)], closed: true });
+        // 5. the plate: 6 inside, 15 inside where its short side has closed up, 6 outside, and through 50,-212
+        let plate = |corners: &[(f64, f64)]| Entity::straight(corners.iter().map(|&(x, y)| at(x, y)).collect(), true);
+        assert_eq!(e[15], plate(&[(6.0, -194.0), (90.0, -194.0), (94.0, -191.0), (94.0, -146.0), (6.0, -146.0)]));
+        assert_eq!(e[16], plate(&[(15.0, -185.0), (85.0, -185.0), (85.0, -155.0), (15.0, -155.0)]));
+        assert_eq!(e[17], plate(&[(-6.0, -206.0), (94.0, -206.0), (106.0, -197.0), (106.0, -134.0), (-6.0, -134.0)]));
+        assert_eq!(e[18], plate(&[(-12.0, -212.0), (96.0, -212.0), (112.0, -200.0), (112.0, -128.0), (-12.0, -128.0)]));
+        let said: Vec<&str> = runs[0].commands.log.iter().map(|l| l.text.as_str()).filter(|t| t.starts_with("Object ")).collect();
+        // 6. the bitten plate 6 outside: a quarter circle of radius 6 about each corner of the bite
+        let Entity::Polyline { verts, closed: true } = &e[20] else { panic!("{:?}", e[20]) };
+        let places: Vec<Point> = verts.iter().map(|v| v.p).collect();
+        let want = [(-6.0, -306.0), (40.0, -306.0), (46.0, -300.0), (54.0, -300.0), (60.0, -306.0), (106.0, -306.0), (106.0, -234.0), (-6.0, -234.0)];
+        assert_eq!(places, want.map(|(x, y)| at(x, y)));
+        let quarter = 2f64.sqrt() - 1.0;
+        assert!((verts[1].bulge - quarter).abs() < 1e-15 && verts[2].bulge == -1.0 && (verts[3].bulge - quarter).abs() < 1e-15, "{verts:?}");
+        assert_eq!(said.len(), 15);
+        assert_eq!(said[2], "Object 1 (line) offset through -6,8, 10 from it: the new line is object 4.");
+        assert_eq!(said[11], "Object 15 (polyline) offset by 15: the new polyline is object 17. Side 2 closed up at that distance and is left out.");
+        assert!(said[14].ends_with("2 corners are rounded: the sides either side of them, carried on, no longer meet."), "{}", said[14]);
+        // list went through all fifteen copies
+        let numbers: Vec<String> = listed(&runs[0]).iter().map(|l| l.split(' ').nth(1).unwrap().to_string()).collect();
+        assert_eq!(numbers, ["2", "3", "4", "6", "7", "8", "10", "11", "13", "14", "16", "17", "18", "19", "21"]);
+        for other in &runs[1..] {
+            assert_eq!(other.drawing.entities, runs[0].drawing.entities);
+            assert_eq!(listed(other), listed(&runs[0]));
+        }
+    }
+
+    #[test]
+    fn the_offset_refused_example_says_why_six_times_and_leaves_the_drawing_alone() {
+        let mut app = App::new(1280, 800, 2);
+        let script = include_str!("../examples/offset-refused.cmd");
+        // up to the first list ends: the drawing before anything is asked of it
+        let asked = script.find("offset 8").unwrap();
+        play(&mut app, &script[..asked]);
+        let before = app.drawing.entities.clone();
+        let listed_before = listed(&app);
+        assert_eq!((before.len(), listed_before.len()), (5, 5));
+        play(&mut app, &script[asked..]);
+        assert_eq!(
+            errors(&app),
+            [
+                "Object 1 (circle) has a radius of 5 and cannot be offset inward by 8: nothing would be left of it. Nothing changed.",
+                "Object 2 (arc) has a radius of 5 and cannot be offset inward by 8: nothing would be left of it. Nothing changed.",
+                "Object 3 (polyline) offset by 30 to that side leaves nothing: every side of it has closed up by then. Nothing changed.",
+                "Object 4 (polyline) cannot be offset by 3 to that side: near 60,-79 the copy would pass closer than that to another part of the outline, which pinches shut or doubles back there. Nothing changed.",
+                "Object 5 (line) passes through that point, 220,15, so it names no side of it; give a point to one side. Nothing changed.",
+                "Object 1 (circle) has its center at that point, 0,0, and nothing round a center goes through it. Nothing changed.",
+            ]
+        );
+        assert_eq!(app.drawing.entities, before);
+        // and list prints the same five objects twice over
+        assert_eq!(listed(&app), [listed_before.clone(), listed_before].concat());
+    }
+
+    #[test]
+    fn the_offset_clicks_example_puts_a_border_round_each_shape_with_the_mouse() {
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, include_str!("../examples/offset-clicks.cmd"));
+        assert_eq!(errors(&app), [""; 0]);
+        let e = &app.drawing.entities;
+        let at = Point::new;
+        assert_eq!(e.len(), 8);
+        // inside the plate, outside the hole, outside the slot
+        assert_eq!(e[3], Entity::straight(vec![at(-95.0, -45.0), at(95.0, -45.0), at(95.0, 45.0), at(-95.0, 45.0)], true));
+        assert_eq!(e[4], Entity::Circle { center: at(-50.0, 0.0), radius: 25.0 });
+        let v = |x: f64, y: f64, bulge: f64| Vertex { p: at(x, y), bulge };
+        assert_eq!(e[5], Entity::Polyline { verts: vec![v(20.0, -15.0, 0.0), v(60.0, -15.0, 1.0), v(60.0, 15.0, 0.0), v(20.0, 15.0, 1.0)], closed: true });
+        // the centre line: the copy of the line above the plate through the centre of the hole,
+        // which the click on the hole's outline gave by a snap
+        assert_eq!(e[7], line(-100.0, 0.0, 100.0, 0.0));
+        assert!(app.commands.log.iter().any(|l| l.text == "offset - point the copy goes through: cen -50,0"));
+        // the script stops with offset asking for a side, the slot picked and the mouse inside
+        // it: the slot is marked, and the copy a click would make, 5 inside it, is shown
+        assert_eq!(app.commands.prompt(), "offset - click the side to put the copy on (or type a point on that side):");
+        assert_eq!(app.marked(), [2]);
+        let aim = app.aim().expect("the mouse is over the drawing");
+        let inside = Entity::Polyline { verts: vec![v(20.0, -5.0, 0.0), v(60.0, -5.0, 1.0), v(60.0, 5.0, 0.0), v(20.0, 5.0, 1.0)], closed: true };
+        assert_eq!(app.commands.carried(aim.point, &app.drawing), [inside]);
+    }
+
+    /// The arc about a centre from one point of it counterclockwise to another.
+    fn arc(center: (f64, f64), radius: f64, from: (f64, f64), to: (f64, f64)) -> Entity {
+        let (center, from, to) = (Point::new(center.0, center.1), Point::new(from.0, from.1), Point::new(to.0, to.1));
+        Entity::Arc { center, radius, start: center.angle_to(from), end: center.angle_to(to), from, to }
+    }
+
+    #[test]
+    fn the_fillet_example_touches_at_the_points_worked_out_by_hand_at_any_zoom() {
+        let runs = at_three_zooms(include_str!("../examples/fillet.cmd"));
+        let e = &runs[0].drawing.entities;
+        assert_eq!(e.len(), 24);
+        // 1. the square corner at 100,0, radius 10
+        assert_eq!(e[..3], [line(0.0, 0.0, 90.0, 0.0), line(100.0, 10.0, 100.0, 60.0), arc((90.0, 10.0), 10.0, (90.0, 0.0), (100.0, 10.0))]);
+        // 2. the 3-4-5 corner at 0,100 that neither line reached, radius 5
+        assert_eq!(e[3..6], [line(10.0, 100.0, 100.0, 100.0), line(6.0, 108.0, 60.0, 180.0), arc((10.0, 105.0), 5.0, (6.0, 108.0), (10.0, 100.0))]);
+        // 3. outside the quarter circle and above the line, radius 15
+        assert_eq!(e[6], arc((200.0, 0.0), 50.0, (230.0, 40.0), (200.0, 50.0)));
+        assert_eq!(e[7..9], [line(239.0, 37.0, 280.0, 37.0), arc((239.0, 52.0), 15.0, (230.0, 40.0), (239.0, 37.0))]);
+        // 4. inside the quarter circle and below the line, radius 10
+        assert_eq!(e[9], arc((200.0, -100.0), 50.0, (250.0, -100.0), (230.0, -60.0)));
+        assert_eq!(e[10..12], [line(190.0, -58.0, 224.0, -58.0), arc((224.0, -68.0), 10.0, (230.0, -60.0), (224.0, -58.0))]);
+        // 5. outside two arcs, radius 65
+        assert_eq!(e[12], arc((517.0, 156.0), 130.0, (439.0, 52.0), (517.0, 26.0)));
+        assert_eq!(e[13], arc((350.0, 120.0), 65.0, (350.0, 55.0), (375.0, 60.0)));
+        assert_eq!(e[14], arc((400.0, 0.0), 65.0, (439.0, 52.0), (375.0, 60.0)));
+        // 6. radius 0: both carried on to 80,-140
+        assert_eq!(e[15..17], [line(0.0, -200.0, 80.0, -140.0), line(100.0, -200.0, 80.0, -140.0)]);
+        // 7. the plate: two corners rounded at 10, one cut off by 5 and 3, one from 10 up at 30 degrees
+        let Entity::Polyline { verts, closed: true } = &e[17] else { panic!("{:?}", e[17]) };
+        let places: Vec<(f64, f64)> = verts.iter().map(|v| (v.p.x, v.p.y)).collect();
+        let reach = 200.0 + 10.0 * (0.5 / 0.75f64.sqrt());
+        assert_eq!(places, [(200.0, -250.0), (reach, -260.0), (290.0, -260.0), (300.0, -250.0), (300.0, -210.0), (290.0, -200.0), (205.0, -200.0), (200.0, -203.0)]);
+        assert!((reach - (200.0 + 10.0 * 30f64.to_radians().tan())).abs() < 1e-13);
+        let bulges: Vec<f64> = verts.iter().map(|v| v.bulge).collect();
+        assert_eq!(bulges, [0.0, 0.0, 0.41421356237309503, 0.0, 0.41421356237309503, 0.0, 0.0, 0.0]);
+        // 8. chamfered 5 and 3; 9. from 12 along at 45 degrees, with the pieces beyond the crossing gone
+        assert_eq!(e[18..21], [line(0.0, -300.0, 95.0, -300.0), line(100.0, -297.0, 100.0, -240.0), line(95.0, -300.0, 100.0, -297.0)]);
+        assert_eq!(e[21..], [line(330.0, -300.0, 388.0, -300.0), line(400.0, -288.0, 400.0, -240.0), line(388.0, -300.0, 400.0, -288.0)]);
+        let said: Vec<&str> = runs[0].commands.log.iter().map(|l| l.text.as_str()).filter(|t| t.starts_with("Object")).collect();
+        assert_eq!(said.len(), 12);
+        assert_eq!(
+            said[2],
+            "Objects 8 (line) and 7 (arc) filleted with a radius of 15: they now end at 239,37 and 230,40, and the arc between those points, about 239,52, is object 9."
+        );
+        assert_eq!(said[5], "Objects 16 (line) and 17 (line) now end in a sharp corner at 80,-140.");
+        // list went through every object, the plate once
+        let numbers: Vec<String> = listed(&runs[0]).iter().map(|l| l.split(' ').nth(1).unwrap().to_string()).collect();
+        assert_eq!(numbers, (1..=24).map(|n| n.to_string()).collect::<Vec<_>>());
+        for other in &runs[1..] {
+            assert_eq!(other.drawing.entities, runs[0].drawing.entities);
+            assert_eq!(listed(other), listed(&runs[0]));
+        }
+    }
+
+    #[test]
+    fn the_fillet_refused_example_says_why_ten_times_and_leaves_the_drawing_alone() {
+        let mut app = App::new(1280, 800, 2);
+        let script = include_str!("../examples/fillet-refused.cmd");
+        // up to the first list ends: the drawing before anything is asked of it
+        let asked = script.find("fillet 80").unwrap();
+        play(&mut app, &script[..asked]);
+        let before = app.drawing.entities.clone();
+        let listed_before = listed(&app);
+        assert_eq!((before.len(), listed_before.len()), (10, 10));
+        play(&mut app, &script[asked..]);
+        assert_eq!(
+            errors(&app),
+            [
+                "Objects 1 (line) and 2 (line) are parallel: carried on they never meet, so there is no corner to round. Nothing changed.",
+                "Objects 3 (line) and 4 (line) cannot be filleted with a radius of 80: the arc would touch object 4 (line) 80 from the corner at 300,0, and it ends 60 from there. Nothing changed.",
+                "Sides 1 and 2 of object 10 (polyline) cannot be filleted with a radius of 80: the arc would touch side 2 80 from the corner at 400,-130, and it ends 60 from there. Nothing changed.",
+                "Objects 6 (line) and 5 (arc) meet at 0,-50 running along each other, not at an angle: there is no corner there to round. Nothing changed.",
+                "Objects 7 (line) and 5 (arc) cannot be filleted with a radius of 5: no arc that size fits in the corner between them. Nothing changed.",
+                "Object 8 (circle) has no end to cut back or carry on: fillet works on lines, arcs and the corners of polylines. Nothing changed.",
+                "Sides 1 and 3 of object 10 (polyline) do not share a corner: point at two sides that follow each other. Nothing changed.",
+                "Objects 3 (line) and 4 (line) cannot be chamfered by 5 and 70: the cut would reach object 4 (line) 70 from the corner at 300,0, and it ends 60 from there. Nothing changed.",
+                "Object 5 (arc) is not straight: chamfer cuts the corner between two lines, or two straight sides of a polyline. Nothing changed.",
+                "Objects 3 (line) and 4 (line) cannot be chamfered by 10 at 90 degrees: a cut that leaves object 3 (line) at that angle never reaches object 4 (line). Nothing changed.",
+            ]
+        );
+        assert_eq!(app.drawing.entities, before);
+        // and list prints the same ten objects twice over
+        assert_eq!(listed(&app), [listed_before.clone(), listed_before].concat());
+    }
+
+    #[test]
+    fn the_fillet_clicks_example_rounds_and_cuts_corners_with_the_mouse() {
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, include_str!("../examples/fillet-clicks.cmd"));
+        assert_eq!(errors(&app), [""; 0]);
+        let e = &app.drawing.entities;
+        assert_eq!(e.len(), 4);
+        // the plate: its right-hand corners rounded at 15, its top left cut off 10 along and 20 down
+        let quarter = 0.41421356237309503;
+        let v = |x: f64, y: f64, bulge: f64| Vertex { p: Point::new(x, y), bulge };
+        let verts = vec![
+            v(-100.0, -50.0, 0.0),
+            v(85.0, -50.0, quarter),
+            v(100.0, -35.0, 0.0),
+            v(100.0, 35.0, quarter),
+            v(85.0, 50.0, 0.0),
+            v(-90.0, 50.0, 0.0),
+            v(-100.0, 30.0, 0.0),
+        ];
+        assert_eq!(e[0], Entity::Polyline { verts, closed: true });
+        // the cross: the right of one line and the top of the other, and the arc between them
+        assert_eq!(e[1..], [line(10.0, 0.0, 40.0, 0.0), line(0.0, 10.0, 0.0, 30.0), arc((10.0, 10.0), 10.0, (0.0, 10.0), (10.0, 0.0))]);
+        // the script stops with fillet asking for the second side, the left side of the plate
+        // pointed at and the mouse over its bottom side: the plate is marked, and the arc a
+        // click would put in that corner is shown
+        assert_eq!(app.commands.prompt(), "fillet - click the second, on the piece to keep (or type a point on it):");
+        assert_eq!(app.marked(), [0]);
+        assert_eq!(app.piece(), Some((arc((-85.0, -35.0), 15.0, (-100.0, -35.0), (-85.0, -50.0)), true)));
+    }
+
+    fn outline(corners: &[(f64, f64, f64)], closed: bool) -> Entity {
+        Entity::Polyline { verts: corners.iter().map(|&(x, y, bulge)| Vertex { p: Point::new(x, y), bulge }).collect(), closed }
+    }
+
+    /// The numbers of the objects `list` printed, in the order it printed them.
+    fn numbers_listed(app: &App) -> Vec<usize> {
+        listed(app).iter().map(|l| l.split(' ').nth(1).unwrap().parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn the_break_example_ends_its_pieces_on_the_points_worked_out_by_hand_at_any_zoom() {
+        let runs = at_three_zooms(include_str!("../examples/break.cmd"));
+        let e = &runs[0].drawing.entities;
+        assert_eq!(e.len(), 15);
+        // 1. the level line at 40,0
+        assert_eq!((&e[0], &e[9]), (&line(0.0, 0.0, 40.0, 0.0), &line(40.0, 0.0, 100.0, 0.0)));
+        // 2. the sloping line with the piece from 15,40 to 45,80 gone
+        assert_eq!((&e[1], &e[10]), (&line(0.0, 20.0, 15.0, 40.0), &line(45.0, 80.0, 60.0, 100.0)));
+        // 3. at the crossing with the level line, which is left alone
+        assert_eq!((&e[2], &e[11]), (&line(120.0, 0.0, 150.0, 40.0), &line(150.0, 40.0, 180.0, 80.0)));
+        assert_eq!(e[3], line(110.0, 40.0, 190.0, 40.0));
+        // 4. at the point of the line nearest 135,-59.5
+        assert_eq!((&e[4], &e[12]), (&line(120.0, -80.0, 135.24, -59.68), &line(135.24, -59.68, 150.0, -40.0)));
+        // 5. the quarter circle at 340,30
+        assert_eq!(e[5], arc((300.0, 0.0), 50.0, (350.0, 0.0), (340.0, 30.0)));
+        assert_eq!(e[13], arc((300.0, 0.0), 50.0, (340.0, 30.0), (300.0, 50.0)));
+        // 6. the half circle with the piece from 340,-70 to 270,-60 gone
+        assert_eq!(e[6], arc((300.0, -100.0), 50.0, (350.0, -100.0), (340.0, -70.0)));
+        assert_eq!(e[14], arc((300.0, -100.0), 50.0, (270.0, -60.0), (250.0, -100.0)));
+        // 7 and 8. the circles: what is left runs counterclockwise from the second point to the first
+        assert_eq!(e[7], arc((450.0, 0.0), 50.0, (450.0, 50.0), (500.0, 0.0)));
+        assert_eq!(e[8], arc((450.0, -120.0), 50.0, (500.0, -120.0), (450.0, -70.0)));
+        // every object is listed before, and its pieces after
+        assert_eq!(numbers_listed(&runs[0]), [1, 1, 10, 2, 2, 11, 3, 3, 12, 5, 5, 13, 6, 6, 14, 7, 7, 15, 8, 8, 9, 9]);
+        let said: Vec<&str> = runs[0].commands.log.iter().map(|l| l.text.as_str()).filter(|t| t.starts_with("Object")).collect();
+        assert_eq!(said.len(), 8);
+        assert_eq!(said[2], "Object 3 (line) broken at 150,40: it now runs from 120,0 to 150,40, and the piece beyond, from 150,40 to 180,80, is object 12.");
+        for other in &runs[1..] {
+            assert_eq!(other.drawing.entities, runs[0].drawing.entities);
+            assert_eq!(listed(other), listed(&runs[0]));
+        }
+    }
+
+    #[test]
+    fn the_break_refused_example_says_why_eight_times_and_leaves_the_drawing_alone() {
+        let mut app = App::new(1280, 800, 2);
+        let script = include_str!("../examples/break-refused.cmd");
+        // up to the first list ends: the drawing before anything is asked of it
+        let asked = script.find("# refused").unwrap();
+        play(&mut app, &script[..asked]);
+        let before = app.drawing.entities.clone();
+        let listed_before = listed(&app);
+        assert_eq!((before.len(), listed_before.len()), (4, 4));
+        play(&mut app, &script[asked..]);
+        assert_eq!(
+            errors(&app),
+            [
+                "100,0 is an end of object 1 (line), and a break there cuts nothing off. Nothing changed.",
+                "The point of object 1 (line) nearest 120,5 is its end at 100,0, and a break there cuts nothing off. Nothing changed.",
+                "Those two points take in the whole of object 1 (line), from end to end; delete takes an object out whole. Nothing changed.",
+                "Object 3 (circle) cannot be broken at one point: it would still be the whole circle. Give a second point, and the piece counterclockwise from the first to the second is taken out. Nothing changed.",
+                "Both points are at 250,0 on object 3 (circle); the piece of a circle that is taken out lies between two different points. Nothing changed.",
+                "200,0 is the center of object 3 (circle), as near one point of it as another; give a point on it. Nothing changed.",
+                "Object 4 (polyline) cannot be broken: break cuts lines, arcs and circles. Explode it first, then break the side. Nothing changed.",
+                "The point of object 2 (arc) nearest -40,130 is its end at 0,150, and a break there cuts nothing off. Nothing changed.",
+            ]
+        );
+        assert_eq!(app.drawing.entities, before);
+        // and list prints the same four objects twice over
+        assert_eq!(listed(&app), [listed_before.clone(), listed_before].concat());
+    }
+
+    #[test]
+    fn the_join_example_makes_one_object_of_each_set_of_pieces_at_any_zoom() {
+        let runs = at_three_zooms(include_str!("../examples/join.cmd"));
+        let quarter = 0.41421356237309503;
+        assert_eq!(
+            runs[0].drawing.entities,
+            [
+                // 1. one line, the way the first of the two ran
+                line(0.0, 0.0, 100.0, 0.0),
+                // 2. a corner
+                outline(&[(0.0, 30.0, 0.0), (60.0, 30.0, 0.0), (60.0, 70.0, 0.0)], false),
+                // 3. the plate, from the first of its five pieces on round
+                outline(&[(250.0, 10.0, 0.0), (250.0, 60.0, 0.0), (150.0, 60.0, 0.0), (150.0, 0.0, 0.0), (240.0, 0.0, quarter)], true),
+                // 4. one arc
+                arc((350.0, 0.0), 50.0, (400.0, 0.0), (350.0, 50.0)),
+                // 5. the slot
+                outline(&[(0.0, -100.0, 0.0), (80.0, -100.0, 1.0), (80.0, -70.0, 0.0), (0.0, -70.0, 1.0)], true),
+                // 6. the polyline with the half circle on its end, travelled clockwise
+                outline(&[(200.0, -100.0, 0.0), (250.0, -100.0, 0.0), (250.0, -70.0, -1.0), (250.0, -40.0, 0.0)], false),
+                // 7. the sloping line, broken and joined again
+                line(320.0, -100.0, 350.0, -60.0),
+            ]
+        );
+        // every piece is listed before, and what they made after
+        assert_eq!(numbers_listed(&runs[0]), [1, 2, 1, 2, 3, 2, 3, 4, 5, 6, 7, 3, 4, 5, 4, 5, 6, 7, 8, 5, 6, 7, 6, 7, 7, 8, 7]);
+        let said: Vec<&str> = runs[0].commands.log.iter().map(|l| l.text.as_str()).filter(|t| t.contains(" joined into ")).collect();
+        assert_eq!(
+            said,
+            [
+                "Objects 1 and 2 joined into one line from 0,0 to 100,0: it is object 1 of 17.",
+                "Objects 2 and 3 joined into one open polyline of 2 sides: it is object 2 of 16.",
+                "Objects 3, 4, 5, 6 and 7 joined into one closed polyline of 5 sides: it is object 3 of 12.",
+                "Objects 4 and 5 joined into one arc from 400,0 round to 350,50, about 350,0: it is object 4 of 11.",
+                "Objects 5, 6, 7 and 8 joined into one closed polyline of 4 sides: it is object 5 of 8.",
+                "Objects 6 and 7 joined into one open polyline of 3 sides: it is object 6 of 7.",
+                "Objects 7 and 8 joined into one line from 320,-100 to 350,-60: it is object 7 of 7.",
+            ]
+        );
+        for other in &runs[1..] {
+            assert_eq!(other.drawing.entities, runs[0].drawing.entities);
+            assert_eq!(listed(other), listed(&runs[0]));
+        }
+    }
+
+    #[test]
+    fn the_join_refused_example_says_why_eleven_times_and_leaves_the_drawing_alone() {
+        let mut app = App::new(1280, 800, 2);
+        let script = include_str!("../examples/join-refused.cmd");
+        let asked = script.find("# refused").unwrap();
+        play(&mut app, &script[..asked]);
+        let before = app.drawing.entities.clone();
+        let listed_before = listed(&app);
+        assert_eq!((before.len(), listed_before.len()), (23, 23));
+        play(&mut app, &script[asked..]);
+        assert_eq!(
+            errors(&app),
+            [
+                "Object 1 (line) ends at 100,0 and object 2 (line) at 100.001,0: those ends are 0.001 apart and do not touch. Ends are joined only where they are the same point. Nothing changed.",
+                "Object 3 (line) ends at 100,-40 and object 4 (line) at 100.00000000000001,-40: those ends are 0.0000000000000142 apart and do not touch. Ends are joined only where they are the same point. Nothing changed.",
+                "Object 5 (line) and object 6 (line) overlap: both run from 240,0 to 260,0. Pieces that lie over each other are not joined. Nothing changed.",
+                "Object 7 (line) and object 8 (line) overlap: both run from 250,-40 to 300,-40. Pieces that lie over each other are not joined. Nothing changed.",
+                "Object 9 (arc) and object 10 (arc) overlap: both run from 230,-60 to 200,-50. Pieces that lie over each other are not joined. Nothing changed.",
+                "Object 12 (line) ends at 450,0, which is on object 11 (line) but is not an end of it; objects are joined end to end. Break object 11 there first. Nothing changed.",
+                "3 ends meet at 450,-60, of objects 13, 14 and 15; a join takes two ends at a point, one arriving and one leaving. Nothing changed.",
+                "Object 16 (circle) has no end to join anything to. Nothing changed.",
+                "Object 18 (polyline) is closed, so it has no end to join anything to. Nothing changed.",
+                "Objects 20, 21 and 22 close up by themselves, which leaves no end for the others to join. Nothing changed.",
+                "Object 1 (line) is one piece already; explode takes polylines apart. Nothing changed.",
+            ]
+        );
+        assert_eq!(app.drawing.entities, before);
+        // and list prints the same twenty-three objects twice over
+        assert_eq!(listed(&app), [listed_before.clone(), listed_before].concat());
+    }
+
+    #[test]
+    fn the_explode_example_gives_each_side_back_between_the_same_vertices_at_any_zoom() {
+        let runs = at_three_zooms(include_str!("../examples/explode.cmd"));
+        let quarter = 0.41421356237309503;
+        assert_eq!(
+            runs[0].drawing.entities,
+            [
+                // 1. the rectangle: its first side in its place
+                line(0.0, 0.0, 100.0, 0.0),
+                // 2. the plate, exploded and joined again: as it was
+                outline(&[(150.0, 0.0, 0.0), (240.0, 0.0, quarter), (250.0, 10.0, 0.0), (250.0, 50.0, quarter), (240.0, 60.0, 0.0), (150.0, 60.0, 0.0)], true),
+                // 3. the slot and 4. the open polyline: their first sides in their places
+                line(0.0, -100.0, 80.0, -100.0),
+                line(150.0, -70.0, 200.0, -70.0),
+                // the other sides of the rectangle
+                line(100.0, 0.0, 100.0, 60.0),
+                line(100.0, 60.0, 0.0, 60.0),
+                line(0.0, 60.0, 0.0, 0.0),
+                // of the slot
+                arc((80.0, -85.0), 15.0, (80.0, -100.0), (80.0, -70.0)),
+                line(80.0, -70.0, 0.0, -70.0),
+                arc((0.0, -85.0), 15.0, (0.0, -70.0), (0.0, -100.0)),
+                // and of the open polyline, whose clockwise half circle is an arc between the same two ends
+                arc((200.0, -85.0), 15.0, (200.0, -100.0), (200.0, -70.0)),
+                line(200.0, -100.0, 150.0, -100.0),
+            ]
+        );
+        // the sides of the plate, as they were listed between its explode and its join
+        let all = listed(&runs[0]);
+        assert_eq!(
+            all[6..12],
+            [
+                "object 2 of 12: line from 150,0 to 240,0   length 90   angle 0\u{b0}   delta 90,0",
+                "object 8 of 12: arc   center 240,10   radius 10   start angle 270\u{b0}   end angle 0\u{b0}   counterclockwise through 90\u{b0}   length 15.707963268   from 240,0 to 250,10",
+                "object 9 of 12: line from 250,10 to 250,50   length 40   angle 90\u{b0}   delta 0,40",
+                "object 10 of 12: arc   center 240,50   radius 10   start angle 0\u{b0}   end angle 90\u{b0}   counterclockwise through 90\u{b0}   length 15.707963268   from 250,50 to 240,60",
+                "object 11 of 12: line from 240,60 to 150,60   length 90   angle 180\u{b0}   delta -90,0",
+                "object 12 of 12: line from 150,60 to 150,0   length 60   angle 270\u{b0}   delta 0,-60",
+            ]
+        );
+        // the plate lists the same before it was exploded and after it was joined again
+        let plate = |from: usize| -> Vec<String> {
+            let start = runs[0].commands.log.iter().enumerate().filter(|(_, l)| l.text.starts_with("object 2 of 7: polyline")).map(|(i, _)| i).nth(from).unwrap();
+            runs[0].commands.log[start..start + 8].iter().map(|l| l.text.clone()).collect()
+        };
+        assert_eq!(plate(0), plate(1));
+        assert!(plate(0)[7].starts_with("  total length"));
+        assert_eq!(numbers_listed(&runs[0]), [1, 1, 5, 6, 7, 2, 2, 8, 9, 10, 11, 12, 2, 3, 3, 8, 9, 10, 4, 4, 11, 12]);
+        for other in &runs[1..] {
+            assert_eq!(other.drawing.entities, runs[0].drawing.entities);
+            assert_eq!(listed(other), listed(&runs[0]));
+        }
+    }
+
+    #[test]
+    fn the_break_clicks_example_breaks_explodes_and_joins_with_the_mouse() {
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, include_str!("../examples/break-clicks.cmd"));
+        assert_eq!(errors(&app), [""; 0]);
+        // three sides of the plate as one polyline, the level line in two pieces that meet where
+        // the upright crosses it, and the fourth side on its own
+        assert_eq!(
+            app.drawing.entities,
+            [
+                outline(&[(-100.0, -50.0, 0.0), (100.0, -50.0, 0.0), (100.0, 50.0, 0.0), (-100.0, 50.0, 0.0)], false),
+                line(-70.0, 0.0, 0.0, 0.0),
+                line(0.0, -30.0, 0.0, 20.0),
+                Entity::Circle { center: Point::new(60.0, 20.0), radius: 20.0 },
+                line(0.0, 0.0, 50.0, 0.0),
+                line(-100.0, 50.0, -100.0, -50.0),
+            ]
+        );
+        assert!(app.commands.log.iter().any(|l| l.text == "break - the point to break it at: int 0,0"));
+        // the script stops with break asking for its second point on the circle, the first at
+        // its top and the mouse at its left: the piece a click would take out is the quarter
+        // counterclockwise from the one to the other, between the points of the circle nearest
+        // the two clicks
+        assert_eq!(app.commands.prompt(), "break - second point; the piece counterclockwise from the first to it is taken out:");
+        assert!(app.marked().is_empty());
+        let (piece, added) = app.piece().expect("a piece between the first point and the mouse");
+        assert!(!added);
+        let Entity::Arc { center, radius, from, to, .. } = piece else { panic!("{piece:?}") };
+        assert_eq!((center, radius), (Point::new(60.0, 20.0), 20.0));
+        assert!(from.dist(Point::new(60.0, 40.0)) < 0.2 && to.dist(Point::new(40.0, 20.0)) < 0.2, "{from:?} {to:?}");
+        assert!((center.dist(from) - 20.0).abs() < 1e-13 && (center.dist(to) - 20.0).abs() < 1e-13);
+    }
+
+    #[test]
+    fn the_array_example_puts_every_copy_where_it_was_worked_out_by_hand_at_any_zoom() {
+        let runs = at_three_zooms(include_str!("../examples/array.cmd"));
+        let e = &runs[0].drawing.entities;
+        assert_eq!(e.len(), 36);
+        let hole = |x: f64, y: f64, radius: f64| Entity::Circle { center: Point::new(x, y), radius };
+        // 1. six holes on a radius of 50 about 0,0: 25 times the root of 3 is
+        // 43.3012701892219323..., and the stored number nearest that lists as 43.30127018922193
+        let rise = 1875f64.sqrt();
+        assert_eq!(format!("{rise}"), "43.30127018922193");
+        assert_eq!(e[1], hole(50.0, 0.0, 5.0));
+        assert_eq!(e[7..12], [hole(25.0, rise, 5.0), hole(-25.0, rise, 5.0), hole(-50.0, 0.0, 5.0), hole(-25.0, -rise, 5.0), hole(25.0, -rise, 5.0)]);
+        // 2. eight holes about 200.1,50.2 from the top, clockwise: 25 times the root of 2 is
+        // 35.35533905932737622..., so they are at 235.45533905932737622... and
+        // 164.74466094067262377... across, 85.55533905932737622... and 14.84466094067262377... up
+        assert_eq!(
+            e[12..19],
+            [
+                hole(235.45533905932737, 85.55533905932738, 4.0),
+                hole(250.1, 50.2, 4.0),
+                hole(235.45533905932737, 14.844660940672624, 4.0),
+                hole(200.1, 0.2, 4.0),
+                hole(164.74466094067262, 14.844660940672624, 4.0),
+                hole(150.1, 50.2, 4.0),
+                hole(164.74466094067262, 85.55533905932738, 4.0),
+            ]
+        );
+        // 3. three rows 12.7 apart and four columns 25.4 apart
+        let mut places = Vec::new();
+        for y in [-160.2, -147.5, -134.8] {
+            for x in [0.3, 25.7, 51.1, 76.5] {
+                places.push(hole(x, y, 3.0));
+            }
+        }
+        assert_eq!(e[4], places[0]);
+        assert_eq!(e[19..30], places[1..]);
+        // 4. four keys through 90 degrees, turned: the last stands upright above the centre
+        assert_eq!(e[32], outline(&[(202.0, -120.0, 0.0), (202.0, -100.0, 0.0), (198.0, -100.0, 0.0), (198.0, -120.0, 0.0)], true));
+        // the one at 30 degrees: 40 and 60 out along it, 2 to either side of it
+        let (half, root) = (0.5, 0.75f64.sqrt());
+        let Entity::Polyline { verts, closed: true } = &e[30] else { panic!("{:?}", e[30]) };
+        for (v, (along, side)) in verts.iter().zip([(40.0, -2.0), (60.0, -2.0), (60.0, 2.0), (40.0, 2.0)]) {
+            let want = Point::new(200.0 + along * root - side * half, -160.0 + along * half + side * root);
+            assert!(v.p.dist(want) < 1e-13, "{:?} for {want:?}", v.p);
+        }
+        // 5. four keys all the way round, not turned: each level, its middle carried round
+        let key = |x: f64, y: f64| outline(&[(x, y, 0.0), (x + 20.0, y, 0.0), (x + 20.0, y + 4.0, 0.0), (x, y + 4.0, 0.0)], true);
+        assert_eq!(e[6], key(400.0, -162.0));
+        assert_eq!(e[33..], [key(350.0, -112.0), key(300.0, -162.0), key(350.0, -212.0)]);
+        // every original is listed before, and it and its copies after
+        let mut numbers = vec![2, 2];
+        numbers.extend(8..=12);
+        numbers.extend([4, 4]);
+        numbers.extend(13..=19);
+        numbers.extend([5, 5]);
+        numbers.extend(20..=30);
+        numbers.extend([6, 6, 31, 32, 33, 7, 7, 34, 35, 36]);
+        assert_eq!(numbers_listed(&runs[0]), numbers);
+        let said: Vec<&str> = runs[0].commands.log.iter().map(|l| l.text.as_str()).filter(|t| t.starts_with("Arrayed")).collect();
+        assert_eq!(
+            said,
+            [
+                "Arrayed 1 object round 0,0, 6 in all through a full turn counterclockwise, 60° apart, each turned as it goes: the 5 copies are objects 8 to 12.",
+                "Arrayed 1 object round 200.1,50.2, 8 in all through a full turn clockwise, 45° apart, each turned as it goes: the 7 copies are objects 13 to 19.",
+                "Arrayed 1 object in 3 rows upwards, 12.7 apart, and 4 columns to the right, 25.4 apart: the 11 copies are objects 20 to 30.",
+                "Arrayed 1 object round 200,-160, 4 in all through 90° counterclockwise, 30° apart, each turned as it goes: the 3 copies are objects 31 to 33.",
+                "Arrayed 1 object round 360,-160, 4 in all through a full turn counterclockwise, 90° apart, not turned, carried by 410,-160: the 3 copies are objects 34 to 36.",
+            ]
+        );
+        for other in &runs[1..] {
+            assert_eq!(other.drawing.entities, runs[0].drawing.entities);
+            assert_eq!(listed(other), listed(&runs[0]));
+        }
+    }
+
+    #[test]
+    fn the_array_refused_example_says_why_ten_times_and_leaves_the_drawing_alone() {
+        let mut app = App::new(1280, 800, 2);
+        let script = include_str!("../examples/array-refused.cmd");
+        let asked = script.find("# the hole is what is arrayed").unwrap();
+        play(&mut app, &script[..asked]);
+        let before = app.drawing.entities.clone();
+        let listed_before = listed(&app);
+        assert_eq!((before.len(), listed_before.len()), (3, 3));
+        play(&mut app, &script[asked..]);
+        assert_eq!(
+            errors(&app),
+            [
+                "An array round a center needs 2 or more in all, counting the original; 1 would add nothing.",
+                "An array round a center needs 2 or more in all, counting the original; 0 would add nothing.",
+                "\"2.5\" is not a whole number, and objects are counted. Type one such as 4.",
+                "The angle to fill cannot be zero; the copies would lie on top of the originals.",
+                "The angle to fill cannot be more than 360 degrees, which is all the way round.",
+                "That point is the center itself, so carried round it no copy would move. Give another point of the objects. Nothing changed.",
+                "One row of one column is the objects as they are and would add nothing; give 2 columns or more.",
+                "The distance cannot be zero; the copies would lie on top of the originals.",
+                "40000 places of 1 object would add 39999 objects; the most one array may add is 10000.",
+                "Object 1 (circle) turned about 0,0 comes to lie exactly where it is, so a copy of it would be on top of it. Take it out of the selection first. Nothing changed.",
+            ]
+        );
+        assert_eq!(app.drawing.entities, before);
+        // and list prints the same three objects twice over
+        assert_eq!(listed(&app), [listed_before.clone(), listed_before].concat());
+    }
+
+    #[test]
+    fn the_array_clicks_example_takes_its_center_from_a_click_and_shows_the_copies_to_come() {
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, include_str!("../examples/array-clicks.cmd"));
+        assert_eq!(errors(&app), [""; 0]);
+        // the click near the middle of the flange gave its centre itself, so the six holes
+        // are on a radius of 45 about 0,0 to the last bit
+        assert!(app.commands.log.iter().any(|l| l.text == "array - center point to go round: cen 0,0"));
+        let rise = 45.0 * 0.75f64.sqrt();
+        let hole = |x: f64, y: f64| Entity::Circle { center: Point::new(x, y), radius: 5.0 };
+        assert_eq!(app.drawing.entities.len(), 8);
+        assert_eq!(app.drawing.entities[1], hole(45.0, 0.0));
+        assert_eq!(app.drawing.entities[3..], [hole(22.5, rise), hole(-22.5, rise), hole(-45.0, 0.0), hole(-22.5, -rise), hole(22.5, -rise)]);
+        // the script stops with the key selected and array asking for the point to carry it
+        // by, the mouse near its lower left corner: the three copies a click would make, each
+        // level, with that corner where a turn about 0,0 takes 20,-4
+        assert_eq!(app.commands.prompt(), "array - point of the objects that is carried round (Enter for the middle of them):");
+        assert_eq!(app.commands.selection(), [2]);
+        let aim = app.aim().expect("the mouse is over the drawing");
+        assert_eq!(aim.point, Point::new(20.0, -4.0));
+        let key = |x: f64, y: f64| outline(&[(x, y, 0.0), (x + 10.0, y, 0.0), (x + 10.0, y + 8.0, 0.0), (x, y + 8.0, 0.0)], true);
+        assert_eq!(app.commands.carried(aim.point, &app.drawing), [key(4.0, 20.0), key(-20.0, 4.0), key(-4.0, -20.0)]);
     }
 }

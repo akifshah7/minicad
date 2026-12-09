@@ -23,18 +23,40 @@
 //! `select` has chosen. `move`, `copy` and `delete` act on it, and ask for
 //! it first if there is none. It stays until Escape at the empty prompt,
 //! `select none`, or the objects are deleted.
+//!
+//! For `trim` and `extend` the selection is the boundaries, asked for in
+//! the same way; after that each object pointed at is cut back to them or
+//! carried on to them (`trim.rs`), until Enter.
+//!
+//! `fillet` and `chamfer` ask for a size and then, until Enter, for two
+//! objects at a time; the corner between them is rounded or cut off
+//! (`corner.rs`).
+//!
+//! `break` asks for an object and then for one point on it, or two
+//! (`split.rs`). `join` and `explode` act on the selection, as `delete`
+//! does (`join.rs`).
+//!
+//! `array` asks, for the selection, either for rows and columns and how
+//! far apart they are, or for a centre, how many in all and the angle they
+//! fill (`array.rs`).
 
+use crate::array;
 use crate::coords::{number, parse_point};
+use crate::corner::{self, Cut};
 use crate::drawing::{Drawing, Entity, Vertex};
+use crate::join;
 use crate::geom::{
     Bounds, Point, arc_by_radius, arc_through, circle_through, fmt_exact, fmt_num, fmt_point, fmt_point_exact, fmt_sig,
     heading_at_end,
-    tangent_bulge, through_bulge,
+    tangent_bulge, through_bulge, turns_left,
 };
 use crate::listing::describe;
+use crate::offset::{self, Reach};
 use crate::select;
 use crate::snap::{self, Mode, Modes, Snap};
+use crate::split;
 use crate::track::{self, Aim, By, Step};
+use crate::trim;
 use crate::view::View;
 
 /// Something a command asks the program around it to do.
@@ -71,6 +93,15 @@ enum Cmd {
     Move,
     Copy,
     Delete,
+    Trim,
+    Extend,
+    Offset,
+    Fillet,
+    Chamfer,
+    Break,
+    Join,
+    Explode,
+    Array,
     Osnap,
     Snap,
     Ortho,
@@ -107,6 +138,24 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("delete", Cmd::Delete),
     ("del", Cmd::Delete),
     ("erase", Cmd::Delete),
+    ("trim", Cmd::Trim),
+    ("tr", Cmd::Trim),
+    ("extend", Cmd::Extend),
+    ("ex", Cmd::Extend),
+    ("offset", Cmd::Offset),
+    ("o", Cmd::Offset),
+    ("fillet", Cmd::Fillet),
+    ("f", Cmd::Fillet),
+    ("chamfer", Cmd::Chamfer),
+    ("cha", Cmd::Chamfer),
+    ("break", Cmd::Break),
+    ("br", Cmd::Break),
+    ("join", Cmd::Join),
+    ("j", Cmd::Join),
+    ("explode", Cmd::Explode),
+    ("xp", Cmd::Explode),
+    ("array", Cmd::Array),
+    ("ar", Cmd::Array),
     ("osnap", Cmd::Osnap),
     ("os", Cmd::Osnap),
     ("snap", Cmd::Snap),
@@ -136,6 +185,67 @@ enum Edit {
     Move,
     Copy,
     Delete,
+    /// The selection is the boundaries; what is cut is pointed at after.
+    Trim,
+    Extend,
+    /// The selection becomes one object.
+    Join,
+    /// Each polyline of the selection becomes its sides.
+    Explode,
+    /// Copies of the selection in rows and columns, or round a centre.
+    Array,
+}
+
+/// What `array` has been told so far.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Arrayed {
+    /// Nothing yet: rows and columns, or round a centre?
+    Kind,
+    /// Rows and columns: how many rows, how many columns, then how far it
+    /// is from row to row (`up`; not asked for a single row) and from
+    /// column to column (not asked for a single column).
+    Grid { rows: Option<usize>, cols: Option<usize>, up: Option<f64> },
+    /// Round a centre: the centre, how many in all, the angle they fill,
+    /// and whether the copies are turned. `loose`: they are not, which
+    /// leaves the point that is carried round to ask for.
+    Round { center: Option<Point>, count: Option<usize>, fill: Option<f64>, loose: bool },
+}
+
+impl Arrayed {
+    /// Whether the next answer is a point of the drawing: the centre, or
+    /// the point carried round. Everything else is a number or a letter.
+    fn wants_point(self) -> bool {
+        matches!(self, Arrayed::Round { center: None, .. } | Arrayed::Round { loose: true, .. })
+    }
+}
+
+/// One object changed by trim, extend or break, kept so that `undo` can
+/// put it back while the command still runs.
+struct Fitted {
+    /// Its place in the drawing.
+    index: usize,
+    was: Entity,
+    /// It was cut in two: the piece beyond is the last object of the
+    /// drawing.
+    split: bool,
+}
+
+/// One corner made by fillet or chamfer, kept so that `undo` can take it
+/// back while the command still runs.
+struct Cornered {
+    /// The objects it changed, as they were, with their places.
+    was: Vec<(usize, Entity)>,
+    /// The arc or the line in the corner is the last object of the drawing.
+    added: bool,
+}
+
+/// What fillet or chamfer knows of the size of what goes in the corner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Size {
+    /// Still being asked for. `angle`: a chamfer by a distance and an
+    /// angle, not by two distances. `first`: the first of its two numbers.
+    Asked { angle: bool, first: Option<f64> },
+    Known(Cut),
 }
 
 enum Active {
@@ -174,6 +284,26 @@ enum Active {
     /// Move or copy of the selection: a base point, then the point that
     /// base point is to go to.
     Shift { copy: bool, base: Option<Point> },
+    /// Trim, or with `extend` extend: the selection is the boundaries, and
+    /// each object pointed at is cut back to them or carried on to them.
+    /// `done` holds what this run of the command has changed, oldest first.
+    Fit { extend: bool, done: Vec<Fitted> },
+    /// Offset: how far, then for each copy the object, by its place in the
+    /// drawing, and the side of it. `made` counts the copies this run of
+    /// the command has added, which are the last objects of the drawing.
+    Offset { how: Option<Reach>, picked: Option<usize>, made: usize },
+    /// Fillet, or with `chamfer` chamfer: the size, then two objects at a
+    /// time, each with the point it was pointed at with. `first` is the
+    /// first of the two once it is given. `done` holds the corners this
+    /// run of the command has made, oldest first.
+    Corner { chamfer: bool, size: Size, first: Option<(usize, Point)>, done: Vec<Cornered> },
+    /// Break: the object, by its place in the drawing (`round` if it is a
+    /// circle), then the point to break it at, then a second point or
+    /// Enter. `done` holds what this run of the command has broken, oldest
+    /// first.
+    Break { picked: Option<usize>, round: bool, first: Option<Point>, done: Vec<Fitted> },
+    /// Array: copies of the selection, once enough has been said.
+    Array(Arrayed),
     /// Chooses the object snaps that are always on. The first kind named
     /// starts the choice afresh; `named` says that has happened.
     Osnap { named: bool },
@@ -278,7 +408,10 @@ fn rectangle(a: Point, b: Point) -> Entity {
 }
 
 /// The arc about `center` that starts at `start` and runs counterclockwise
-/// to the direction of `toward`, or why there is no such arc.
+/// to the direction of `toward`, or why there is no such arc. It starts on
+/// `start` itself, and ends on `toward` itself when that is on its circle
+/// (to the rounding of numbers that size); otherwise where its radius and
+/// the direction of `toward` put the end.
 fn arc_about(center: Point, start: Point, toward: Point) -> Result<Entity, &'static str> {
     if toward == center {
         return Err("That point is the center, so it gives no direction for the end of the arc.");
@@ -287,7 +420,19 @@ fn arc_about(center: Point, start: Point, toward: Point) -> Result<Entity, &'sta
     if from == to {
         return Err("The end is in the same direction as the start. For a full circle use circle.");
     }
-    Ok(Entity::Arc { center, radius: center.dist(start), start: from, end: to })
+    let radius = center.dist(start);
+    let rounding = 4.0 * f64::EPSILON * (center.x.abs() + center.y.abs() + radius);
+    let end = if (center.dist(toward) - radius).abs() <= rounding { toward } else { center.polar(radius, to) };
+    Ok(Entity::Arc { center, radius, start: from, end: to, from: start, to: end })
+}
+
+/// The arc from `a` through `b` to `c`, which ends on `a` and `c`
+/// themselves; `None` when the three are in a line.
+fn arc_by_points(a: Point, b: Point, c: Point) -> Option<Entity> {
+    let (center, radius, start, end) = arc_through(a, b, c)?;
+    // Kept counterclockwise: picked clockwise, its ends are swapped.
+    let (from, to) = if turns_left(a, b, c) { (a, c) } else { (c, a) };
+    Some(Entity::Arc { center, radius, start, end, from, to })
 }
 
 /// The bulge of the side from the last vertex of `verts` to `to`, drawn the
@@ -317,10 +462,11 @@ fn side_shape(from: Point, to: Point, bulge: f64) -> Vec<Entity> {
     side.sides()
 }
 
-/// The arc from `start` to `end` with the given radius, or why not.
+/// The arc from `start` to `end` with the given radius, which ends on
+/// those two points themselves, or why not.
 fn arc_of_radius(start: Point, end: Point, radius: f64) -> Result<Entity, String> {
     arc_by_radius(start, end, radius)
-        .map(|(center, radius, start, end)| Entity::Arc { center, radius, start, end })
+        .map(|(center, radius, from, to)| Entity::Arc { center, radius, start: from, end: to, from: start, to: end })
         .ok_or_else(|| {
             let apart = start.dist(end);
             format!(
@@ -416,6 +562,16 @@ impl Commands {
                 (Some(Edit::Copy), true) => "copy - remove objects: click, drag, or type w, c, all, last, a (Enter when done):",
                 (Some(Edit::Delete), false) => "delete - select objects: click, drag, or type w, c, all, last, r (Enter deletes):",
                 (Some(Edit::Delete), true) => "delete - remove objects: click, drag, or type w, c, all, last, a (Enter deletes):",
+                (Some(Edit::Trim), false) => "trim - select boundaries: click, drag, or type w, c, all, last, r (Enter when done):",
+                (Some(Edit::Trim), true) => "trim - remove boundaries: click, drag, or type w, c, all, last, a (Enter when done):",
+                (Some(Edit::Extend), false) => "extend - select boundaries: click, drag, or type w, c, all, last, r (Enter when done):",
+                (Some(Edit::Extend), true) => "extend - remove boundaries: click, drag, or type w, c, all, last, a (Enter when done):",
+                (Some(Edit::Join), false) => "join - select objects: click, drag, or type w, c, all, last, r (Enter joins):",
+                (Some(Edit::Join), true) => "join - remove objects: click, drag, or type w, c, all, last, a (Enter joins):",
+                (Some(Edit::Explode), false) => "explode - select objects: click, drag, or type w, c, all, last, r (Enter explodes):",
+                (Some(Edit::Explode), true) => "explode - remove objects: click, drag, or type w, c, all, last, a (Enter explodes):",
+                (Some(Edit::Array), false) => "array - select objects: click, drag, or type w, c, all, last, r (Enter when done):",
+                (Some(Edit::Array), true) => "array - remove objects: click, drag, or type w, c, all, last, a (Enter when done):",
             },
             Active::SelectBox { crossing: false, first: None, .. } => "select window - first corner:",
             Active::SelectBox { crossing: false, first: Some(_), .. } => "select window - other corner:",
@@ -425,6 +581,55 @@ impl Commands {
             Active::Shift { copy: false, base: Some(_) } => "move - second point:",
             Active::Shift { copy: true, base: None } => "copy - base point:",
             Active::Shift { copy: true, base: Some(_) } => "copy - second point:",
+            Active::Fit { extend: false, done } if done.is_empty() => "trim - click the piece to cut off (or type a point on it; Enter ends):",
+            Active::Fit { extend: false, .. } => "trim - click the piece to cut off (or type a point on it, undo; Enter ends):",
+            Active::Fit { extend: true, done } if done.is_empty() => "extend - click near the end to carry on (or type a point near it; Enter ends):",
+            Active::Fit { extend: true, .. } => "extend - click near the end to carry on (or type a point near it, undo; Enter ends):",
+            Active::Offset { how: None, .. } => "offset - distance (or t for through a point):",
+            Active::Offset { picked: None, made: 0, .. } => "offset - click the object to offset (or type a point on it; Enter ends):",
+            Active::Offset { picked: None, .. } => "offset - click the object to offset (or type a point on it, undo; Enter ends):",
+            Active::Offset { how: Some(Reach::By(_)), .. } => "offset - click the side to put the copy on (or type a point on that side):",
+            Active::Offset { how: Some(Reach::Through), .. } => "offset - point the copy goes through:",
+            Active::Corner { chamfer: false, size: Size::Asked { .. }, .. } => "fillet - radius (0 for a sharp corner):",
+            Active::Corner { size: Size::Asked { angle: false, first: None }, .. } => "chamfer - first distance (or a for a distance and an angle):",
+            Active::Corner { size: Size::Asked { angle: false, first: Some(_) }, .. } => "chamfer - second distance:",
+            Active::Corner { size: Size::Asked { angle: true, first: None }, .. } => "chamfer - distance along the first line:",
+            Active::Corner { size: Size::Asked { angle: true, first: Some(_) }, .. } => "chamfer - angle of the cut from the first line, in degrees:",
+            Active::Corner { chamfer: false, first: None, done, .. } if done.is_empty() => {
+                "fillet - click the first line or arc, on the piece to keep (or type a point on it; Enter ends):"
+            }
+            Active::Corner { chamfer: false, first: None, .. } => {
+                "fillet - click the first line or arc, on the piece to keep (or type a point on it, undo; Enter ends):"
+            }
+            Active::Corner { chamfer: false, .. } => "fillet - click the second, on the piece to keep (or type a point on it):",
+            Active::Corner { chamfer: true, first: None, done, .. } if done.is_empty() => {
+                "chamfer - click the first line, on the piece to keep (or type a point on it; Enter ends):"
+            }
+            Active::Corner { chamfer: true, first: None, .. } => {
+                "chamfer - click the first line, on the piece to keep (or type a point on it, undo; Enter ends):"
+            }
+            Active::Corner { chamfer: true, .. } => "chamfer - click the second line, on the piece to keep (or type a point on it):",
+            Active::Break { picked: None, done, .. } if done.is_empty() => "break - click the object to break (or type a point on it; Enter ends):",
+            Active::Break { picked: None, .. } => "break - click the object to break (or type a point on it, undo; Enter ends):",
+            Active::Break { first: None, .. } => "break - the point to break it at:",
+            Active::Break { round: false, .. } => "break - second point, to take out the piece between (Enter breaks at the first point only):",
+            Active::Break { round: true, .. } => "break - second point; the piece counterclockwise from the first to it is taken out:",
+            Active::Array(Arrayed::Kind) => "array - r for rows and columns, or p for round a center:",
+            Active::Array(Arrayed::Grid { rows: None, .. }) => "array - number of rows, counting the one the objects are in:",
+            Active::Array(Arrayed::Grid { cols: None, .. }) => "array - number of columns, counting the one the objects are in:",
+            Active::Array(Arrayed::Grid { rows: Some(rows), up: None, .. }) if *rows > 1 => {
+                "array - distance from each row to the next one up (negative for down):"
+            }
+            Active::Array(Arrayed::Grid { .. }) => "array - distance from each column to the next one to the right (negative for left):",
+            Active::Array(Arrayed::Round { center: None, .. }) => "array - center point to go round:",
+            Active::Array(Arrayed::Round { count: None, .. }) => "array - how many in all, counting the original:",
+            Active::Array(Arrayed::Round { fill: None, .. }) => {
+                "array - angle to fill, in degrees counterclockwise (negative for clockwise; Enter for 360):"
+            }
+            Active::Array(Arrayed::Round { loose: false, .. }) => "array - turn the copies as they go round? y or n (Enter for y):",
+            Active::Array(Arrayed::Round { loose: true, .. }) => {
+                "array - point of the objects that is carried round (Enter for the middle of them):"
+            }
             Active::Osnap { .. } => "osnap - snaps to keep on (end mid cen int per tan nea), or all, none, on, off:",
             Active::GridSnap => "snap - on, off, grid for the grid as shown, or a spacing such as 5:",
             Active::Ortho => "ortho - on or off:",
@@ -454,6 +659,11 @@ impl Commands {
             Active::Idle
             | Active::List { .. }
             | Active::Select { .. }
+            | Active::Fit { .. }
+            | Active::Offset { .. }
+            | Active::Corner { .. }
+            | Active::Break { .. }
+            | Active::Array(_)
             | Active::Osnap { .. }
             | Active::GridSnap
             | Active::Ortho
@@ -466,7 +676,8 @@ impl Commands {
 
     /// Whether the running command is asking for a point of the drawing,
     /// which a snap can supply. `list` and `select` pick objects and `zoom`
-    /// looks around; none of them needs an exact point.
+    /// looks around; none of them needs an exact point. `break` does once
+    /// it has its object: the place to break it at.
     fn takes_snaps(&self) -> bool {
         matches!(
             self.active,
@@ -480,7 +691,9 @@ impl Commands {
                 | Active::ArcCenter { .. }
                 | Active::ArcRadius { .. }
                 | Active::Shift { .. }
-        )
+                | Active::Offset { how: Some(Reach::Through), picked: Some(_), .. }
+                | Active::Break { picked: Some(_), .. }
+        ) || matches!(self.active, Active::Array(asked) if asked.wants_point())
     }
 
     /// The snap a click with the mouse at `cursor` would use: the point it
@@ -493,6 +706,10 @@ impl Commands {
         let modes = match self.once {
             Some(Once::Only(mode)) => Modes::only(mode),
             Some(Once::Off) => return None,
+            // Pointing at a circle or an arc gives its centre when nothing
+            // nearer is in reach, and a centre is no place to break the
+            // circle at: for break, `cen` is used only when asked for.
+            None if self.osnap_on && matches!(self.active, Active::Break { .. }) => self.osnap.without(Mode::Center),
             None if self.osnap_on => self.osnap,
             None => return None,
         };
@@ -612,12 +829,26 @@ impl Commands {
 
     /// The objects to show marked, by their places in the drawing: while
     /// `list` is asking, the one it described last and the one a click at
-    /// the mouse would pick; while a click selects, the one it would select.
+    /// the mouse would pick; while a click selects, the one it would
+    /// select; while `offset` asks for an object, the one a click would
+    /// take, and after that the one taken; while `fillet` or `chamfer`
+    /// asks, the first of the two once it is given and the one a click
+    /// would take; while `break` asks for an object, the one a click would
+    /// take, and while it asks where to break it, the one taken.
     pub fn marked(&self, mouse: Option<Point>, drawing: &Drawing, view: &View) -> Vec<usize> {
         let under = || mouse.and_then(|m| drawing.pick(m, self.pick_px / view.scale));
         match &self.active {
             Active::List { shown } => shown.iter().copied().chain(under()).filter(|&i| i < drawing.entities.len()).collect(),
-            Active::Idle | Active::Select { .. } => under().into_iter().collect(),
+            Active::Idle | Active::Select { .. } | Active::Offset { how: Some(_), picked: None, .. } | Active::Break { picked: None, .. } => {
+                under().into_iter().collect()
+            }
+            Active::Offset { picked: Some(index), .. } | Active::Break { picked: Some(index), first: None, .. } => {
+                Some(*index).filter(|&i| i < drawing.entities.len()).into_iter().collect()
+            }
+            Active::Corner { size: Size::Known(_), first, .. } => {
+                let first = first.map(|(index, _)| index).filter(|&i| i < drawing.entities.len());
+                first.into_iter().chain(under().filter(|&i| Some(i) != first)).collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -752,6 +983,657 @@ impl Commands {
                 self.delete_selected(drawing);
                 Active::Idle
             }
+            Edit::Trim | Edit::Extend => {
+                self.info(format!("Boundaries: the {} selected.", objects(self.selection.len())));
+                Active::Fit { extend: edit == Edit::Extend, done: Vec::new() }
+            }
+            Edit::Join => {
+                self.join_selected(drawing);
+                Active::Idle
+            }
+            Edit::Explode => {
+                self.explode_selected(drawing);
+                Active::Idle
+            }
+            Edit::Array => {
+                self.info(format!("{} selected.", objects(self.selection.len())));
+                Active::Array(Arrayed::Kind)
+            }
+        }
+    }
+
+    /// The object at place `index` and what trim or extend, whichever is
+    /// asking, would make of it for a click or a typed point at `pick`.
+    fn fitting(&self, index: usize, pick: Point, drawing: &Drawing) -> Option<Result<trim::Change, trim::Why>> {
+        let Active::Fit { extend, .. } = self.active else { return None };
+        drawing.entities.get(index)?;
+        Some(if extend {
+            trim::extend(drawing, index, pick, &self.selection)
+        } else {
+            trim::trim(drawing, index, pick, &self.selection)
+        })
+    }
+
+    /// While trim or extend asks: the piece a click with the mouse at
+    /// `mouse` would cut off, or with `true` the piece it would add. While
+    /// fillet or chamfer asks for the second object: the arc or the line a
+    /// click would put in the corner, which is added too. While break asks
+    /// for its second point: the piece a click would take out, between the
+    /// first point and the point the click would give.
+    pub fn piece(&self, mouse: Point, drawing: &Drawing, view: &View) -> Option<(Entity, bool)> {
+        if let Active::Break { picked: Some(index), first: Some(first), .. } = self.active {
+            let second = self.aim_at(mouse, drawing, view).point;
+            return split::split(drawing.entities.get(index)?, first, Some(second)).ok()?.gone.map(|gone| (gone, false));
+        }
+        if let Active::Corner { size: Size::Known(cut), first: Some(first), .. } = self.active {
+            let index = drawing.pick(mouse, self.pick_px / view.scale)?;
+            drawing.entities.get(first.0)?;
+            return corner::fit(drawing, first, (index, mouse), cut).ok()?.piece.map(|piece| (piece, true));
+        }
+        let Active::Fit { extend, .. } = self.active else { return None };
+        let index = drawing.pick(mouse, self.pick_px / view.scale)?;
+        Some((self.fitting(index, mouse, drawing)?.ok()?.piece, extend))
+    }
+
+    /// Trims or extends the object at place `index`, pointed at with
+    /// `pick`, and says what was done, or refuses and says why. A piece
+    /// left beyond a gap goes to the end of the drawing, so that every
+    /// other object keeps its place; it is a boundary if the object was.
+    fn fit(&mut self, index: usize, pick: Point, drawing: &mut Drawing) -> bool {
+        self.tidy(drawing);
+        let Some(result) = self.fitting(index, pick, drawing) else { return false };
+        let what = format!("Object {} ({})", index + 1, select::kind(&drawing.entities[index]));
+        let change = match result {
+            Ok(change) => change,
+            Err(why) => return self.refuse(why.text(&what)),
+        };
+        let became_arc = matches!(drawing.entities[index], Entity::Circle { .. });
+        let was = std::mem::replace(&mut drawing.entities[index], change.kept);
+        let split = change.far.is_some();
+        if let Some(far) = change.far {
+            drawing.entities.push(far);
+            if self.selection.contains(&index) {
+                self.selection.push(drawing.entities.len() - 1);
+            }
+        }
+        let extend = match &mut self.active {
+            Active::Fit { extend, done } => {
+                done.push(Fitted { index, was, split });
+                *extend
+            }
+            _ => false,
+        };
+        let text = match (&change.at[..], extend) {
+            (&[at], true) => format!("{what} extended to {}", fmt_point_exact(at)),
+            (&[at], false) => format!("{what} trimmed at {}", fmt_point_exact(at)),
+            (&[from, to], _) => format!(
+                "{what} trimmed between {} and {}; {}",
+                fmt_point_exact(from),
+                fmt_point_exact(to),
+                if became_arc { "it is now an arc".to_string() } else { format!("the piece beyond is object {}", drawing.entities.len()) }
+            ),
+            _ => format!("{what} changed"),
+        };
+        self.info(text + ".");
+        true
+    }
+
+    /// `undo` in trim, extend and break: the object changed last is as it
+    /// was before, and a piece that was left beyond a gap or a break is
+    /// gone again.
+    fn fit_undo(&mut self, drawing: &mut Drawing) -> bool {
+        let (done, verb) = match &mut self.active {
+            Active::Fit { extend, done } => (done, if *extend { "extended" } else { "trimmed" }),
+            Active::Break { picked, first, done, .. } => {
+                (*picked, *first) = (None, None);
+                (done, "broken")
+            }
+            _ => return false,
+        };
+        let Some(last) = done.pop() else {
+            return self.refuse(format!("Nothing to undo: nothing has been {verb} since the command began."));
+        };
+        // Nothing else adds to the drawing while this command runs, so the
+        // piece beyond is still the last object.
+        let gone = last.split.then(|| drawing.entities.len());
+        if last.split {
+            drawing.entities.pop();
+        }
+        let what = format!("Object {} ({})", last.index + 1, select::kind(&last.was));
+        if let Some(place) = drawing.entities.get_mut(last.index) {
+            *place = last.was;
+        }
+        self.tidy(drawing);
+        match gone.filter(|_| verb == "broken") {
+            Some(gone) => self.info(format!("{what} is as it was, and object {gone} is gone again.")),
+            None => self.info(format!("{what} is as it was.")),
+        }
+        true
+    }
+
+    /// The object at place `index` is the one `break` is to break, unless
+    /// it is one that cannot be broken.
+    fn break_pick(&mut self, index: usize, drawing: &Drawing) -> bool {
+        let Some(entity) = drawing.entities.get(index) else { return false };
+        if matches!(entity, Entity::Polyline { .. }) {
+            return self.refuse(split::Why::Outline.text(index + 1, select::kind(entity)));
+        }
+        let round = matches!(entity, Entity::Circle { .. });
+        if let Active::Break { picked, round: is_round, first, .. } = &mut self.active {
+            (*picked, *is_round, *first) = (Some(index), round, None);
+        }
+        true
+    }
+
+    /// Breaks the object at place `index` at `first`, or with `second`
+    /// takes the piece between the two out of it, and says what was done,
+    /// or refuses and says why. The piece beyond a break goes to the end of
+    /// the drawing, so that every other object keeps its place; it is
+    /// selected if the object was. Either way `break` goes back to asking
+    /// for an object.
+    fn break_at(&mut self, index: usize, first: Point, second: Option<Point>, drawing: &mut Drawing) -> bool {
+        self.tidy(drawing);
+        if let Active::Break { picked, first, .. } = &mut self.active {
+            (*picked, *first) = (None, None);
+        }
+        let Some(entity) = drawing.entities.get(index) else { return false };
+        let kind = select::kind(entity);
+        let what = format!("Object {} ({kind})", index + 1);
+        let whole = matches!(entity, Entity::Circle { .. });
+        let change = match split::split(entity, first, second) {
+            Ok(change) => change,
+            Err(why) => return self.refuse(why.text(index + 1, kind)),
+        };
+        let ends = |shape: &Entity| match shape {
+            Entity::Line { a, b } => format!("from {} to {}", fmt_point_exact(*a), fmt_point_exact(*b)),
+            Entity::Arc { from, to, .. } => format!("from {} round to {}", fmt_point_exact(*from), fmt_point_exact(*to)),
+            _ => String::new(),
+        };
+        let place = drawing.entities.len() + 1;
+        let on: Vec<String> = change.at.iter().map(|spot| fmt_point_exact(spot.on)).collect();
+        let mut text = match (&on[..], &change.far) {
+            ([at], Some(far)) => {
+                format!("{what} broken at {at}: it now runs {}, and the piece beyond, {}, is object {place}.", ends(&change.kept), ends(far))
+            }
+            ([from, to], _) if whole => format!(
+                "{what} broken between {from} and {to}: the piece counterclockwise from the first to the second is taken out, and it is now an arc {}.",
+                ends(&change.kept)
+            ),
+            ([from, to], Some(far)) => format!(
+                "{what} broken between {from} and {to}: it now runs {}, and the piece beyond, {}, is object {place}.",
+                ends(&change.kept),
+                ends(far)
+            ),
+            ([from, to], None) => format!("{what} broken between {from} and {to}, which takes that end of it off: it now runs {}.", ends(&change.kept)),
+            _ => format!("{what} broken."),
+        };
+        for spot in change.at.iter().filter(|spot| spot.given != spot.on) {
+            text += &format!(
+                " {} is not on it, so the point of it nearest that is used, {}.",
+                fmt_point_exact(spot.given),
+                fmt_point_exact(spot.on)
+            );
+        }
+        let was = std::mem::replace(&mut drawing.entities[index], change.kept);
+        let split = change.far.is_some();
+        if let Some(far) = change.far {
+            drawing.entities.push(far);
+            if self.selection.contains(&index) {
+                self.selection.push(drawing.entities.len() - 1);
+            }
+        }
+        if let Active::Break { done, .. } = &mut self.active {
+            done.push(Fitted { index, was, split });
+        }
+        self.info(text);
+        true
+    }
+
+    /// Makes one object of the selection, in the place of the first of
+    /// them, and says what it is, or refuses and says why. The objects
+    /// after the others move up; the new object is what is selected.
+    fn join_selected(&mut self, drawing: &mut Drawing) {
+        self.tidy(drawing);
+        let joined = match join::join(drawing, &self.selection) {
+            Ok(joined) => joined,
+            Err(why) => {
+                self.error(join::explain(&why, drawing));
+                return;
+            }
+        };
+        let places = std::mem::take(&mut self.selection);
+        let what = match &joined.shape {
+            Entity::Line { a, b } => format!("one line from {} to {}", fmt_point_exact(*a), fmt_point_exact(*b)),
+            Entity::Arc { center, from, to, .. } => {
+                format!("one arc from {} round to {}, about {}", fmt_point_exact(*from), fmt_point_exact(*to), fmt_point_exact(*center))
+            }
+            shape => {
+                let sides = shape.sides().len();
+                let closed = matches!(shape, Entity::Polyline { closed: true, .. });
+                format!("one {} polyline of {sides} sides", if closed { "closed" } else { "open" })
+            }
+        };
+        let who = if places.len() <= 8 { format!("Objects {}", join::listed(&places)) } else { format!("{} objects", places.len()) };
+        let first = places[0];
+        drawing.entities[first] = joined.shape;
+        let mut gone = places[1..].iter().copied().peekable();
+        let mut place = 0;
+        drawing.entities.retain(|_| {
+            let hit = gone.peek() == Some(&place);
+            if hit {
+                gone.next();
+            }
+            place += 1;
+            !hit
+        });
+        self.selection = vec![first];
+        self.info(format!("{who} joined into {what}: it is object {} of {}.", first + 1, drawing.entities.len()));
+    }
+
+    /// Takes each polyline of the selection apart into its sides and says
+    /// which objects they are. The first side takes the place of the
+    /// polyline and the others go to the end of the drawing, so that every
+    /// other object keeps its place; the sides are what is selected.
+    fn explode_selected(&mut self, drawing: &mut Drawing) {
+        self.tidy(drawing);
+        let places = std::mem::take(&mut self.selection);
+        let (mut chosen, mut whole, mut reports) = (Vec::new(), Vec::new(), Vec::new());
+        for &place in &places {
+            chosen.push(place);
+            let Some(sides) = join::explode(&drawing.entities[place]) else {
+                whole.push(place);
+                continue;
+            };
+            let closed = matches!(drawing.entities[place], Entity::Polyline { closed: true, .. });
+            let lines = sides.iter().filter(|side| matches!(side, Entity::Line { .. })).count();
+            let counted = |n: usize, one: &str| match n {
+                0 => None,
+                1 => Some(format!("1 {one}")),
+                n => Some(format!("{n} {one}s")),
+            };
+            let made: Vec<String> = [counted(lines, "line"), counted(sides.len() - lines, "arc")].into_iter().flatten().collect();
+            let count = sides.len();
+            let mut sides = sides.into_iter();
+            if let Some(first) = sides.next() {
+                drawing.entities[place] = first;
+            }
+            let from = drawing.entities.len() + 1;
+            for side in sides {
+                chosen.push(drawing.entities.len());
+                drawing.entities.push(side);
+            }
+            let to = drawing.entities.len();
+            let where_now = match count {
+                1 => format!("it is still object {}", place + 1),
+                2 => format!("side 1 is still object {}, and side 2 is object {to}", place + 1),
+                3 => format!("side 1 is still object {}, and sides 2 and 3 are objects {from} and {to}", place + 1),
+                _ => format!("side 1 is still object {}, and sides 2 to {count} are objects {from} to {to}", place + 1),
+            };
+            reports.push(format!(
+                "Object {} (polyline, {}) exploded into {}: {where_now}.",
+                place + 1,
+                if closed { "closed" } else { "open" },
+                made.join(" and ")
+            ));
+        }
+        chosen.sort_unstable();
+        self.selection = chosen;
+        let kind_of = |place: usize| select::kind(&drawing.entities[place]);
+        if reports.is_empty() {
+            self.error(match whole[..] {
+                [only] => format!("Object {} ({}) is one piece already; explode takes polylines apart. Nothing changed.", only + 1, kind_of(only)),
+                _ => format!("None of the {} selected is a polyline; explode takes polylines apart. Nothing changed.", objects(whole.len())),
+            });
+            return;
+        }
+        for report in reports {
+            self.info(report);
+        }
+        match whole[..] {
+            [] => {}
+            [only] => self.info(format!("Object {} ({}) is one piece already and stays as it is.", only + 1, kind_of(only))),
+            _ => self.info(format!("Objects {} are one piece each already and stay as they are.", join::listed(&whole))),
+        }
+    }
+
+    /// The copy of the object at place `index` on the side of it that `to`
+    /// is on, `how` far from it or through `to`: added to the end of the
+    /// drawing and said, or refused with the reason. Either way `offset`
+    /// goes back to asking for an object.
+    fn offset_to(&mut self, index: usize, how: Reach, to: Point, drawing: &mut Drawing) -> bool {
+        if let Active::Offset { picked, .. } = &mut self.active {
+            *picked = None;
+        }
+        let Some(entity) = drawing.entities.get(index) else { return false };
+        let what = format!("Object {} ({})", index + 1, select::kind(entity));
+        let made = match offset::offset(entity, how, to) {
+            Ok(made) => made,
+            Err(why) => return self.refuse(why.text(&what)),
+        };
+        let kind = select::kind(&made.shape);
+        drawing.entities.push(made.shape);
+        if let Active::Offset { made, .. } = &mut self.active {
+            *made += 1;
+        }
+        let place = drawing.entities.len();
+        let mut text = match how {
+            Reach::By(d) => format!("{what} offset by {}: the new {kind} is object {place}.", fmt_exact(d)),
+            Reach::Through => {
+                format!("{what} offset through {}, {} from it: the new {kind} is object {place}.", fmt_point_exact(to), fmt_num(made.distance, 9))
+            }
+        };
+        let numbers: Vec<String> = made.gone.iter().map(usize::to_string).collect();
+        match &numbers[..] {
+            [] => {}
+            [one] => text += &format!(" Side {one} closed up at that distance and is left out."),
+            [most @ .., last] => text += &format!(" Sides {} and {last} closed up at that distance and are left out.", most.join(", ")),
+        }
+        match made.rounded {
+            0 => {}
+            1 => text += " One corner is rounded: the sides either side of it, carried on, no longer meet.",
+            n => text += &format!(" {n} corners are rounded: the sides either side of them, carried on, no longer meet."),
+        }
+        self.info(text);
+        true
+    }
+
+    /// `undo` in offset: the copy made last is gone again.
+    fn offset_undo(&mut self, drawing: &mut Drawing) -> bool {
+        let Active::Offset { picked, made, .. } = &mut self.active else { return false };
+        if *made == 0 {
+            return self.refuse("Nothing to undo: nothing has been offset since the command began.");
+        }
+        // Nothing else adds to the drawing while this command runs, so the
+        // copy made last is still the last object.
+        (*made, *picked) = (*made - 1, None);
+        let place = drawing.entities.len();
+        drawing.entities.pop();
+        self.tidy(drawing);
+        self.info(format!("Object {place} is gone again."));
+        true
+    }
+
+    /// An object pointed at for fillet or chamfer, with the point it was
+    /// pointed at with. The first of two is kept. With the second, the
+    /// corner between them is made and said, or refused with the reason;
+    /// either way the command goes back to asking for a first.
+    fn corner_at(&mut self, index: usize, at: Point, drawing: &mut Drawing) -> bool {
+        self.tidy(drawing);
+        let Active::Corner { size: Size::Known(cut), first, .. } = &mut self.active else { return false };
+        let cut = *cut;
+        let Some(one) = first.take().filter(|one| one.0 < drawing.entities.len()) else {
+            *first = Some((index, at));
+            return true;
+        };
+        let two = (index, at);
+        let change = match corner::fit(drawing, one, two, cut) {
+            Ok(change) => change,
+            Err(why) => return self.refuse(corner::explain(&why, drawing, one, two, cut)),
+        };
+        let name = |place: usize| format!("{} ({})", place + 1, select::kind(&drawing.entities[place]));
+        let what = match change.kept[..] {
+            [(only, _)] => format!("Object {}", name(only)),
+            _ => format!("Objects {} and {}", name(one.0), name(two.0)),
+        };
+        let was: Vec<(usize, Entity)> =
+            change.kept.into_iter().map(|(place, shape)| (place, std::mem::replace(&mut drawing.entities[place], shape))).collect();
+        let added = change.own && change.piece.is_some();
+        if let (true, Some(piece)) = (change.own, change.piece) {
+            drawing.entities.push(piece);
+        }
+        if let Active::Corner { done, .. } = &mut self.active {
+            done.push(Cornered { was, added });
+        }
+        let (from, to) = (fmt_point_exact(change.ends.0), fmt_point_exact(change.ends.1));
+        let about = change.center.map_or(String::new(), |center| format!(", about {},", fmt_point_exact(center)));
+        let (done, thing) = if cut.round() { ("filleted", "arc") } else { ("chamfered", "line") };
+        let how = cut.how();
+        let text = match (&change.sides, added) {
+            (Some(sides), _) => {
+                let thing = if cut.round() { "arc" } else { "cut" };
+                let mut text = format!(
+                    "{what} {done} {how} between sides {} and {}: the {thing} from {from} to {to}{about} is now side {} of {}.",
+                    sides.between.0, sides.between.1, sides.new, sides.count
+                );
+                match sides.gone[..] {
+                    [] => {}
+                    [one] => text += &format!(" Side {one} is used up whole."),
+                    [one, other, ..] => text += &format!(" Sides {one} and {other} are used up whole."),
+                }
+                text
+            }
+            (None, true) => format!(
+                "{what} {done} {how}: they now end at {from} and {to}, and the {thing} between those points{about} is object {}.",
+                drawing.entities.len()
+            ),
+            (None, false) => format!("{what} now end in a sharp corner at {}.", fmt_point_exact(change.corner)),
+        };
+        self.info(text);
+        true
+    }
+
+    /// `undo` in fillet and chamfer: the corner made last is as it was.
+    fn corner_undo(&mut self, drawing: &mut Drawing) -> bool {
+        let Active::Corner { chamfer, first, done, .. } = &mut self.active else { return false };
+        *first = None;
+        let Some(last) = done.pop() else {
+            let verb = if *chamfer { "chamfered" } else { "filleted" };
+            return self.refuse(format!("Nothing to undo: nothing has been {verb} since the command began."));
+        };
+        // Nothing else adds to the drawing while this command runs, so the
+        // arc or the line in the corner is still the last object.
+        let gone = last.added.then(|| drawing.entities.len());
+        if last.added {
+            drawing.entities.pop();
+        }
+        let places: Vec<String> = last.was.iter().map(|(place, _)| (place + 1).to_string()).collect();
+        for (place, was) in last.was {
+            if let Some(shape) = drawing.entities.get_mut(place) {
+                *shape = was;
+            }
+        }
+        self.tidy(drawing);
+        let mut text = match &places[..] {
+            [only] => format!("Object {only} is as it was"),
+            _ => format!("Objects {} are as they were", places.join(" and ")),
+        };
+        if let Some(gone) = gone {
+            text += &format!(", and object {gone} is gone again");
+        }
+        self.info(text + ".");
+        true
+    }
+
+    /// A count typed for `array`: a whole number, `least` or more.
+    /// Anything else is dealt with here, another command taking over or
+    /// the word being refused, and how that went is the error.
+    fn array_count(&mut self, word: &str, of: &str, least: usize, drawing: &mut Drawing) -> Result<usize, bool> {
+        match number(word) {
+            Some(v) if v.fract() != 0.0 => {
+                Err(self.refuse(format!("\"{word}\" is not a whole number, and {of} are counted. Type one such as 4.")))
+            }
+            Some(v) if v >= least as f64 => Ok(v.min(1e9) as usize),
+            Some(_) if least > 1 => Err(self.refuse(format!(
+                "An array round a center needs {least} or more in all, counting the original; {word} would add nothing."
+            ))),
+            Some(_) => Err(self.refuse(format!("The number of {of} has to be 1 or more; the objects are in the first."))),
+            None => Err(self.other_command_or(word, &format!("is not a number of {of}. Type a whole number such as 4."), drawing)),
+        }
+    }
+
+    /// Whether an array of `places` places, the originals' among them, is
+    /// within what one array may add; refused if not.
+    fn array_room(&mut self, places: usize) -> bool {
+        let adds = (places - 1).saturating_mul(self.selection.len());
+        adds <= array::MOST
+            || self.refuse(format!(
+                "{places} places of {} would add {adds} objects; the most one array may add is {}.",
+                objects(self.selection.len()),
+                array::MOST
+            ))
+    }
+
+    /// An answer to `array` that is a number or a letter; the points it
+    /// asks for go the way of all points.
+    fn array_word(&mut self, asked: Arrayed, word: &str, drawing: &mut Drawing) -> bool {
+        let lower = word.to_ascii_lowercase();
+        let next = match asked {
+            Arrayed::Kind => match lower.as_str() {
+                "r" | "rows" | "rect" | "rectangular" => Arrayed::Grid { rows: None, cols: None, up: None },
+                "p" | "polar" | "round" => Arrayed::Round { center: None, count: None, fill: None, loose: false },
+                _ => {
+                    let complaint = "is not a kind of array. Type r for rows and columns, or p for round a center.";
+                    return self.other_command_or(word, complaint, drawing);
+                }
+            },
+            Arrayed::Grid { rows: None, .. } => match self.array_count(word, "rows", 1, drawing) {
+                Ok(rows) if self.array_room(rows) => Arrayed::Grid { rows: Some(rows), cols: None, up: None },
+                Ok(_) => return false,
+                Err(went) => return went,
+            },
+            Arrayed::Grid { rows: Some(rows), cols: None, .. } => match self.array_count(word, "columns", 1, drawing) {
+                Ok(1) if rows == 1 => {
+                    return self.refuse("One row of one column is the objects as they are and would add nothing; give 2 columns or more.");
+                }
+                Ok(cols) if self.array_room(rows.saturating_mul(cols)) => Arrayed::Grid { rows: Some(rows), cols: Some(cols), up: None },
+                Ok(_) => return false,
+                Err(went) => return went,
+            },
+            Arrayed::Grid { rows: Some(rows), cols: Some(cols), up } => {
+                let gap = match number(word) {
+                    Some(gap) if gap != 0.0 => gap,
+                    Some(_) => return self.refuse("The distance cannot be zero; the copies would lie on top of the originals."),
+                    None => return self.other_command_or(word, "is not a distance. Type a number such as 25.", drawing),
+                };
+                match up {
+                    None if rows > 1 && cols > 1 => Arrayed::Grid { rows: Some(rows), cols: Some(cols), up: Some(gap) },
+                    None if rows > 1 => return self.array_grid(rows, cols, gap, 0.0, drawing),
+                    None => return self.array_grid(rows, cols, 0.0, gap, drawing),
+                    Some(up) => return self.array_grid(rows, cols, up, gap, drawing),
+                }
+            }
+            Arrayed::Round { center, count: None, fill, loose } => match self.array_count(word, "objects", 2, drawing) {
+                Ok(count) if self.array_room(count) => Arrayed::Round { center, count: Some(count), fill, loose },
+                Ok(_) => return false,
+                Err(went) => return went,
+            },
+            Arrayed::Round { center, count, fill: None, loose } => match number(word) {
+                Some(fill) if fill == 0.0 => {
+                    return self.refuse("The angle to fill cannot be zero; the copies would lie on top of the originals.");
+                }
+                Some(fill) if fill.abs() > 360.0 => {
+                    return self.refuse("The angle to fill cannot be more than 360 degrees, which is all the way round.");
+                }
+                Some(fill) => Arrayed::Round { center, count, fill: Some(fill), loose },
+                None => {
+                    let complaint = "is not an angle. Type a number of degrees such as 90, or press Enter for 360.";
+                    return self.other_command_or(word, complaint, drawing);
+                }
+            },
+            Arrayed::Round { center: Some(center), count: Some(count), fill: Some(fill), loose: false } => match lower.as_str() {
+                "y" | "yes" => return self.array_round(center, count, fill, None, drawing),
+                "n" | "no" => Arrayed::Round { center: Some(center), count: Some(count), fill: Some(fill), loose: true },
+                _ => {
+                    let complaint = "is not an answer. Type y to turn the copies as they go round, or n to leave them as they stand.";
+                    return self.other_command_or(word, complaint, drawing);
+                }
+            },
+            Arrayed::Round { .. } => return false,
+        };
+        self.active = Active::Array(next);
+        true
+    }
+
+    /// The selection as it stands, for `array` to copy.
+    fn array_of(&mut self, drawing: &Drawing) -> Vec<Entity> {
+        self.tidy(drawing);
+        self.selection.iter().map(|&i| drawing.entities[i].clone()).collect()
+    }
+
+    /// Adds the copies of the selection that make it into rows and
+    /// columns, and ends the command.
+    fn array_grid(&mut self, rows: usize, cols: usize, up: f64, across: f64, drawing: &mut Drawing) -> bool {
+        let chosen = self.array_of(drawing);
+        let made = match array::grid(&chosen, rows, cols, up, across) {
+            Ok(made) => made,
+            Err(why) => return self.array_refused(why, None, drawing),
+        };
+        let upwards = format!("{}, {} apart", if up < 0.0 { "downwards" } else { "upwards" }, fmt_exact(up.abs()));
+        let sideways = format!("to the {}, {} apart", if across < 0.0 { "left" } else { "right" }, fmt_exact(across.abs()));
+        let shape = match (rows, cols) {
+            (1, _) => format!("a row of {cols} {sideways}"),
+            (_, 1) => format!("a column of {rows} {upwards}"),
+            _ => format!("{rows} rows {upwards}, and {cols} columns {sideways}"),
+        };
+        self.array_done(format!("Arrayed {} in {shape}", objects(chosen.len())), made, drawing)
+    }
+
+    /// Adds the copies of the selection that make it into `count` round
+    /// `center`, and ends the command. With a point in `loose` the copies
+    /// are not turned, and that point of them is carried round.
+    fn array_round(&mut self, center: Point, count: usize, fill: f64, loose: Option<Point>, drawing: &mut Drawing) -> bool {
+        let chosen = self.array_of(drawing);
+        let made = match array::round(&chosen, center, count, fill, loose) {
+            Ok(made) => made,
+            Err(why) => return self.array_refused(why, Some(center), drawing),
+        };
+        let through = if fill.abs() == 360.0 { "a full turn".to_string() } else { format!("{}°", fmt_exact(fill.abs())) };
+        let way = if fill < 0.0 { "clockwise" } else { "counterclockwise" };
+        let turned = match loose {
+            None => "each turned as it goes".to_string(),
+            Some(point) => format!("not turned, carried by {}", fmt_point_exact(point)),
+        };
+        let apart = fmt_num(array::step(count, fill).abs(), 9);
+        let said = format!(
+            "Arrayed {} round {}, {count} in all through {through} {way}, {apart}° apart, {turned}",
+            objects(chosen.len()),
+            fmt_point_exact(center)
+        );
+        self.array_done(said, made, drawing)
+    }
+
+    /// Puts the copies an array has made at the end of the drawing, says
+    /// which objects they are and ends the command. The originals stay
+    /// selected.
+    fn array_done(&mut self, said: String, made: Vec<Entity>, drawing: &mut Drawing) -> bool {
+        let first = drawing.entities.len() + 1;
+        let count = made.len();
+        drawing.entities.extend(made);
+        let last = drawing.entities.len();
+        self.info(if count == 1 {
+            format!("{said}: the copy is object {last}.")
+        } else {
+            format!("{said}: the {count} copies are objects {first} to {last}.")
+        });
+        self.active = Active::Idle;
+        true
+    }
+
+    /// Says why an array cannot be made. One that fails for an object of
+    /// the selection ends the command, since only another selection would
+    /// help; one that fails for the point carried round asks for it again.
+    fn array_refused(&mut self, why: array::Why, center: Option<Point>, drawing: &Drawing) -> bool {
+        match why {
+            array::Why::Still(nth) => {
+                self.active = Active::Idle;
+                let object = match self.selection.get(nth).and_then(|&i| Some((i, drawing.entities.get(i)?))) {
+                    Some((i, entity)) => format!("Object {} ({})", i + 1, select::kind(entity)),
+                    None => "An object".to_string(),
+                };
+                match center {
+                    Some(center) => self.refuse(format!(
+                        "{object} turned about {} comes to lie exactly where it is, so a copy of it would be on top of it. \
+                         Take it out of the selection first. Nothing changed.",
+                        fmt_point_exact(center)
+                    )),
+                    None => self.refuse(format!(
+                        "{object} would have a copy exactly on top of it: the distance is too small to tell from none. Nothing changed."
+                    )),
+                }
+            }
+            array::Why::Centered => self.refuse(
+                "That point is the center itself, so carried round it no copy would move. Give another point of the objects. Nothing changed.",
+            ),
         }
     }
 
@@ -821,12 +1703,23 @@ impl Commands {
         true
     }
 
-    /// The selection as it would lie if the mouse, at `mouse`, were clicked
-    /// now for the second point of a move or copy: part of the rubber band.
+    /// What a click with the mouse at `mouse` would make of objects of the
+    /// drawing, as part of the rubber band: the selection as it would lie
+    /// after the second point of a move or copy, the copy `offset` would
+    /// make of the object it has been given, or the copies `array` would
+    /// make round its centre with the mouse on the point that is carried.
     pub fn carried(&self, mouse: Point, drawing: &Drawing) -> Vec<Entity> {
         match self.active {
+            Active::Offset { how: Some(how), picked: Some(index), .. } => {
+                let made = drawing.entities.get(index).and_then(|e| offset::offset(e, how, mouse).ok());
+                made.map(|made| made.shape).into_iter().collect()
+            }
             Active::Shift { base: Some(from), .. } if from != mouse => {
                 self.selection.iter().filter_map(|&i| drawing.entities.get(i)).map(|e| select::moved(e, from, mouse)).collect()
+            }
+            Active::Array(Arrayed::Round { center: Some(center), count: Some(count), fill: Some(fill), loose: true }) => {
+                let chosen: Vec<Entity> = self.selection.iter().filter_map(|&i| drawing.entities.get(i)).cloned().collect();
+                array::round(&chosen, center, count, fill, Some(mouse)).unwrap_or_default()
             }
             _ => Vec::new(),
         }
@@ -871,8 +1764,7 @@ impl Commands {
                     let curve = if matches!(self.active, Active::Circle3 { .. }) {
                         circle_through(a, b, mouse).map(|(center, radius)| Entity::Circle { center, radius })
                     } else {
-                        arc_through(a, b, mouse)
-                            .map(|(center, radius, start, end)| Entity::Arc { center, radius, start, end })
+                        arc_by_points(a, b, mouse)
                     };
                     // With the mouse in line with the two points there is no curve yet.
                     curve.map_or_else(|| vec![line(a, b), line(b, mouse)], |curve| vec![curve])
@@ -945,8 +1837,67 @@ impl Commands {
                 | Active::Ortho
                 | Active::Polar
                 | Active::Select { .. }
-        );
+                | Active::Offset { how: None, .. }
+                | Active::Corner { size: Size::Asked { .. }, .. }
+        ) && !matches!(self.active, Active::Array(asked) if !asked.wants_point());
         if !wants_point {
+            return;
+        }
+        // Fillet and chamfer are pointed at objects, as trim is: the one
+        // under the mouse, and where on it the mouse is.
+        if matches!(self.active, Active::Corner { .. }) {
+            self.echo(&fmt_point(p));
+            match drawing.pick(p, self.pick_px / view.scale) {
+                Some(index) => {
+                    self.corner_at(index, p, drawing);
+                }
+                None => self.info("Nothing there."),
+            }
+            return;
+        }
+        // Break is pointed at its object first; the points to break it at
+        // come after, with snaps, like any other point of the drawing.
+        if let Active::Break { picked: None, .. } = self.active {
+            self.echo(&fmt_point(p));
+            match drawing.pick(p, self.pick_px / view.scale) {
+                Some(index) => {
+                    self.break_pick(index, drawing);
+                }
+                None => self.info("Nothing there."),
+            }
+            return;
+        }
+        // Offset is pointed at an object too, and then at a side of it:
+        // the place under the mouse as it is, with no snap. Only the point
+        // a copy is to go through is a point of the drawing.
+        if let Active::Offset { how: Some(how), picked, .. } = self.active {
+            match (picked, how) {
+                (None, _) => {
+                    self.echo(&fmt_point(p));
+                    match drawing.pick(p, self.pick_px / view.scale) {
+                        Some(index) => self.active = Active::Offset { how: Some(how), picked: Some(index), made: self.offsets() },
+                        None => self.info("Nothing there."),
+                    }
+                    return;
+                }
+                (Some(index), Reach::By(_)) => {
+                    self.echo(&fmt_point(p));
+                    self.offset_to(index, how, p, drawing);
+                    return;
+                }
+                (Some(_), Reach::Through) => {}
+            }
+        }
+        // Trim and extend are pointed at an object, as `list` is: the one
+        // under the mouse, and where on it the mouse is.
+        if matches!(self.active, Active::Fit { .. }) {
+            self.echo(&fmt_point(p));
+            match drawing.pick(p, self.pick_px / view.scale) {
+                Some(index) => {
+                    self.fit(index, p, drawing);
+                }
+                None => self.info("Nothing there."),
+            }
             return;
         }
         let aim = self.aim_at(p, drawing, view);
@@ -986,6 +1937,14 @@ impl Commands {
         }
     }
 
+    /// How many copies the running `offset` has made.
+    fn offsets(&self) -> usize {
+        match self.active {
+            Active::Offset { made, .. } => made,
+            _ => 0,
+        }
+    }
+
     /// Whether no command is running.
     pub fn idle(&self) -> bool {
         matches!(self.active, Active::Idle)
@@ -1018,6 +1977,29 @@ impl Commands {
                 self.settle();
             }
             Active::GridSnap | Active::Ortho | Active::Polar => self.settle(),
+            // No second point: the break is at the first.
+            Active::Break { picked: Some(index), first: Some(first), .. } => {
+                self.break_at(index, first, None, drawing);
+            }
+            // No angle: all the way round. No answer: the copies are
+            // turned. No point: the middle of the objects is carried.
+            Active::Array(Arrayed::Round { center: Some(center), count: Some(count), fill, loose }) => match (fill, loose) {
+                (None, _) => self.active = Active::Array(Arrayed::Round { center: Some(center), count: Some(count), fill: Some(360.0), loose }),
+                (Some(fill), false) => {
+                    self.array_round(center, count, fill, None, drawing);
+                }
+                (Some(fill), true) => {
+                    self.tidy(drawing);
+                    let chosen: Vec<Entity> = self.selection.iter().map(|&i| drawing.entities[i].clone()).collect();
+                    match array::middle(&chosen) {
+                        Some(middle) => {
+                            self.info(format!("  the middle, {}", fmt_point_exact(middle)));
+                            self.array_round(center, count, fill, Some(middle), drawing);
+                        }
+                        None => self.active = Active::Idle,
+                    }
+                }
+            },
             _ => self.active = Active::Idle,
         }
     }
@@ -1040,10 +2022,18 @@ impl Commands {
             self.resume = Some(std::mem::replace(&mut self.active, Active::Idle));
         }
         self.repeat = match cmd {
-            // Delete is not repeated: Enter with something selected would delete it unasked.
-            Cmd::Osnap | Cmd::Snap | Cmd::Ortho | Cmd::Polar | Cmd::Snapshot | Cmd::Help | Cmd::Quit | Cmd::Delete => {
-                self.repeat
-            }
+            // Delete, join and explode are not repeated: Enter with something selected would
+            // act on it unasked.
+            Cmd::Osnap
+            | Cmd::Snap
+            | Cmd::Ortho
+            | Cmd::Polar
+            | Cmd::Snapshot
+            | Cmd::Help
+            | Cmd::Quit
+            | Cmd::Delete
+            | Cmd::Join
+            | Cmd::Explode => self.repeat,
             _ => Some(cmd),
         };
         self.active = match cmd {
@@ -1057,6 +2047,19 @@ impl Commands {
             Cmd::Move => self.edit(Edit::Move, drawing),
             Cmd::Copy => self.edit(Edit::Copy, drawing),
             Cmd::Delete => self.edit(Edit::Delete, drawing),
+            Cmd::Trim => self.edit(Edit::Trim, drawing),
+            Cmd::Extend => self.edit(Edit::Extend, drawing),
+            Cmd::Join => self.edit(Edit::Join, drawing),
+            Cmd::Explode => self.edit(Edit::Explode, drawing),
+            Cmd::Array => self.edit(Edit::Array, drawing),
+            Cmd::Break => Active::Break { picked: None, round: false, first: None, done: Vec::new() },
+            Cmd::Offset => Active::Offset { how: None, picked: None, made: 0 },
+            Cmd::Fillet | Cmd::Chamfer => Active::Corner {
+                chamfer: cmd == Cmd::Chamfer,
+                size: Size::Asked { angle: false, first: None },
+                first: None,
+                done: Vec::new(),
+            },
             // A setting typed alone says how things stand before it asks;
             // with its answer on the same line, only how they stand after.
             Cmd::Osnap => {
@@ -1088,12 +2091,12 @@ impl Commands {
             Cmd::Snapshot => Active::Snapshot,
             Cmd::Help => {
                 // Each line fits the default window, and all of them the panel.
-                self.info("Draw: line (l)  polyline (pl)  rectangle (rect)  circle (c)  arc (a)    Check: list (li)    help (?)");
-                self.info("Edit: select (sel)  move (m)  copy (co)  delete (del)    View: zoom (z)  pan (p)    snapshot (shot)");
-                self.info("Aids: osnap (os)  snap  ortho  polar    quit (q)    Enter or right-click ends a command, Esc cancels.");
+                self.info("Draw: line (l)  polyline (pl)  rectangle (rect)  circle (c)  arc (a)   See: list (li)  zoom (z)  pan (p)");
+                self.info("Edit: move (m)  copy (co)  delete (del)  trim (tr)  extend (ex)  offset (o)  fillet (f)  chamfer (cha)");
+                self.info("    break (br)  join (j)  explode (xp)  array (ar)  Set: osnap (os) snap ortho polar  snapshot  quit (q)");
                 self.info("Points: 10,20   @5,0 from the last point   @50<30 length<angle   50 the way the mouse points   or click");
                 self.info("Before a point or click, end mid cen int per tan nea takes that exact point of an object; none, no snap.");
-                self.info("Click selects, drag right takes all inside, left all touched, Shift drops, Esc lets go. Wheel zooms.");
+                self.info("select (sel), click, drag right: inside, left: touched; Shift drops. Enter/right-click ends, Esc cancels");
                 Active::Idle
             }
             Cmd::Quit => {
@@ -1226,6 +2229,68 @@ impl Commands {
                     _ => {}
                 }
             }
+            Active::Fit { .. } | Active::Break { .. } if matches!(lower, "u" | "undo") => return self.fit_undo(drawing),
+            Active::Offset { how: how @ None, .. } => {
+                if matches!(lower, "t" | "through") {
+                    *how = Some(Reach::Through);
+                    return true;
+                }
+                return match number(word) {
+                    Some(d) if d > 0.0 && d.is_finite() => {
+                        *how = Some(Reach::By(d));
+                        true
+                    }
+                    Some(_) => self.refuse("The distance must be more than zero."),
+                    None => self.other_command_or(
+                        word,
+                        "is not a distance. Type a number such as 5, or t to give a point the copy goes through.",
+                        drawing,
+                    ),
+                };
+            }
+            Active::Offset { .. } if matches!(lower, "u" | "undo") => return self.offset_undo(drawing),
+            Active::Corner { chamfer, size: size @ Size::Asked { .. }, .. } => {
+                let (chamfer, Size::Asked { angle, first }) = (*chamfer, *size) else { return false };
+                if chamfer && !angle && first.is_none() && matches!(lower, "a" | "angle") {
+                    *size = Size::Asked { angle: true, first: None };
+                    return true;
+                }
+                let Some(v) = number(word).filter(|v| v.is_finite()) else {
+                    let complaint = match (chamfer, angle, first) {
+                        (false, ..) => "is not a radius. Type a number such as 5, or 0 for a sharp corner.",
+                        (true, false, None) => "is not a distance. Type a number such as 5, or a to give a distance and an angle.",
+                        (true, true, Some(_)) => "is not an angle. Type a number of degrees such as 45.",
+                        (true, ..) => "is not a distance. Type a number such as 5.",
+                    };
+                    return self.other_command_or(word, complaint, drawing);
+                };
+                let next = match (chamfer, angle, first) {
+                    (false, ..) if v >= 0.0 => Ok(Size::Known(Cut::Round(v))),
+                    (false, ..) => Err("The radius cannot be less than zero."),
+                    (true, false, _) if v < 0.0 => Err("A distance cannot be less than zero."),
+                    (true, false, None) => Ok(Size::Asked { angle, first: Some(v) }),
+                    (true, true, None) if v > 0.0 => Ok(Size::Asked { angle, first: Some(v) }),
+                    (true, true, None) => Err("The distance must be more than zero."),
+                    (true, false, Some(d)) if (d == 0.0) != (v == 0.0) => {
+                        Err("One distance is zero and the other is not. Give both as 0 for a sharp corner, or both as more than zero.")
+                    }
+                    (true, false, Some(d)) => Ok(Size::Known(Cut::Bevel(d, v))),
+                    (true, true, Some(d)) if v > 0.0 && v < 180.0 => Ok(Size::Known(Cut::Slant(d, v))),
+                    (true, true, Some(_)) => Err("The angle must be more than 0 and less than 180 degrees."),
+                };
+                return match next {
+                    Ok(next) => {
+                        *size = next;
+                        true
+                    }
+                    Err(why) => self.refuse(why),
+                };
+            }
+            Active::Corner { .. } if matches!(lower, "u" | "undo") => return self.corner_undo(drawing),
+            Active::Array(asked) if !asked.wants_point() => {
+                let asked = *asked;
+                return self.array_word(asked, word, drawing);
+            }
             Active::Osnap { .. } => return self.osnap_word(word, drawing),
             Active::GridSnap => return self.grid_snap_word(word, drawing),
             Active::Ortho => return self.ortho_word(word, drawing),
@@ -1321,6 +2386,22 @@ impl Commands {
                     Active::Select { .. } => {
                         "does not select anything. Click or drag, or type w or c and two corners, a point on an object, all, last or none."
                     }
+                    Active::Fit { extend: false, .. } => {
+                        "is not a piece to cut off. Click one, or type a point on it such as 10,20, or undo."
+                    }
+                    Active::Fit { extend: true, .. } => {
+                        "is not an end to carry on. Click near one, or type a point near it such as 10,20, or undo."
+                    }
+                    Active::Offset { picked: None, .. } => {
+                        "is not an object. Click one, or type a point on it such as 10,20, or undo."
+                    }
+                    Active::Offset { how: Some(Reach::By(_)), .. } => {
+                        "is not a side. Click on the side the copy is to be on, or type a point there such as 10,20."
+                    }
+                    Active::Corner { .. } | Active::Break { picked: None, .. } => {
+                        "is not an object. Click one, or type a point on it such as 10,20, or undo."
+                    }
+                    Active::Break { .. } => "is not a point. Type 10,20 or @5,0, or click; a snap word such as int or mid may come first.",
                     _ => NOT_A_POINT,
                 };
                 self.other_command_or(word, complaint, drawing)
@@ -1434,9 +2515,7 @@ impl Commands {
                             .map(|(center, radius)| Entity::Circle { center, radius })
                             .ok_or(format!("{IN_A_LINE}; no circle goes through them."))
                     } else {
-                        arc_through(a, b, p)
-                            .map(|(center, radius, start, end)| Entity::Arc { center, radius, start, end })
-                            .ok_or(format!("{IN_A_LINE}; no arc goes through them."))
+                        arc_by_points(a, b, p).ok_or(format!("{IN_A_LINE}; no arc goes through them."))
                     };
                     match shape {
                         Ok(shape) => drawing.entities.push(shape),
@@ -1515,6 +2594,76 @@ impl Commands {
                 // Choosing does not move the point that @ starts from.
                 return true;
             }
+            // A typed point means the object nearest to it, however far, as
+            // in `select`, and the place on it that is nearest the point.
+            Active::Fit { .. } => {
+                return match select::nearest(drawing, p) {
+                    Some((index, _)) => self.fit(index, p, drawing),
+                    None => {
+                        self.info("Nothing is drawn yet.");
+                        true
+                    }
+                };
+            }
+            // A typed point means the object nearest to it, as for trim, and
+            // then the side of that object the next point is on.
+            Active::Offset { how, picked, .. } => {
+                return match (*how, *picked) {
+                    (Some(how), Some(index)) => self.offset_to(index, how, p, drawing),
+                    (Some(_), None) => {
+                        match select::nearest(drawing, p) {
+                            Some((index, _)) => *picked = Some(index),
+                            None => self.info("Nothing is drawn yet."),
+                        }
+                        true
+                    }
+                    (None, _) => false,
+                };
+            }
+            // A typed point means the object nearest to it, as for trim,
+            // and the place on it nearest the point.
+            Active::Corner { .. } => {
+                return match select::nearest(drawing, p) {
+                    Some((index, _)) => self.corner_at(index, p, drawing),
+                    None => {
+                        self.info("Nothing is drawn yet.");
+                        true
+                    }
+                };
+            }
+            // The object is the one nearest a typed point, as for trim. The
+            // points to break it at are taken as they are given.
+            Active::Break { picked, first, .. } => match (*picked, *first) {
+                (None, _) => {
+                    return match select::nearest(drawing, p) {
+                        Some((index, _)) => self.break_pick(index, drawing),
+                        None => {
+                            self.info("Nothing is drawn yet.");
+                            true
+                        }
+                    };
+                }
+                (Some(index), None) => {
+                    let Some(entity) = drawing.entities.get(index) else { return false };
+                    if let Err(why @ split::Why::Center(_)) = split::split(entity, p, None) {
+                        let text = why.text(index + 1, select::kind(entity));
+                        return self.refuse(text);
+                    }
+                    *first = Some(p);
+                    true
+                }
+                (Some(index), Some(first)) => self.break_at(index, first, Some(p), drawing),
+            },
+            Active::Array(asked) => match *asked {
+                Arrayed::Round { center: None, count, fill, loose } => {
+                    *asked = Arrayed::Round { center: Some(p), count, fill, loose };
+                    true
+                }
+                Arrayed::Round { center: Some(center), count: Some(count), fill: Some(fill), loose: true } => {
+                    self.array_round(center, count, fill, Some(p), drawing)
+                }
+                _ => false,
+            },
             Active::Shift { copy, base } => match *base {
                 None => {
                     *base = Some(p);
@@ -2169,8 +3318,8 @@ mod tests {
         b.run(&["help"]);
         assert!(b.c.log.iter().any(|l| l.kind == LogKind::Info && l.text.contains("line (l)")));
         for name in [
-            "line", "polyline", "rectangle", "circle", "arc", "list", "select", "move", "copy", "delete", "osnap", "snap", "ortho", "polar",
-            "zoom", "pan", "snapshot", "help", "quit",
+            "line", "polyline", "rectangle", "circle", "arc", "list", "select", "move", "copy", "delete", "trim", "extend", "offset", "fillet",
+            "chamfer", "break", "join", "explode", "array", "osnap", "snap", "ortho", "polar", "zoom", "pan", "snapshot", "help", "quit",
         ] {
             assert!(lookup(name).is_some());
             assert!(b.c.log.iter().any(|l| l.text.contains(name)), "help does not mention {name}");
@@ -2328,7 +3477,7 @@ mod tests {
     fn arc_through_three_points() {
         let mut b = Bench::new();
         b.run(&["arc 10,0 0,10 -10,0"]);
-        assert_eq!(b.d.entities, [Entity::Arc { center: Point::ORIGIN, radius: 10.0, start: 0.0, end: 180.0 }]);
+        assert_eq!(b.d.entities, [Entity::arc(Point::ORIGIN, 10.0, 0.0, 180.0)]);
         // picked the other way round it is the same arc
         b.run(&["a"]);
         assert_eq!(b.c.prompt(), "arc - start point (or c for center):");
@@ -2339,13 +3488,13 @@ mod tests {
         assert_eq!(b.c.prompt(), "arc - end point:");
         assert_eq!(
             b.c.preview(p(10.0, 0.0)),
-            [Entity::Arc { center: Point::ORIGIN, radius: 10.0, start: 0.0, end: 180.0 }]
+            [Entity::arc(Point::ORIGIN, 10.0, 0.0, 180.0)]
         );
         b.click(10.0, 0.0);
         assert_eq!(b.d.entities[1], b.d.entities[0]);
         // through the bottom instead
         b.run(&["arc 10,0 0,-10 -10,0"]);
-        assert_eq!(b.d.entities[2], Entity::Arc { center: Point::ORIGIN, radius: 10.0, start: 180.0, end: 0.0 });
+        assert_eq!(b.d.entities[2], Entity::arc(Point::ORIGIN, 10.0, 180.0, 0.0));
         assert!(b.errors().is_empty());
     }
 
@@ -2354,13 +3503,13 @@ mod tests {
         let mut b = Bench::new();
         // the end point only gives the direction; the radius comes from the start
         b.run(&["arc c 0,0 10,0 0,5"]);
-        assert_eq!(b.d.entities, [Entity::Arc { center: Point::ORIGIN, radius: 10.0, start: 0.0, end: 90.0 }]);
+        assert_eq!(b.d.entities, [Entity::arc(Point::ORIGIN, 10.0, 0.0, 90.0)]);
         // the same two points the other way round give the other three quarters
         b.run(&["arc center 0,0 0,10 10,0"]);
-        assert_eq!(b.d.entities[1], Entity::Arc { center: Point::ORIGIN, radius: 10.0, start: 90.0, end: 0.0 });
+        assert_eq!(b.d.entities[1], Entity::arc(Point::ORIGIN, 10.0, 90.0, 0.0));
         // a half circle on the right of 80,30, as at the end of a slot
         b.run(&["arc", "c", "80,30", "@0,-8", "@0,16"]);
-        assert_eq!(b.d.entities[2], Entity::Arc { center: p(80.0, 30.0), radius: 8.0, start: 270.0, end: 90.0 });
+        assert_eq!(b.d.entities[2], Entity::arc(p(80.0, 30.0), 8.0, 270.0, 90.0));
         assert!(b.errors().is_empty());
 
         b.run(&["arc", "c"]);
@@ -2375,11 +3524,45 @@ mod tests {
             b.c.preview(p(7.0, 7.0)),
             [
                 Entity::Line { a: Point::ORIGIN, b: p(7.0, 7.0) },
-                Entity::Arc { center: Point::ORIGIN, radius: 20.0, start: 270.0, end: 45.0 },
+                Entity::arc(Point::ORIGIN, 20.0, 270.0, 45.0),
             ]
         );
         b.click(7.0, 7.0);
         assert_eq!(b.d.entities.len(), 4);
+    }
+
+    #[test]
+    fn an_arc_ends_on_the_points_it_was_given() {
+        let ends = |e: &Entity| match e {
+            Entity::Arc { from, to, .. } => (*from, *to),
+            other => panic!("{other:?}"),
+        };
+        let mut b = Bench::new();
+        // through three points: on the first and the last, swapped when picked clockwise
+        b.run(&["arc 12.7,-3.3 31.9,20.1 55.1,9.9", "arc 55.1,9.9 31.9,20.1 12.7,-3.3"]);
+        assert_eq!(ends(&b.d.entities[0]), (p(55.1, 9.9), p(12.7, -3.3)));
+        assert_eq!(ends(&b.d.entities[1]), (p(55.1, 9.9), p(12.7, -3.3)));
+        // start, end and radius: on the start and the end, the short way and the long way round
+        b.run(&["arc 12.7,-3.3 e 55.1,9.9 40", "arc 12.7,-3.3 e 55.1,9.9 -40"]);
+        assert_eq!(ends(&b.d.entities[2]), (p(12.7, -3.3), p(55.1, 9.9)));
+        assert_eq!(ends(&b.d.entities[3]), (p(12.7, -3.3), p(55.1, 9.9)));
+        // about a centre: on the start; on the end point too when that is on the circle ...
+        b.run(&["arc c 0.1,0.2 30.1,40.2 -39.9,30.2"]);
+        assert_eq!(ends(&b.d.entities[4]), (p(30.1, 40.2), p(-39.9, 30.2)));
+        // ... and where it only gives the direction, at the radius that way
+        b.run(&["arc c 0,0 30,40 -4,3"]);
+        let (from, to) = ends(&b.d.entities[5]);
+        assert_eq!(from, p(30.0, 40.0));
+        assert!(to.dist(p(-40.0, 30.0)) < 1e-13 && to != p(-4.0, 3.0), "{to:?}");
+        // none of these is where the angles alone put it, and every angle points at its end
+        for e in &b.d.entities {
+            let Entity::Arc { center, radius, start, end, from, to } = e else { panic!("{e:?}") };
+            assert!(center.polar(*radius, *start).dist(*from) < 1e-12 && center.polar(*radius, *end).dist(*to) < 1e-12, "{e:?}");
+        }
+        assert!(b.errors().is_empty());
+        // the rubber band is the arc a click would draw, ends and all
+        b.run(&["arc 12.7,-3.3 31.9,20.1"]);
+        assert_eq!(b.c.preview(p(55.1, 9.9)), [b.d.entities[0].clone()]);
     }
 
     #[test]
@@ -2397,7 +3580,7 @@ mod tests {
         assert_eq!(b.c.preview(p(25.0, 5.0)), [Entity::Line { a: p(5.0, 5.0), b: p(25.0, 5.0) }], "no arc to show");
         assert!(b.d.entities.is_empty());
         b.run(&["5,6"]);
-        assert_eq!(b.d.entities, [Entity::Arc { center: p(5.0, 5.0), radius: 10.0, start: 0.0, end: 90.0 }]);
+        assert_eq!(b.d.entities, [Entity::arc(p(5.0, 5.0), 10.0, 0.0, 90.0)]);
     }
 
     #[test]
@@ -2583,7 +3766,7 @@ mod tests {
         let mut b = Bench::new();
         // the right-hand end of a slot: up 16 with radius 8 is half a circle
         b.run(&["arc 150,17 e 150,33 8"]);
-        assert_eq!(b.d.entities, [Entity::Arc { center: p(150.0, 25.0), radius: 8.0, start: 270.0, end: 90.0 }]);
+        assert_eq!(b.d.entities, [Entity::arc(p(150.0, 25.0), 8.0, 270.0, 90.0)]);
         // counterclockwise from start to end: the short way, centre to the left of the way there
         b.run(&["arc", "0,0", "end", "8,0", "5"]);
         assert_eq!(b.d.entities[1].bounds().min, p(0.0, -2.0));
@@ -2616,7 +3799,7 @@ mod tests {
         assert_eq!(
             b.c.preview(p(30.0, 15.0)),
             [
-                Entity::Arc { center: p(15.0, 0.0), radius: 15.0, start: 180.0, end: 0.0 },
+                Entity::arc(p(15.0, 0.0), 15.0, 180.0, 0.0),
                 Entity::Line { a: p(30.0, 0.0), b: p(30.0, 15.0) },
             ]
         );
@@ -2648,7 +3831,7 @@ mod tests {
         assert!(b.d.entities.is_empty(), "{:?}", b.d.entities);
         // exactly half the distance just reaches, as a half circle
         b.run(&["15"]);
-        assert_eq!(b.d.entities, [Entity::Arc { center: p(15.0, 0.0), radius: 15.0, start: 180.0, end: 0.0 }]);
+        assert_eq!(b.d.entities, [Entity::arc(p(15.0, 0.0), 15.0, 180.0, 0.0)]);
         assert_eq!(b.c.prompt(), "Command:");
 
         // the end cannot be the start
@@ -2685,9 +3868,9 @@ mod tests {
         assert_eq!(
             slot.sides()[1..],
             [
-                Entity::Arc { center: p(150.0, 25.0), radius: 8.0, start: 270.0, end: 90.0 },
+                Entity::arc(p(150.0, 25.0), 8.0, 270.0, 90.0),
                 Entity::Line { a: p(150.0, 33.0), b: p(90.0, 33.0) },
-                Entity::Arc { center: p(90.0, 25.0), radius: 8.0, start: 90.0, end: 270.0 },
+                Entity::arc(p(90.0, 25.0), 8.0, 90.0, 270.0),
             ]
         );
         assert!(b.errors().is_empty());
@@ -2724,7 +3907,7 @@ mod tests {
         assert!(b.d.entities.is_empty(), "nothing is drawn until the arc has its end");
         assert_eq!(
             b.c.preview(p(10.0, 0.0)),
-            [Entity::Arc { center: p(5.0, 0.0), radius: 5.0, start: 0.0, end: 180.0 }]
+            [Entity::arc(p(5.0, 0.0), 5.0, 0.0, 180.0)]
         );
         // in line with the two points there is no arc to show yet
         assert_eq!(
@@ -2754,12 +3937,12 @@ mod tests {
         // heading right, mouse straight above: half a circle
         assert_eq!(
             b.c.preview(p(10.0, 10.0)),
-            [Entity::Arc { center: p(10.0, 5.0), radius: 5.0, start: 270.0, end: 90.0 }]
+            [Entity::arc(p(10.0, 5.0), 5.0, 270.0, 90.0)]
         );
         // mouse below: the mirror image, which is stored the other way round
         assert_eq!(
             b.c.preview(p(10.0, -10.0)),
-            [Entity::Arc { center: p(10.0, -5.0), radius: 5.0, start: 270.0, end: 90.0 }]
+            [Entity::arc(p(10.0, -5.0), 5.0, 270.0, 90.0)]
         );
         // straight ahead it is a line; straight back there is no arc, only the line to the mouse
         assert_eq!(b.c.preview(p(30.0, 0.0)), [Entity::Line { a: p(10.0, 0.0), b: p(30.0, 0.0) }]);
@@ -3293,7 +4476,7 @@ mod tests {
         let mut b = four_shapes();
         // after the start point "end" asks for the other end of the arc, as it always did
         b.run(&["arc 200,0 end 210,0 5"]);
-        assert_eq!(b.d.entities[4], Entity::Arc { center: p(205.0, 0.0), radius: 5.0, start: 180.0, end: 0.0 });
+        assert_eq!(b.d.entities[4], Entity::arc(p(205.0, 0.0), 5.0, 180.0, 0.0));
         // before the start point it is the snap, and after it endp is
         b.run(&["arc end 29,41"]);
         assert_eq!(b.c.anchor(), Some(p(30.0, 40.0)));
@@ -3350,12 +4533,14 @@ mod tests {
     #[test]
     fn a_line_snapped_onto_the_end_of_an_arc_lists_the_same_point_as_the_arc() {
         let mut b = Bench::new();
-        // an arc between typed points: its ends are where its centre, radius and angles put them
+        // an arc between typed points ends on those points themselves, where its centre, radius
+        // and angle alone would put the end a few digits off
         b.run(&["arc 12.7,-3.3 e 55.1,9.9 40", "line end 12.7,-3.3 @5,5", ""]);
-        let Entity::Arc { center, radius, start, .. } = b.d.entities[0] else { panic!("{:?}", b.d.entities[0]) };
+        let Entity::Arc { center, radius, start, from, to, .. } = b.d.entities[0] else { panic!("{:?}", b.d.entities[0]) };
         let Entity::Line { a, .. } = b.d.entities[1] else { panic!("{:?}", b.d.entities[1]) };
-        assert_eq!(a, center.polar(radius, start));
-        assert!(a.dist(p(12.7, -3.3)) < 1e-13);
+        assert_eq!((from, to), (p(12.7, -3.3), p(55.1, 9.9)));
+        assert_ne!(center.polar(radius, start), from);
+        assert_eq!(a, p(12.7, -3.3));
         // and list shows the two as the same text, every digit of it
         let arc = describe(&b.d.entities[0], 1, 2).remove(0);
         let line = describe(&b.d.entities[1], 2, 2).remove(0);
@@ -4201,5 +5386,1431 @@ mod tests {
         b.click(21.0, 9.0);
         assert_eq!(b.d.entities[1], Entity::Circle { center: p(20.0, 10.0), radius: 15.0 });
         assert!(b.errors().is_empty(), "{:?}", b.errors());
+    }
+
+    /// A level line, two uprights across it at x = 30 and x = 70, and
+    /// nothing selected.
+    fn crossed() -> Bench {
+        let mut b = Bench::new();
+        b.run(&["line 0,0 100,0", "line 30,-20 30,20", "line 70,-20 70,20", ""]);
+        assert!(b.errors().is_empty());
+        assert_eq!(b.d.entities.len(), 3);
+        b.c.log.clear();
+        b
+    }
+
+    fn a_line(x0: f64, y0: f64, x1: f64, y1: f64) -> Entity {
+        Entity::Line { a: p(x0, y0), b: p(x1, y1) }
+    }
+
+    const TRIM: &str = "trim - click the piece to cut off (or type a point on it; Enter ends):";
+    const TRIM_MORE: &str = "trim - click the piece to cut off (or type a point on it, undo; Enter ends):";
+    const EXTEND: &str = "extend - click near the end to carry on (or type a point near it; Enter ends):";
+    const EXTEND_MORE: &str = "extend - click near the end to carry on (or type a point near it, undo; Enter ends):";
+
+    #[test]
+    fn trim_asks_for_the_boundaries_and_then_for_each_piece() {
+        let mut b = crossed();
+        b.run(&["trim"]);
+        assert_eq!(b.c.prompt(), "trim - select boundaries: click, drag, or type w, c, all, last, r (Enter when done):");
+        assert!(b.c.picks(), "the mouse selects, as in select");
+        // the two uprights, each by a point on it; r and a as in select
+        b.run(&["30,10 70,10", "r"]);
+        assert_eq!(b.c.prompt(), "trim - remove boundaries: click, drag, or type w, c, all, last, a (Enter when done):");
+        b.run(&["a"]);
+        assert_eq!(b.c.selection(), [1, 2]);
+        b.run(&[""]);
+        assert_eq!(b.c.prompt(), TRIM);
+        assert!(!b.c.picks(), "a click is now a piece to cut off");
+        assert_eq!(*infos(&b).last().unwrap(), "Boundaries: the 2 objects selected.");
+        // a point on the level line between the uprights: that piece goes, the piece beyond it
+        // is added at the end of the drawing, and the uprights keep their places
+        b.run(&["50,0"]);
+        assert_eq!(b.d.entities, [a_line(0.0, 0.0, 30.0, 0.0), a_line(30.0, -20.0, 30.0, 20.0), a_line(70.0, -20.0, 70.0, 20.0), a_line(70.0, 0.0, 100.0, 0.0)]);
+        assert_eq!(*infos(&b).last().unwrap(), "Object 1 (line) trimmed between 30,0 and 70,0; the piece beyond is object 4.");
+        assert_eq!(b.c.prompt(), TRIM_MORE);
+        assert_eq!(b.c.selection(), [1, 2], "the piece beyond is no boundary, as the line was none");
+        // a click within 8 pixels of the first upright, above the line: nothing crosses it
+        // between its ends, since the level line is no boundary
+        let before = b.d.entities.clone();
+        b.click(31.5, 10.0);
+        assert_eq!(
+            b.errors(),
+            ["Object 2 (line) is not crossed by a boundary between its ends, so there is no piece to cut off. Nothing changed."]
+        );
+        assert_eq!(b.d.entities, before);
+        // a click on nothing is no mistake
+        b.click(50.0, 30.0);
+        assert_eq!(*infos(&b).last().unwrap(), "Nothing there.");
+        assert_eq!((b.errors().len(), b.c.prompt()), (1, TRIM_MORE));
+        // Enter ends it; the boundaries stay selected, so Enter again goes straight on with them
+        b.run(&[""]);
+        assert_eq!(b.c.prompt(), "Command:");
+        b.run(&[""]);
+        assert_eq!(b.c.prompt(), TRIM);
+        b.run(&["10,0"]);
+        assert_eq!(b.errors().len(), 2, "the piece left of the first upright ends on it");
+        b.c.cancel();
+        assert_eq!((b.c.prompt(), b.c.selection()), ("Command:", &[1, 2][..]));
+    }
+
+    #[test]
+    fn trim_takes_what_is_selected_as_the_boundaries() {
+        let mut b = Bench::new();
+        b.run(&["circle 0,0 50", "line 30,-70 30,70", "", "select last", "trim 50,0"]);
+        assert_eq!(
+            infos(&b)[1..],
+            [
+                "Boundaries: the 1 object selected.",
+                "Object 1 (circle) trimmed between 30,-40 and 30,40; it is now an arc.",
+            ]
+        );
+        let Entity::Arc { center, radius, from, to, .. } = b.d.entities[0] else { panic!("{:?}", b.d.entities[0]) };
+        assert_eq!((center, radius, b.d.entities.len()), (p(0.0, 0.0), 50.0, 2));
+        assert_eq!((from, to), (p(30.0, 40.0), p(30.0, -40.0)));
+        // the line against the arc that is left: all of both are boundaries now
+        b.run(&["select all", "trim 30,0"]);
+        assert_eq!(b.d.entities[1], a_line(30.0, -70.0, 30.0, -40.0));
+        assert_eq!(b.d.entities[2], a_line(30.0, 40.0, 30.0, 70.0));
+        assert_eq!(b.c.selection(), [0, 1, 2], "the piece beyond is a boundary, as the line was");
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+    }
+
+    #[test]
+    fn undo_in_trim_puts_back_one_object_at_a_time() {
+        let mut b = crossed();
+        let original = b.d.entities.clone();
+        b.run(&["select all", "trim 50,0 30,10 70,-10"]);
+        // the level line lost its middle; its two pieces then cut the uprights, each at its end
+        assert_eq!(
+            b.d.entities,
+            [a_line(0.0, 0.0, 30.0, 0.0), a_line(30.0, -20.0, 30.0, 0.0), a_line(70.0, 0.0, 70.0, 20.0), a_line(70.0, 0.0, 100.0, 0.0)]
+        );
+        assert_eq!(b.c.selection(), [0, 1, 2, 3]);
+        b.c.log.clear();
+        b.run(&["u"]);
+        assert_eq!(b.d.entities[2], original[2]);
+        b.run(&["undo"]);
+        assert_eq!(b.d.entities[1], original[1]);
+        assert_eq!((b.d.entities.len(), b.c.prompt()), (4, TRIM_MORE));
+        b.run(&["u"]);
+        assert_eq!(b.d.entities, original);
+        assert_eq!(b.c.selection(), [0, 1, 2], "the piece that is gone again is no longer selected");
+        assert_eq!(infos(&b), ["Object 3 (line) is as it was.", "Object 2 (line) is as it was.", "Object 1 (line) is as it was."]);
+        assert_eq!(b.c.prompt(), TRIM);
+        b.run(&["u"]);
+        assert_eq!(b.errors(), ["Nothing to undo: nothing has been trimmed since the command began."]);
+        // what an earlier run of the command did is not undone by a later one
+        b.run(&["50,0", "", "trim u"]);
+        assert_eq!(b.errors().len(), 2);
+        assert_eq!(b.d.entities.len(), 4);
+    }
+
+    #[test]
+    fn extend_carries_an_end_on_and_says_so_when_it_meets_nothing() {
+        let mut b = Bench::new();
+        b.run(&["line 380,-60 395,-45", "circle 450,0 50", "line 380,90 400,90", "", "extend"]);
+        assert_eq!(b.c.prompt(), "extend - select boundaries: click, drag, or type w, c, all, last, r (Enter when done):");
+        b.run(&["500,0", ""]);
+        assert_eq!(b.c.prompt(), EXTEND);
+        // the line carried on meets the circle at 410,-30 and again at 480,40: the first of them
+        b.c.log.clear();
+        b.run(&["394,-46"]);
+        assert_eq!(b.d.entities[0], a_line(380.0, -60.0, 410.0, -30.0));
+        assert_eq!(infos(&b), ["Object 1 (line) extended to 410,-30."]);
+        assert_eq!(b.c.prompt(), EXTEND_MORE);
+        // from there, on to the second
+        b.run(&["409,-31"]);
+        assert_eq!(b.d.entities[0], a_line(380.0, -60.0, 480.0, 40.0));
+        // and from there, nothing: said in red, the drawing as it was, the command still asking,
+        // and the rest of the typed line dropped
+        let before = b.d.entities.clone();
+        b.run(&["479,39 381,-59"]);
+        assert_eq!(b.errors(), ["Object 1 (line) carried on from its end at 480,40 never meets a boundary. Nothing changed."]);
+        // the other end points away from the circle; the level line passes above it; the circle
+        // itself has no end
+        b.run(&["381,-59"]);
+        b.run(&["399,90"]);
+        b.run(&["450,50"]);
+        assert_eq!(
+            b.errors()[1..],
+            [
+                "Object 1 (line) carried on from its end at 380,-60 never meets a boundary. Nothing changed.",
+                "Object 3 (line) carried on from its end at 400,90 never meets a boundary. Nothing changed.",
+                "Object 2 (circle) has no end to carry on. Nothing changed.",
+            ]
+        );
+        assert_eq!(b.d.entities, before);
+        assert_eq!(b.c.prompt(), EXTEND_MORE);
+        // undo steps back through the two that worked
+        b.run(&["u"]);
+        assert_eq!(b.d.entities[0], a_line(380.0, -60.0, 410.0, -30.0));
+        b.run(&["u", "u"]);
+        assert_eq!(b.d.entities[0], a_line(380.0, -60.0, 395.0, -45.0));
+        assert_eq!(*b.errors().last().unwrap(), "Nothing to undo: nothing has been extended since the command began.");
+    }
+
+    #[test]
+    fn an_arc_is_extended_round_to_the_boundary_from_the_end_pointed_at() {
+        let mut b = Bench::new();
+        b.run(&["arc c 600,0 600,50 550,0", "line 630,-70 630,70", "", "select last", "extend 601,50 551,1"]);
+        assert_eq!(infos(&b)[2..], ["Object 1 (arc) extended to 630,40.", "Object 1 (arc) extended to 630,-40."]);
+        let Entity::Arc { from, to, .. } = b.d.entities[0] else { panic!("{:?}", b.d.entities[0]) };
+        assert_eq!((from, to), (p(630.0, 40.0), p(630.0, -40.0)));
+        // both ends are on the boundary now, and beyond it the circle meets nothing else
+        b.run(&["629,41"]);
+        assert_eq!(b.errors().len(), 1);
+        assert!(b.errors()[0].starts_with("Object 1 (arc) carried on round from its end at 630,40 meets no boundary before it is back at its other end."));
+    }
+
+    #[test]
+    fn trim_and_extend_refuse_what_they_cannot_change_and_words_that_are_no_points() {
+        let mut b = Bench::new();
+        b.run(&["rect 0,0 @100,60", "line -20,30 120,30", "", "select all", "trim 0,10"]);
+        assert_eq!(b.errors(), ["Object 1 (polyline) cannot be trimmed: trim cuts lines, arcs and circles. Nothing changed."]);
+        // the rectangle is a boundary all the same: the line is cut where it enters and leaves it
+        b.run(&["50,30"]);
+        assert_eq!((&b.d.entities[1], &b.d.entities[2]), (&a_line(-20.0, 30.0, 0.0, 30.0), &a_line(100.0, 30.0, 120.0, 30.0)));
+        b.run(&["there"]);
+        assert_eq!(b.errors()[1], "\"there\" is not a piece to cut off. Click one, or type a point on it such as 10,20, or undo.");
+        assert_eq!(b.c.prompt(), TRIM_MORE);
+        // extend, with the same boundaries: the rectangle has no end to carry on either
+        b.run(&["extend 0,10"]);
+        assert_eq!(b.errors()[2], "Object 1 (polyline) cannot be extended: extend carries on lines and arcs. Nothing changed.");
+        b.run(&["there"]);
+        assert_eq!(b.errors()[3], "\"there\" is not an end to carry on. Click near one, or type a point near it such as 10,20, or undo.");
+        // another command takes over, as from any other
+        b.run(&["circle"]);
+        assert_eq!(b.c.prompt(), "circle - center point (or 2p, 3p for points on it):");
+        // with nothing drawn there is nothing to select, and nothing to trim
+        let mut b = Bench::new();
+        b.run(&["trim", ""]);
+        assert_eq!((b.c.prompt(), *infos(&b).last().unwrap()), ("Command:", "Nothing is selected."));
+    }
+
+    #[test]
+    fn a_typed_point_trims_the_nearest_object_at_any_zoom_and_a_click_only_within_reach() {
+        let mut results = Vec::new();
+        for zoom in ["zoom 0.01", "zoom 1", "zoom 250"] {
+            let mut b = crossed();
+            b.run(&[zoom, "", "select all", "trim 49,3 30,12", "", "extend 71,-14"]);
+            assert_eq!(b.errors(), ["Object 3 (line) carried on from its end at 70,-20 never meets a boundary. Nothing changed."]);
+            results.push(b.d.entities);
+        }
+        assert_eq!(results[0], results[1]);
+        assert_eq!(results[1], results[2]);
+        assert_eq!(results[0][..2], [a_line(0.0, 0.0, 30.0, 0.0), a_line(30.0, -20.0, 30.0, 0.0)]);
+        // a click 3 units off the line is 12 pixels off at 4 pixels a unit
+        let mut b = crossed();
+        b.run(&["select all", "trim"]);
+        b.click(50.0, 3.0);
+        assert_eq!((b.d.entities.len(), *infos(&b).last().unwrap()), (3, "Nothing there."));
+        b.click(50.0, 1.5);
+        assert_eq!(b.d.entities.len(), 4);
+    }
+
+    #[test]
+    fn the_piece_a_click_would_cut_off_or_add_is_known_beforehand() {
+        let mut b = crossed();
+        assert_eq!(b.c.piece(p(50.0, 0.5), &b.d, &b.v), None, "no trim is asking");
+        b.run(&["select all", "trim"]);
+        assert_eq!(b.c.piece(p(50.0, 0.5), &b.d, &b.v), Some((a_line(30.0, 0.0, 70.0, 0.0), false)));
+        assert_eq!(b.c.piece(p(90.0, -0.5), &b.d, &b.v), Some((a_line(70.0, 0.0, 100.0, 0.0), false)));
+        assert_eq!(b.c.piece(p(30.5, 10.0), &b.d, &b.v), Some((a_line(30.0, 0.0, 30.0, 20.0), false)));
+        assert_eq!(b.c.piece(p(50.0, 10.0), &b.d, &b.v), None, "nothing under the mouse");
+        assert!(b.c.marked(Some(p(50.0, 0.5)), &b.d, &b.v).is_empty(), "the piece is shown, not the whole object");
+        // extend: what would be added, and nothing where no boundary is ahead
+        b.run(&["", "line 40,10 60,10", "", "extend"]);
+        assert_eq!(b.c.piece(p(58.0, 10.0), &b.d, &b.v), Some((a_line(60.0, 10.0, 70.0, 10.0), true)));
+        assert_eq!(b.c.piece(p(42.0, 10.0), &b.d, &b.v), Some((a_line(40.0, 10.0, 30.0, 10.0), true)));
+        assert_eq!(b.c.piece(p(30.0, 19.0), &b.d, &b.v), None);
+        // looking changes nothing
+        assert_eq!(b.d.entities.len(), 4);
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+    }
+
+    // Offset.
+
+    const OFFSET_HOW: &str = "offset - distance (or t for through a point):";
+    const OFFSET_WHAT: &str = "offset - click the object to offset (or type a point on it; Enter ends):";
+    const OFFSET_MORE: &str = "offset - click the object to offset (or type a point on it, undo; Enter ends):";
+    const OFFSET_SIDE: &str = "offset - click the side to put the copy on (or type a point on that side):";
+    const OFFSET_THROUGH: &str = "offset - point the copy goes through:";
+
+    #[test]
+    fn offset_asks_for_a_distance_then_for_each_copy_an_object_and_a_side() {
+        let mut b = Bench::new();
+        b.run(&["line 0,0 40,30", "", "offset"]);
+        assert_eq!(b.c.prompt(), OFFSET_HOW);
+        b.run(&["5"]);
+        assert_eq!(b.c.prompt(), OFFSET_WHAT);
+        b.run(&["20,15"]);
+        assert_eq!(b.c.prompt(), OFFSET_SIDE);
+        assert_eq!(b.d.entities.len(), 1);
+        b.run(&["0,30"]);
+        assert_eq!(b.c.prompt(), OFFSET_MORE);
+        assert_eq!(b.d.entities[1], a_line(-3.0, 4.0, 37.0, 34.0));
+        assert_eq!(*infos(&b).last().unwrap(), "Object 1 (line) offset by 5: the new line is object 2.");
+        // the next copy, both answers on one line: the other side
+        b.run(&["20,15 40,0"]);
+        assert_eq!(b.d.entities[2], a_line(3.0, -4.0, 43.0, 26.0));
+        // a typed point takes the nearest object, which may be a copy
+        b.run(&["-3,5 -30,30"]);
+        assert_eq!(b.d.entities[3], a_line(-6.0, 8.0, 34.0, 38.0));
+        assert_eq!(*infos(&b).last().unwrap(), "Object 2 (line) offset by 5: the new line is object 4.");
+        // Enter ends the command, and Enter again starts it afresh
+        b.run(&[""]);
+        assert_eq!(b.c.prompt(), "Command:");
+        b.run(&[""]);
+        assert_eq!(b.c.prompt(), OFFSET_HOW);
+        // all of it on one line, by its short name; the original is left as it was
+        b.run(&["", "o 2.5 20,15 0,30", ""]);
+        assert_eq!(b.d.entities[4], a_line(-1.5, 2.0, 38.5, 32.0));
+        assert_eq!(b.d.entities[0], a_line(0.0, 0.0, 40.0, 30.0));
+        // pointing at objects and sides does not move the point that @ starts from
+        b.run(&["line @0,0 @10,0", ""]);
+        assert_eq!(b.d.entities[5], a_line(40.0, 30.0, 50.0, 30.0));
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+    }
+
+    #[test]
+    fn offset_by_the_same_typed_points_makes_the_same_copy_at_any_zoom() {
+        let mut results = Vec::new();
+        for zoom in ["zoom 0.01", "zoom 1", "zoom 250"] {
+            let mut b = Bench::new();
+            b.run(&[zoom, "", "polyline 0,0 92,0 100,6 100,60 0,60 close", "circle 200,0 25", "offset 6 50,3 50,30 228,0 300,0", ""]);
+            assert!(b.errors().is_empty(), "{:?}", b.errors());
+            results.push(b.d.entities);
+        }
+        assert_eq!(results[0], results[1]);
+        assert_eq!(results[1], results[2]);
+        assert_eq!(results[0][2], Entity::straight(vec![p(6.0, 6.0), p(90.0, 6.0), p(94.0, 9.0), p(94.0, 54.0), p(6.0, 54.0)], true));
+        assert_eq!(results[0][3], Entity::Circle { center: p(200.0, 0.0), radius: 31.0 });
+    }
+
+    #[test]
+    fn offset_wants_a_distance_first_and_points_after() {
+        let mut b = Bench::new();
+        b.run(&["circle 0,0 5", "offset 0"]);
+        b.run(&["-3"]);
+        b.run(&["far"]);
+        b.run(&["10,20"]);
+        assert_eq!(
+            b.errors(),
+            [
+                "The distance must be more than zero.",
+                "The distance must be more than zero.",
+                "\"far\" is not a distance. Type a number such as 5, or t to give a point the copy goes through.",
+                "\"10,20\" is not a distance. Type a number such as 5, or t to give a point the copy goes through.",
+            ]
+        );
+        assert_eq!(b.c.prompt(), OFFSET_HOW);
+        // a click says nothing about a distance
+        b.click(5.0, 0.0);
+        assert_eq!(b.c.prompt(), OFFSET_HOW);
+        b.run(&["2"]);
+        b.run(&["there"]);
+        assert_eq!(b.errors()[4], "\"there\" is not an object. Click one, or type a point on it such as 10,20, or undo.");
+        assert_eq!(b.c.prompt(), OFFSET_WHAT);
+        b.run(&["5,0"]);
+        b.run(&["there"]);
+        assert_eq!(b.errors()[5], "\"there\" is not a side. Click on the side the copy is to be on, or type a point there such as 10,20.");
+        assert_eq!(b.c.prompt(), OFFSET_SIDE);
+        // Escape gives up; nothing was made
+        b.c.cancel();
+        assert_eq!((b.c.prompt(), b.d.entities.len()), ("Command:", 1));
+        // another command takes over, as from any other
+        b.run(&["offset 2", "circle"]);
+        assert_eq!(b.c.prompt(), "circle - center point (or 2p, 3p for points on it):");
+        // with nothing drawn there is nothing to offset
+        let mut b = Bench::new();
+        b.run(&["offset 5 1,1"]);
+        assert_eq!((b.c.prompt(), *infos(&b).last().unwrap()), (OFFSET_WHAT, "Nothing is drawn yet."));
+    }
+
+    #[test]
+    fn an_offset_that_cannot_be_made_is_refused_and_the_drawing_is_left_alone() {
+        let mut b = Bench::new();
+        b.run(&["circle 0,0 5", "rectangle 60,-30 @100,60", "arc c 40,0 45,0 40,5"]);
+        let before = b.d.entities.clone();
+        // a circle and an arc inward by more than the radius; a plate until nothing is left; a
+        // point that is on the object; a copy through the centre
+        b.run(&["offset 8 5,0 1,0"]);
+        b.run(&["45,0 41,1"]);
+        b.run(&["", "offset 30 60,0 110,0"]);
+        b.run(&["60,0 60,10"]);
+        b.run(&["", "offset t 5,0 0,0"]);
+        assert_eq!(
+            b.errors(),
+            [
+                "Object 1 (circle) has a radius of 5 and cannot be offset inward by 8: nothing would be left of it. Nothing changed.",
+                "Object 3 (arc) has a radius of 5 and cannot be offset inward by 8: nothing would be left of it. Nothing changed.",
+                "Object 2 (polyline) offset by 30 to that side leaves nothing: every side of it has closed up by then. Nothing changed.",
+                "Object 2 (polyline) passes through that point, 60,10, so it names no side of it; give a point to one side. Nothing changed.",
+                "Object 1 (circle) has its center at that point, 0,0, and nothing round a center goes through it. Nothing changed.",
+            ]
+        );
+        assert_eq!(b.d.entities, before);
+        // after a refusal the command asks for an object again, and goes on working
+        assert_eq!(b.c.prompt(), OFFSET_WHAT);
+        b.run(&["5,0 0,9"]);
+        assert_eq!(b.d.entities[3], Entity::Circle { center: Point::ORIGIN, radius: 9.0 });
+        assert_eq!(*infos(&b).last().unwrap(), "Object 1 (circle) offset through 0,9, 4 from it: the new circle is object 4.");
+        assert_eq!(b.c.prompt(), OFFSET_MORE);
+    }
+
+    #[test]
+    fn offset_says_which_sides_of_a_polyline_closed_up() {
+        let mut b = Bench::new();
+        b.run(&["polyline 0,0 92,0 100,6 100,60 0,60 close", "offset 15 50,0 50,30", ""]);
+        assert_eq!(
+            *infos(&b).last().unwrap(),
+            "Object 1 (polyline) offset by 15: the new polyline is object 2. Side 2 closed up at that distance and is left out."
+        );
+        assert_eq!(b.d.entities[1], rectangle(p(15.0, 15.0), p(85.0, 45.0)));
+        // a round bite out of a side: 6 outside it, the sides at its corners no longer meet
+        b.run(&["polyline 0,100 40,100 a s 50,110 60,100 l 100,100 100,160 0,160 close", "offset 6 20,100 20,80", ""]);
+        assert_eq!(
+            *infos(&b).last().unwrap(),
+            "Object 3 (polyline) offset by 6: the new polyline is object 4. 2 corners are rounded: the sides either side of them, carried on, no longer meet."
+        );
+        // a tab 4 wide on a plate: its three sides go together
+        b.run(&["polyline 200,0 300,0 300,60 260,60 260,70 256,70 256,60 200,60 close", "offset 3 250,0 250,30", ""]);
+        assert_eq!(
+            *infos(&b).last().unwrap(),
+            "Object 5 (polyline) offset by 3: the new polyline is object 6. Sides 4, 5 and 6 closed up at that distance and are left out."
+        );
+        assert_eq!(b.d.entities[5], rectangle(p(203.0, 3.0), p(297.0, 57.0)));
+        assert!(b.errors().is_empty());
+    }
+
+    #[test]
+    fn offset_undo_takes_back_the_copy_made_last() {
+        let mut b = Bench::new();
+        b.run(&["line 0,0 40,30", "", "offset 5 20,15 0,30 20,15 40,0"]);
+        assert_eq!(b.d.entities.len(), 3);
+        b.run(&["undo"]);
+        assert_eq!((b.d.entities.len(), *infos(&b).last().unwrap()), (2, "Object 3 is gone again."));
+        assert_eq!(b.c.prompt(), OFFSET_MORE);
+        // with an object picked, undo lets go of it as well
+        b.run(&["20,15"]);
+        assert_eq!(b.c.prompt(), OFFSET_SIDE);
+        b.run(&["u"]);
+        assert_eq!((b.d.entities.len(), b.c.prompt()), (1, OFFSET_WHAT));
+        assert_eq!(b.d.entities, [a_line(0.0, 0.0, 40.0, 30.0)]);
+        b.run(&["u"]);
+        assert_eq!(b.errors(), ["Nothing to undo: nothing has been offset since the command began."]);
+        // what an earlier run of the command made is not this run's to take back
+        b.run(&["20,15 0,30", "", "offset 5", "undo"]);
+        assert_eq!((b.d.entities.len(), b.errors().len()), (2, 2));
+    }
+
+    #[test]
+    fn offset_through_a_point_takes_a_snap_for_that_point() {
+        let mut b = Bench::new();
+        b.run(&["circle 50,0 20", "line 0,60 100,60", "", "offset t"]);
+        assert_eq!(b.c.prompt(), OFFSET_WHAT);
+        b.run(&["50,60"]);
+        assert_eq!(b.c.prompt(), OFFSET_THROUGH);
+        // typed: the centre of the circle nearest 70,0
+        b.run(&["cen 70,0"]);
+        assert_eq!(b.d.entities[2], a_line(0.0, 0.0, 100.0, 0.0));
+        assert_eq!(infos(&b)[infos(&b).len() - 2..], ["  cen at 50,0", "Object 2 (line) offset through 50,0, 60 from it: the new line is object 3."]);
+        // clicked: the object under the mouse, then a click near the top of the circle, which
+        // the snaps that are always on take to the end of nothing and the middle of nothing,
+        // so it is used as clicked
+        b.click(50.0, 60.5);
+        assert_eq!(b.c.prompt(), OFFSET_THROUGH);
+        b.click(50.0, 30.0);
+        assert_eq!(b.d.entities[3], a_line(0.0, 30.0, 100.0, 30.0));
+        // near the end of the copy just made, the click snaps onto that end
+        b.click(50.0, 60.5);
+        assert_eq!(b.c.snap_at(p(99.0, 30.5), &b.d, &b.v).map(|s| s.point), Some(p(100.0, 30.0)));
+        b.c.cancel();
+        // the side of a copy at a distance is not a point of the drawing: no snap is offered
+        b.run(&["offset 5"]);
+        b.click(50.0, 60.5);
+        assert_eq!(b.c.prompt(), OFFSET_SIDE);
+        assert_eq!(b.c.snap_at(p(99.0, 30.5), &b.d, &b.v).map(|s| s.point), None);
+        b.click(99.0, 30.5);
+        assert_eq!(b.d.entities[4], a_line(0.0, 55.0, 100.0, 55.0));
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+    }
+
+    #[test]
+    fn a_click_offsets_the_object_under_the_mouse_and_the_copy_is_known_beforehand() {
+        let mut b = Bench::new();
+        b.run(&["rectangle 0,0 @100,60", "offset 5"]);
+        // while it asks for an object, the one a click would take is marked
+        assert_eq!(b.c.marked(Some(p(50.0, 0.5)), &b.d, &b.v), [0]);
+        assert!(b.c.marked(Some(p(50.0, 10.0)), &b.d, &b.v).is_empty());
+        assert!(b.c.carried(p(50.0, 20.0), &b.d).is_empty());
+        // a click on nothing takes nothing
+        b.click(50.0, 10.0);
+        assert_eq!((b.c.prompt(), *infos(&b).last().unwrap()), (OFFSET_WHAT, "Nothing there."));
+        b.click(50.0, 0.5);
+        assert_eq!(b.c.prompt(), OFFSET_SIDE);
+        // the object taken stays marked wherever the mouse is, and the copy follows the mouse
+        // from one side to the other
+        assert_eq!(b.c.marked(Some(p(300.0, 300.0)), &b.d, &b.v), [0]);
+        assert_eq!(b.c.carried(p(50.0, 20.0), &b.d), [rectangle(p(5.0, 5.0), p(95.0, 55.0))]);
+        assert_eq!(b.c.carried(p(50.0, -20.0), &b.d), [rectangle(p(-5.0, -5.0), p(105.0, 65.0))]);
+        assert!(b.c.carried(p(50.0, 0.0), &b.d).is_empty(), "on the object there is no side");
+        assert_eq!(b.d.entities.len(), 1, "looking changes nothing");
+        b.click(50.0, 20.0);
+        assert_eq!(b.d.entities[1], rectangle(p(5.0, 5.0), p(95.0, 55.0)));
+        assert_eq!(b.c.prompt(), OFFSET_MORE);
+        assert!(b.c.carried(p(50.0, 20.0), &b.d).is_empty());
+        // through a point: the copy goes through the mouse
+        b.run(&["", "offset t"]);
+        b.click(50.0, 0.5);
+        assert_eq!(b.c.carried(p(50.0, -7.5), &b.d), [rectangle(p(-7.5, -7.5), p(107.5, 67.5))]);
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+    }
+
+    const FILLET_SIZE: &str = "fillet - radius (0 for a sharp corner):";
+    const FILLET: &str = "fillet - click the first line or arc, on the piece to keep (or type a point on it; Enter ends):";
+    const FILLET_MORE: &str = "fillet - click the first line or arc, on the piece to keep (or type a point on it, undo; Enter ends):";
+    const FILLET_SECOND: &str = "fillet - click the second, on the piece to keep (or type a point on it):";
+    const CHAMFER_SIZE: &str = "chamfer - first distance (or a for a distance and an angle):";
+    const CHAMFER: &str = "chamfer - click the first line, on the piece to keep (or type a point on it; Enter ends):";
+    const CHAMFER_MORE: &str = "chamfer - click the first line, on the piece to keep (or type a point on it, undo; Enter ends):";
+    const CHAMFER_SECOND: &str = "chamfer - click the second line, on the piece to keep (or type a point on it):";
+
+    fn an_arc(center: Point, radius: f64, from: Point, to: Point) -> Entity {
+        Entity::Arc { center, radius, start: center.angle_to(from), end: center.angle_to(to), from, to }
+    }
+
+    #[test]
+    fn fillet_asks_for_a_radius_then_for_two_objects_at_a_time() {
+        let mut b = Bench::new();
+        b.run(&["line 0,0 100,0", "line 100,0 100,60", "fillet"]);
+        assert_eq!(b.c.prompt(), FILLET_SIZE);
+        b.run(&["10"]);
+        assert_eq!(b.c.prompt(), FILLET);
+        b.run(&["50,0"]);
+        assert_eq!((b.c.prompt(), b.d.entities.len()), (FILLET_SECOND, 2));
+        b.run(&["100,30"]);
+        assert_eq!(b.c.prompt(), FILLET_MORE);
+        assert_eq!(b.d.entities, [a_line(0.0, 0.0, 90.0, 0.0), a_line(100.0, 10.0, 100.0, 60.0), an_arc(p(90.0, 10.0), 10.0, p(90.0, 0.0), p(100.0, 10.0))]);
+        assert_eq!(
+            *infos(&b).last().unwrap(),
+            "Objects 1 (line) and 2 (line) filleted with a radius of 10: they now end at 90,0 and 100,10, and the arc between those points, about 90,10, is object 3."
+        );
+        // Enter ends the command, and Enter again starts it afresh
+        b.run(&[""]);
+        assert_eq!(b.c.prompt(), "Command:");
+        b.run(&[""]);
+        assert_eq!(b.c.prompt(), FILLET_SIZE);
+        // all of it on one line, by its short name: a line and an arc, and then two more lines
+        // with a radius of 0, which adds nothing
+        b.run(&["", "arc c 200,0 250,0 200,50", "line 210,37 280,37", "f 15 260,37 214,48", ""]);
+        assert_eq!(b.d.entities[3], an_arc(p(200.0, 0.0), 50.0, p(230.0, 40.0), p(200.0, 50.0)));
+        assert_eq!(b.d.entities[4], a_line(239.0, 37.0, 280.0, 37.0));
+        assert_eq!(b.d.entities[5], an_arc(p(239.0, 52.0), 15.0, p(230.0, 40.0), p(239.0, 37.0)));
+        b.run(&["line 0,-200 40,-170", "line 100,-200 90,-170", "fillet 0 20,-185 95,-185", ""]);
+        assert_eq!(b.d.entities[6..], [a_line(0.0, -200.0, 80.0, -140.0), a_line(100.0, -200.0, 80.0, -140.0)]);
+        assert_eq!(*infos(&b).last().unwrap(), "Objects 7 (line) and 8 (line) now end in a sharp corner at 80,-140.");
+        // pointing at objects does not move the point that @ starts from
+        b.run(&["line @0,0 @10,0", ""]);
+        assert_eq!(b.d.entities[8], a_line(90.0, -170.0, 100.0, -170.0));
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+    }
+
+    #[test]
+    fn a_corner_of_a_polyline_is_filleted_and_chamfered_in_place() {
+        let mut b = Bench::new();
+        b.run(&["rectangle 200,-260 @100,60", "fillet 10 250,-260 300,-230", "300,-230 250,-200"]);
+        assert_eq!(
+            infos(&b),
+            [
+                "Object 1 (polyline) filleted with a radius of 10 between sides 1 and 2: the arc from 290,-260 to 300,-250, about 290,-250, is now side 2 of 5.",
+                "Object 1 (polyline) filleted with a radius of 10 between sides 3 and 4: the arc from 300,-210 to 290,-200, about 290,-210, is now side 4 of 6.",
+            ]
+        );
+        b.run(&["chamfer 5 3 250,-200 200,-230", "", "chamfer a 10 45 200,-230 250,-260", ""]);
+        assert_eq!(
+            infos(&b)[2..],
+            [
+                "Object 1 (polyline) chamfered by 5 and 3 between sides 5 and 6: the cut from 205,-200 to 200,-203 is now side 6 of 7.",
+                "Object 1 (polyline) chamfered by 10 at 45 degrees between sides 7 and 1: the cut from 200,-250 to 210,-260 is now side 1 of 8.",
+            ]
+        );
+        let quarter = 0.41421356237309503;
+        let v = |x: f64, y: f64, bulge: f64| Vertex { p: p(x, y), bulge };
+        let verts = vec![
+            v(200.0, -250.0, 0.0),
+            v(210.0, -260.0, 0.0),
+            v(290.0, -260.0, quarter),
+            v(300.0, -250.0, 0.0),
+            v(300.0, -210.0, quarter),
+            v(290.0, -200.0, 0.0),
+            v(205.0, -200.0, 0.0),
+            v(200.0, -203.0, 0.0),
+        ];
+        assert_eq!(b.d.entities, [Entity::Polyline { verts, closed: true }]);
+        // a side used up to its far end is said
+        b.run(&["rectangle 0,0 @100,16", "fillet 8 50,0 100,4 100,12 50,16", ""]);
+        assert_eq!(
+            *infos(&b).last().unwrap(),
+            "Object 2 (polyline) filleted with a radius of 8 between sides 3 and 4: the arc from 100,8 to 92,16, about 92,8, is now side 3 of 5. Side 3 is used up whole."
+        );
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+    }
+
+    #[test]
+    fn chamfer_asks_for_two_distances_or_a_distance_and_an_angle() {
+        let mut b = Bench::new();
+        b.run(&["line 0,0 100,0", "line 100,0 100,60", "chamfer"]);
+        assert_eq!(b.c.prompt(), CHAMFER_SIZE);
+        b.run(&["5"]);
+        assert_eq!(b.c.prompt(), "chamfer - second distance:");
+        b.run(&["3"]);
+        assert_eq!(b.c.prompt(), CHAMFER);
+        b.run(&["50,0"]);
+        assert_eq!(b.c.prompt(), CHAMFER_SECOND);
+        b.run(&["100,30"]);
+        assert_eq!(b.c.prompt(), CHAMFER_MORE);
+        assert_eq!(b.d.entities, [a_line(0.0, 0.0, 95.0, 0.0), a_line(100.0, 3.0, 100.0, 60.0), a_line(95.0, 0.0, 100.0, 3.0)]);
+        assert_eq!(
+            *infos(&b).last().unwrap(),
+            "Objects 1 (line) and 2 (line) chamfered by 5 and 3: they now end at 95,0 and 100,3, and the line between those points is object 3."
+        );
+        // the first distance goes with the one pointed at first
+        b.run(&["", "line 0,100 100,100", "line 100,100 100,160", "cha 5 3 100,130 50,100", ""]);
+        assert_eq!(b.d.entities[3..], [a_line(0.0, 100.0, 97.0, 100.0), a_line(100.0, 105.0, 100.0, 160.0), a_line(100.0, 105.0, 97.0, 100.0)]);
+        // a distance and an angle
+        b.run(&["line 330,-300 420,-300", "line 400,-320 400,-240", "chamfer a"]);
+        assert_eq!(b.c.prompt(), "chamfer - distance along the first line:");
+        b.run(&["12"]);
+        assert_eq!(b.c.prompt(), "chamfer - angle of the cut from the first line, in degrees:");
+        b.run(&["45", "350,-300 400,-260", ""]);
+        assert_eq!(b.d.entities[6..], [a_line(330.0, -300.0, 388.0, -300.0), a_line(400.0, -288.0, 400.0, -240.0), a_line(388.0, -300.0, 400.0, -288.0)]);
+        assert_eq!(
+            *infos(&b).last().unwrap(),
+            "Objects 7 (line) and 8 (line) chamfered by 12 at 45 degrees: they now end at 388,-300 and 400,-288, and the line between those points is object 9."
+        );
+        // 0 and 0 is a sharp corner
+        b.run(&["line 0,-200 40,-170", "line 100,-200 90,-170", "chamfer 0 0 20,-185 95,-185", ""]);
+        assert_eq!(b.d.entities[9..], [a_line(0.0, -200.0, 80.0, -140.0), a_line(100.0, -200.0, 80.0, -140.0)]);
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+    }
+
+    #[test]
+    fn fillet_and_chamfer_want_their_sizes_first_and_points_after() {
+        let mut b = Bench::new();
+        b.run(&["line 0,0 100,0", "line 100,0 100,60", "fillet -1"]);
+        b.run(&["big"]);
+        b.run(&["10,20"]);
+        // a click says nothing about a radius
+        b.click(50.0, 0.0);
+        assert_eq!(b.c.prompt(), FILLET_SIZE);
+        b.run(&["chamfer -5"]);
+        b.run(&["5 -3"]);
+        b.run(&["0"]);
+        b.run(&["x"]);
+        assert_eq!(b.c.prompt(), "chamfer - second distance:");
+        b.run(&["chamfer 0 5"]);
+        b.run(&["chamfer a 0"]);
+        b.run(&["10 0"]);
+        b.run(&["180"]);
+        b.run(&["steep"]);
+        assert_eq!(b.c.prompt(), "chamfer - angle of the cut from the first line, in degrees:");
+        b.run(&["30", "there"]);
+        assert_eq!(b.c.prompt(), CHAMFER);
+        assert_eq!(
+            b.errors(),
+            [
+                "The radius cannot be less than zero.",
+                "\"big\" is not a radius. Type a number such as 5, or 0 for a sharp corner.",
+                "\"10,20\" is not a radius. Type a number such as 5, or 0 for a sharp corner.",
+                "A distance cannot be less than zero.",
+                "A distance cannot be less than zero.",
+                "One distance is zero and the other is not. Give both as 0 for a sharp corner, or both as more than zero.",
+                "\"x\" is not a distance. Type a number such as 5.",
+                "One distance is zero and the other is not. Give both as 0 for a sharp corner, or both as more than zero.",
+                "The distance must be more than zero.",
+                "The angle must be more than 0 and less than 180 degrees.",
+                "The angle must be more than 0 and less than 180 degrees.",
+                "\"steep\" is not an angle. Type a number of degrees such as 45.",
+                "\"there\" is not an object. Click one, or type a point on it such as 10,20, or undo.",
+            ]
+        );
+        assert_eq!(b.d.entities, [a_line(0.0, 0.0, 100.0, 0.0), a_line(100.0, 0.0, 100.0, 60.0)]);
+        // Escape gives up; another command takes over, as from any other
+        b.c.cancel();
+        assert_eq!(b.c.prompt(), "Command:");
+        b.run(&["fillet 5 50,0", "circle"]);
+        assert_eq!(b.c.prompt(), "circle - center point (or 2p, 3p for points on it):");
+        b.run(&["", "chamfer", "line"]);
+        assert_eq!(b.c.prompt(), "line - first point:");
+        // with nothing drawn there is nothing to point at
+        let mut b = Bench::new();
+        b.run(&["fillet 5 1,1"]);
+        assert_eq!((b.c.prompt(), *infos(&b).last().unwrap()), (FILLET, "Nothing is drawn yet."));
+    }
+
+    #[test]
+    fn a_corner_that_cannot_be_made_is_refused_and_the_drawing_is_left_alone() {
+        let mut b = Bench::new();
+        b.run(&["line 0,0 100,0", "line 0,20 100,20", "line 200,0 300,0", "line 300,0 300,60"]);
+        b.run(&["arc c 0,-100 50,-100 -50,-100", "line -40,-50 40,-50", "circle 200,-100 20", "rectangle 300,-130 @100,60"]);
+        let before = b.d.entities.clone();
+        // parallel lines; a radius too big for the upright; a line that only touches the arc; a
+        // circle; the same line twice; two sides of the plate that share no corner; a side of
+        // the plate and a line
+        b.run(&["fillet 80 50,0 50,20"]);
+        b.run(&["250,0 300,30"]);
+        b.run(&["", "fillet 5 -20,-50 30,-60"]);
+        b.run(&["250,0 220,-100"]);
+        b.run(&["250,0 210,0"]);
+        b.run(&["350,-130 350,-70"]);
+        b.run(&["350,-130 300,30"]);
+        // a chamfer too long for the upright; of an arc; at an angle that never reaches
+        b.run(&["", "chamfer 5 70 250,0 300,30"]);
+        b.run(&["-20,-50 30,-60"]);
+        b.run(&["", "chamfer a 10 90 250,0 300,30"]);
+        assert_eq!(
+            b.errors(),
+            [
+                "Objects 1 (line) and 2 (line) are parallel: carried on they never meet, so there is no corner to round. Nothing changed.",
+                "Objects 3 (line) and 4 (line) cannot be filleted with a radius of 80: the arc would touch object 4 (line) 80 from the corner at 300,0, and it ends 60 from there. Nothing changed.",
+                "Objects 6 (line) and 5 (arc) meet at 0,-50 running along each other, not at an angle: there is no corner there to round. Nothing changed.",
+                "Object 7 (circle) has no end to cut back or carry on: fillet works on lines, arcs and the corners of polylines. Nothing changed.",
+                "That is object 3 (line) again: fillet takes two different objects, or two sides of one polyline. Nothing changed.",
+                "Sides 1 and 3 of object 8 (polyline) do not share a corner: point at two sides that follow each other. Nothing changed.",
+                "Objects 8 (polyline) and 4 (line) cannot be filleted together: a side of a polyline goes with the side next to it in the same polyline only. Nothing changed.",
+                "Objects 3 (line) and 4 (line) cannot be chamfered by 5 and 70: the cut would reach object 4 (line) 70 from the corner at 300,0, and it ends 60 from there. Nothing changed.",
+                "Object 5 (arc) is not straight: chamfer cuts the corner between two lines, or two straight sides of a polyline. Nothing changed.",
+                "Objects 3 (line) and 4 (line) cannot be chamfered by 10 at 90 degrees: a cut that leaves object 3 (line) at that angle never reaches object 4 (line). Nothing changed.",
+            ]
+        );
+        assert_eq!(b.d.entities, before);
+        // after a refusal the command asks for a first object again, and goes on working
+        assert_eq!(b.c.prompt(), CHAMFER);
+        b.run(&["", "fillet 20 250,0 300,30"]);
+        assert_eq!(b.c.prompt(), FILLET_MORE);
+        assert_eq!(b.d.entities[2..4], [a_line(200.0, 0.0, 280.0, 0.0), a_line(300.0, 20.0, 300.0, 60.0)]);
+        assert_eq!(b.d.entities.len(), before.len() + 1);
+    }
+
+    #[test]
+    fn undo_in_fillet_and_chamfer_takes_back_the_corner_made_last() {
+        let mut b = Bench::new();
+        b.run(&["line 0,0 100,0", "line 100,0 100,60", "rectangle 200,0 @100,60"]);
+        let before = b.d.entities.clone();
+        b.run(&["fillet 10 50,0 100,30 250,0 300,30"]);
+        assert_eq!(b.d.entities.len(), 4);
+        b.run(&["undo"]);
+        assert_eq!(*infos(&b).last().unwrap(), "Object 3 is as it was.");
+        assert_eq!(b.d.entities[2], before[2]);
+        // with a first object pointed at, undo lets go of it as well
+        b.run(&["250,0"]);
+        assert_eq!(b.c.prompt(), FILLET_SECOND);
+        b.run(&["u"]);
+        assert_eq!(*infos(&b).last().unwrap(), "Objects 1 and 2 are as they were, and object 4 is gone again.");
+        assert_eq!((b.c.prompt(), &b.d.entities), (FILLET, &before));
+        b.run(&["u"]);
+        assert_eq!(b.errors(), ["Nothing to undo: nothing has been filleted since the command began."]);
+        // a sharp corner added nothing, so nothing is taken away with it
+        b.run(&["", "line 0,-200 40,-170", "line 100,-200 90,-170", "chamfer 0 0 20,-185 95,-185", "undo"]);
+        assert_eq!(*infos(&b).last().unwrap(), "Objects 4 and 5 are as they were.");
+        assert_eq!(b.d.entities[3..], [a_line(0.0, -200.0, 40.0, -170.0), a_line(100.0, -200.0, 90.0, -170.0)]);
+        // what an earlier run of the command made is not this run's to take back
+        b.run(&["20,-185 95,-185", "", "chamfer 2 2", "undo"]);
+        assert_eq!(b.errors()[1], "Nothing to undo: nothing has been chamfered since the command began.");
+        assert_eq!(b.d.entities[3..], [a_line(0.0, -200.0, 80.0, -140.0), a_line(100.0, -200.0, 80.0, -140.0)]);
+    }
+
+    #[test]
+    fn fillet_by_the_same_typed_points_makes_the_same_corner_at_any_zoom() {
+        let mut results = Vec::new();
+        for zoom in ["zoom 0.01", "zoom 1", "zoom 250"] {
+            let mut b = Bench::new();
+            b.run(&[zoom, "", "line 20,100 100,100", "line 30,140 60,180", "rectangle 200,0 @100,60"]);
+            b.run(&["fillet 5 50,100 45,160 250,0 300,30", "", "chamfer 5 3 300,30 250,60", ""]);
+            assert!(b.errors().is_empty(), "{:?}", b.errors());
+            results.push(b.d.entities);
+        }
+        assert_eq!(results[0], results[1]);
+        assert_eq!(results[1], results[2]);
+        assert_eq!(results[0][..2], [a_line(10.0, 100.0, 100.0, 100.0), a_line(6.0, 108.0, 60.0, 180.0)]);
+        assert_eq!(results[0][3], an_arc(p(10.0, 105.0), 5.0, p(6.0, 108.0), p(10.0, 100.0)));
+    }
+
+    #[test]
+    fn a_click_fillets_the_objects_under_the_mouse_and_the_arc_is_known_beforehand() {
+        let mut b = Bench::new();
+        b.run(&["line -50,0 50,0", "line 0,-50 0,50", "rectangle 100,0 @100,60", "fillet 10"]);
+        // while it asks for the first, the one a click would take is marked
+        assert_eq!(b.c.marked(Some(p(30.0, 0.5)), &b.d, &b.v), [0]);
+        assert!(b.c.marked(Some(p(30.0, 20.0)), &b.d, &b.v).is_empty());
+        assert_eq!(b.c.piece(p(30.0, 0.5), &b.d, &b.v), None);
+        // a click on nothing takes nothing
+        b.click(30.0, 20.0);
+        assert_eq!((b.c.prompt(), *infos(&b).last().unwrap()), (FILLET, "Nothing there."));
+        b.click(30.0, 0.5);
+        assert_eq!(b.c.prompt(), FILLET_SECOND);
+        // the first stays marked, with the one under the mouse, and the arc a click there
+        // would make is known: in the corner on the side of each that was pointed at
+        assert_eq!(b.c.marked(Some(p(300.0, 300.0)), &b.d, &b.v), [0]);
+        assert_eq!(b.c.marked(Some(p(0.5, 30.0)), &b.d, &b.v), [0, 1]);
+        assert_eq!(b.c.piece(p(0.5, 30.0), &b.d, &b.v), Some((an_arc(p(10.0, 10.0), 10.0, p(0.0, 10.0), p(10.0, 0.0)), true)));
+        assert_eq!(b.c.piece(p(0.5, -30.0), &b.d, &b.v), Some((an_arc(p(10.0, -10.0), 10.0, p(10.0, 0.0), p(0.0, -10.0)), true)));
+        assert_eq!(b.c.piece(p(300.0, 300.0), &b.d, &b.v), None);
+        assert_eq!(b.c.piece(p(150.0, 0.5), &b.d, &b.v), None, "a line and a side of a polyline make no corner");
+        assert_eq!(b.d.entities.len(), 3, "looking changes nothing");
+        b.click(0.5, 30.0);
+        assert_eq!(b.d.entities[..2], [a_line(10.0, 0.0, 50.0, 0.0), a_line(0.0, 10.0, 0.0, 50.0)]);
+        assert_eq!(b.d.entities[3], an_arc(p(10.0, 10.0), 10.0, p(0.0, 10.0), p(10.0, 0.0)));
+        assert_eq!(b.c.prompt(), FILLET_MORE);
+        // two sides of the plate: the arc that would become a side of it
+        b.click(150.0, 0.5);
+        assert_eq!(b.c.marked(Some(p(199.5, 30.0)), &b.d, &b.v), [2]);
+        assert_eq!(b.c.piece(p(199.5, 30.0), &b.d, &b.v), Some((an_arc(p(190.0, 10.0), 10.0, p(190.0, 0.0), p(200.0, 10.0)), true)));
+        b.click(199.5, 30.0);
+        assert_eq!(b.d.entities.len(), 4);
+        // chamfer shows its cut the same way
+        b.run(&["", "chamfer 5 3"]);
+        b.click(150.0, 59.5);
+        assert_eq!(b.c.piece(p(100.5, 30.0), &b.d, &b.v), Some((a_line(105.0, 60.0, 100.0, 57.0), true)));
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+    }
+
+    // Break, join and explode.
+
+    const BREAK: &str = "break - click the object to break (or type a point on it; Enter ends):";
+    const BREAK_MORE: &str = "break - click the object to break (or type a point on it, undo; Enter ends):";
+    const BREAK_AT: &str = "break - the point to break it at:";
+    const BREAK_SECOND: &str = "break - second point, to take out the piece between (Enter breaks at the first point only):";
+    const BREAK_ROUND: &str = "break - second point; the piece counterclockwise from the first to it is taken out:";
+
+    #[test]
+    fn break_asks_for_an_object_then_a_point_and_a_second_point_or_enter() {
+        let mut b = Bench::new();
+        b.run(&["line 0,0 100,0", "", "break"]);
+        assert_eq!(b.c.prompt(), BREAK);
+        b.run(&["50,3"]);
+        assert_eq!(b.c.prompt(), BREAK_AT);
+        b.run(&["40,0"]);
+        assert_eq!((b.c.prompt(), b.d.entities.len()), (BREAK_SECOND, 1));
+        // Enter with no second point breaks at the first
+        b.run(&[""]);
+        assert_eq!(b.d.entities, [a_line(0.0, 0.0, 40.0, 0.0), a_line(40.0, 0.0, 100.0, 0.0)]);
+        assert_eq!(
+            *infos(&b).last().unwrap(),
+            "Object 1 (line) broken at 40,0: it now runs from 0,0 to 40,0, and the piece beyond, from 40,0 to 100,0, is object 2."
+        );
+        // the command goes on with the next object; a second point takes out the piece between
+        assert_eq!(b.c.prompt(), BREAK_MORE);
+        b.run(&["70,0 60,0 80,0"]);
+        assert_eq!(b.d.entities, [a_line(0.0, 0.0, 40.0, 0.0), a_line(40.0, 0.0, 60.0, 0.0), a_line(80.0, 0.0, 100.0, 0.0)]);
+        assert_eq!(
+            *infos(&b).last().unwrap(),
+            "Object 2 (line) broken between 60,0 and 80,0: it now runs from 40,0 to 60,0, and the piece beyond, from 80,0 to 100,0, is object 3."
+        );
+        // Enter ends the command, and Enter again starts it afresh
+        b.run(&[""]);
+        assert_eq!(b.c.prompt(), "Command:");
+        b.run(&[""]);
+        assert_eq!(b.c.prompt(), BREAK);
+        // by its short name, with a second point measured from the first; a second point past
+        // the end takes the piece out up to the end
+        b.run(&["", "br 20,0 10,0 @5,0", "90,0 95,0 120,0"]);
+        assert_eq!(b.d.entities[0], a_line(0.0, 0.0, 10.0, 0.0));
+        assert_eq!(b.d.entities[2..], [a_line(80.0, 0.0, 95.0, 0.0), a_line(15.0, 0.0, 40.0, 0.0)]);
+        assert_eq!(
+            *infos(&b).last().unwrap(),
+            "Object 3 (line) broken between 95,0 and 100,0, which takes that end of it off: it now runs from 80,0 to 95,0. 120,0 is not on it, so the point of it nearest that is used, 100,0."
+        );
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+    }
+
+    #[test]
+    fn break_lands_on_the_object_and_takes_snaps_for_its_points() {
+        let mut b = Bench::new();
+        // a line on a 3-4-5 slope, crossed by a level line at 15,20
+        b.run(&["line 0,0 30,40", "line 0,20 40,20", ""]);
+        // a typed point off the line stands for the nearest point of the line, and the report says so
+        b.run(&["break 3,4 15,20.5", ""]);
+        assert_eq!(b.d.entities[0], a_line(0.0, 0.0, 15.24, 20.32));
+        assert_eq!(b.d.entities[2], a_line(15.24, 20.32, 30.0, 40.0));
+        assert_eq!(
+            *infos(&b).last().unwrap(),
+            "Object 1 (line) broken at 15.24,20.32: it now runs from 0,0 to 15.24,20.32, and the piece beyond, from 15.24,20.32 to 30,40, is object 3. 15,20.5 is not on it, so the point of it nearest that is used, 15.24,20.32."
+        );
+        // undo, and the same line broken where the level line crosses it, by a snap word
+        b.run(&["u", "3,4 int 14,19", ""]);
+        assert_eq!(b.d.entities, [a_line(0.0, 0.0, 15.0, 20.0), a_line(0.0, 20.0, 40.0, 20.0), a_line(15.0, 20.0, 30.0, 40.0)]);
+        // and the level line at its middle, and between a point and the end of the other line
+        b.run(&["30,20 mid 30,20", "", "30,20 25,20 end 45,20", ""]);
+        assert_eq!(b.d.entities[1], a_line(0.0, 20.0, 20.0, 20.0));
+        assert_eq!(b.d.entities[3..], [a_line(20.0, 20.0, 25.0, 20.0)]);
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+        // an arc: its two pieces keep its centre and radius; a circle becomes an arc
+        let mut b = Bench::new();
+        b.run(&["arc c 0,100 50,100 0,150", "circle 200,0 50", "break 40,130 80,160", ""]);
+        assert_eq!(b.d.entities[0], an_arc(p(0.0, 100.0), 50.0, p(50.0, 100.0), p(40.0, 130.0)));
+        assert_eq!(b.d.entities[2], an_arc(p(0.0, 100.0), 50.0, p(40.0, 130.0), p(0.0, 150.0)));
+        b.run(&["250,0 250,0"]);
+        assert_eq!(b.c.prompt(), BREAK_ROUND);
+        b.run(&["200,50"]);
+        assert_eq!(b.d.entities[1], an_arc(p(200.0, 0.0), 50.0, p(200.0, 50.0), p(250.0, 0.0)));
+        assert_eq!(
+            *infos(&b).last().unwrap(),
+            "Object 2 (circle) broken between 250,0 and 200,50: the piece counterclockwise from the first to the second is taken out, and it is now an arc from 200,50 round to 250,0."
+        );
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+    }
+
+    #[test]
+    fn a_break_that_cannot_be_made_is_refused_and_the_drawing_is_left_alone() {
+        let mut b = Bench::new();
+        b.run(&["line 0,0 100,0", "circle 200,0 50", "rectangle 300,0 @100,60", "arc c 0,100 50,100 0,150"]);
+        let original = b.d.entities.clone();
+        b.run(&["break 50,0 100,0", ""]);
+        assert_eq!(b.errors(), ["100,0 is an end of object 1 (line), and a break there cuts nothing off. Nothing changed."]);
+        assert_eq!(b.c.prompt(), BREAK, "back to asking for an object");
+        b.c.log.clear();
+        b.run(&["50,0 -10,0 110,0"]);
+        assert_eq!(b.errors(), ["Those two points take in the whole of object 1 (line), from end to end; delete takes an object out whole. Nothing changed."]);
+        b.c.log.clear();
+        // a circle at one point, at its centre, and between two points that are one
+        b.run(&["250,0 250,0", ""]);
+        assert!(b.errors()[0].starts_with("Object 2 (circle) cannot be broken at one point: it would still be the whole circle."));
+        b.run(&["250,0 200,0"]);
+        assert_eq!(b.errors()[1], "200,0 is the center of object 2 (circle), as near one point of it as another; give a point on it. Nothing changed.");
+        assert_eq!(b.c.prompt(), BREAK_AT, "the point is asked for again");
+        b.run(&["250,0 300,0"]);
+        assert!(b.errors()[2].starts_with("Both points are at 250,0 on object 2 (circle);"));
+        // a polyline is refused when it is pointed at
+        b.run(&["350,0"]);
+        assert_eq!(b.errors()[3], "Object 3 (polyline) cannot be broken: break cuts lines, arcs and circles. Explode it first, then break the side. Nothing changed.");
+        assert_eq!(b.c.prompt(), BREAK);
+        // off the end of an arc
+        b.run(&["40,130 -40,130", ""]);
+        assert_eq!(b.errors()[4], "The point of object 4 (arc) nearest -40,130 is its end at 0,150, and a break there cuts nothing off. Nothing changed.");
+        // words that are no points, and nothing to undo
+        b.run(&["here"]);
+        assert_eq!(b.errors()[5], "\"here\" is not an object. Click one, or type a point on it such as 10,20, or undo.");
+        b.run(&["50,0 there"]);
+        assert_eq!(b.errors()[6], "\"there\" is not a point. Type 10,20 or @5,0, or click; a snap word such as int or mid may come first.");
+        b.run(&["u"]);
+        assert_eq!(b.errors()[7], "Nothing to undo: nothing has been broken since the command began.");
+        assert_eq!(b.d.entities, original);
+        // Escape in the middle leaves everything as it was
+        b.run(&["50,0 40,0"]);
+        b.c.cancel();
+        assert_eq!((b.c.prompt(), &b.d.entities), ("Command:", &original));
+    }
+
+    #[test]
+    fn undo_in_break_puts_the_object_back_and_takes_the_piece_beyond_away() {
+        let mut b = Bench::new();
+        b.run(&["line 0,0 100,0", "circle 200,0 50", "select all", ""]);
+        let original = b.d.entities.clone();
+        b.run(&["break 50,0 40,0 60,0", "250,0 250,0 200,50"]);
+        assert_eq!(b.d.entities.len(), 3);
+        assert_eq!(b.c.selection(), [0, 1, 2], "the piece beyond is selected as the line was");
+        b.c.log.clear();
+        b.run(&["u"]);
+        assert_eq!(b.d.entities[1], original[1]);
+        b.run(&["undo"]);
+        assert_eq!(b.d.entities, original);
+        assert_eq!(b.c.selection(), [0, 1]);
+        assert_eq!(infos(&b), ["Object 2 (circle) is as it was.", "Object 1 (line) is as it was, and object 3 is gone again."]);
+        assert_eq!(b.c.prompt(), BREAK);
+        // undo while a point is being asked for goes back to asking for an object
+        b.run(&["50,0 40,0", "", "50,0 45,0"]);
+        assert_eq!(b.c.prompt(), BREAK_SECOND);
+        b.run(&["u"]);
+        assert_eq!((b.c.prompt(), &b.d.entities), (BREAK, &original));
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+    }
+
+    #[test]
+    fn a_click_breaks_the_object_under_the_mouse_and_the_piece_is_known_beforehand() {
+        let mut b = crossed();
+        b.run(&["break"]);
+        // while it asks for the object, the one a click would take is marked
+        assert_eq!(b.c.marked(Some(p(50.0, 0.5)), &b.d, &b.v), [0]);
+        b.click(50.0, 10.0);
+        assert_eq!((b.c.prompt(), *infos(&b).last().unwrap()), (BREAK, "Nothing there."));
+        b.click(50.0, 0.5);
+        assert_eq!(b.c.prompt(), BREAK_AT);
+        // the object taken stays marked, wherever the mouse is, while its point is asked for
+        assert_eq!(b.c.marked(Some(p(30.5, 10.0)), &b.d, &b.v), [0]);
+        assert_eq!(b.c.piece(p(50.0, 0.5), &b.d, &b.v), None);
+        // a click near where an upright crosses it gives that very point, which is the middle
+        // of the upright too
+        b.click(30.5, 0.5);
+        assert_eq!(echoes(&b).last().unwrap(), &"break - the point to break it at: mid 30,0");
+        assert_eq!(b.c.prompt(), BREAK_SECOND);
+        // the piece a second click would take out is known: from the first point to the point
+        // the click would give, which near the other crossing is that crossing
+        assert_eq!(b.c.piece(p(50.0, 3.0), &b.d, &b.v), Some((a_line(30.0, 0.0, 50.0, 0.0), false)));
+        assert_eq!(b.c.piece(p(69.5, -0.5), &b.d, &b.v), Some((a_line(30.0, 0.0, 70.0, 0.0), false)));
+        assert!(b.c.marked(Some(p(50.0, 0.5)), &b.d, &b.v).is_empty(), "the piece is shown, not the whole object");
+        assert_eq!(b.d.entities.len(), 3, "looking changes nothing");
+        b.click(69.5, -0.5);
+        assert_eq!(b.d.entities[0], a_line(0.0, 0.0, 30.0, 0.0));
+        assert_eq!(b.d.entities[3], a_line(70.0, 0.0, 100.0, 0.0));
+        assert_eq!(b.c.prompt(), BREAK_MORE);
+        // a click on a circle is the point of the circle under the mouse, not its centre, which
+        // a click on a circle gives any other command; the centre is still there for the asking
+        b.run(&["", "circle 60,60 20", "break"]);
+        b.click(40.0, 60.0);
+        assert_eq!(b.c.snap_at(p(60.25, 80.0), &b.d, &b.v), None);
+        b.click(60.0, 80.0);
+        assert_eq!(b.c.piece(p(40.0, 60.0), &b.d, &b.v), Some((an_arc(p(60.0, 60.0), 20.0, p(60.0, 80.0), p(40.0, 60.0)), false)));
+        b.click(40.0, 60.0);
+        assert_eq!(b.d.entities[4], an_arc(p(60.0, 60.0), 20.0, p(40.0, 60.0), p(60.0, 80.0)));
+        b.run(&["", "circle 60,60 30", "break 60,90 cen"]);
+        assert_eq!(b.c.snap_at(p(60.0, 80.25), &b.d, &b.v).map(|snap| snap.point), Some(p(60.0, 60.0)));
+        b.run(&["", "line 0,0 5,5"]);
+        assert_eq!(b.c.snap_at(p(60.0, 90.25), &b.d, &b.v).map(|snap| snap.point), Some(p(60.0, 60.0)));
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+    }
+
+    #[test]
+    fn break_by_the_same_typed_points_makes_the_same_pieces_at_any_zoom() {
+        let run = |zoom: &str| {
+            let mut b = Bench::new();
+            b.run(&["line 0,0 30,40", "circle 200,0 50", "arc c 0,100 50,100 0,150", zoom]);
+            b.run(&["break 3,4 15,20.5", "", "250,0 300,0 215,20", "40,130 30,140 40,130", ""]);
+            assert!(b.errors().is_empty(), "{:?}", b.errors());
+            b.d.entities
+        };
+        assert_eq!(run("zoom 0.01"), run("zoom 50"));
+        assert_eq!(run("zoom 1").len(), 5);
+    }
+
+    const JOIN_SELECT: &str = "join - select objects: click, drag, or type w, c, all, last, r (Enter joins):";
+    const EXPLODE_SELECT: &str = "explode - select objects: click, drag, or type w, c, all, last, r (Enter explodes):";
+
+    /// A plate 100 x 60 with its bottom right corner rounded at radius 10, as four lines and
+    /// an arc drawn in no particular order, and a circle that is no part of it.
+    fn loose_plate() -> Bench {
+        let mut b = Bench::new();
+        b.run(&["line 100,10 100,60", "", "line 0,0 90,0", "", "circle 50,30 10", "arc c 90,10 90,0 100,10"]);
+        b.run(&["line 0,60 100,60", "", "line 0,60 0,0", ""]);
+        assert!(b.errors().is_empty());
+        b.c.log.clear();
+        b
+    }
+
+    fn outline(corners: &[(f64, f64, f64)], closed: bool) -> Entity {
+        Entity::Polyline { verts: corners.iter().map(|&(x, y, bulge)| v(x, y, bulge)).collect(), closed }
+    }
+
+    const QUARTER: f64 = 0.41421356237309503;
+
+    #[test]
+    fn join_makes_one_object_of_the_selection() {
+        let mut b = loose_plate();
+        let circle = b.d.entities[2].clone();
+        // with nothing selected it asks what to join, and joins at Enter
+        b.run(&["join"]);
+        assert_eq!(b.c.prompt(), JOIN_SELECT);
+        b.run(&["w -5,-5 105,65", "r 50,20"]);
+        assert_eq!(b.d.entities.len(), 6, "nothing is joined before Enter");
+        b.run(&[""]);
+        assert_eq!(b.c.prompt(), "Command:");
+        // one closed polyline in the place of the first of them, which runs the way that one
+        // did; the circle moves up behind it
+        let plate = outline(&[(100.0, 10.0, 0.0), (100.0, 60.0, 0.0), (0.0, 60.0, 0.0), (0.0, 0.0, 0.0), (90.0, 0.0, QUARTER)], true);
+        assert_eq!(b.d.entities, [plate, circle]);
+        assert_eq!(*infos(&b).last().unwrap(), "Objects 1, 2, 4, 5 and 6 joined into one closed polyline of 5 sides: it is object 1 of 2.");
+        assert_eq!(b.c.selection(), [0], "what was made is what is selected");
+        // Enter on the empty prompt does not join again
+        b.run(&[""]);
+        assert_ne!(b.c.prompt(), "Command:");
+        b.run(&[""]);
+        // with a selection it acts at once: two lines in one line become one line
+        b.run(&["line 200,0 240,0", "", "line 300,0 240,0", "", "select none w 190,-5 310,5", "", "j"]);
+        assert_eq!(b.d.entities[2..], [a_line(200.0, 0.0, 300.0, 0.0)]);
+        assert_eq!(*infos(&b).last().unwrap(), "Objects 3 and 4 joined into one line from 200,0 to 300,0: it is object 3 of 3.");
+        // and two arcs of one circle one arc
+        b.run(&["arc c 0,100 50,100 40,130", "arc c 0,100 40,130 0,150", "select none last 45,110", "", "join"]);
+        assert_eq!(b.d.entities[3..], [an_arc(p(0.0, 100.0), 50.0, p(50.0, 100.0), p(0.0, 150.0))]);
+        assert_eq!(*infos(&b).last().unwrap(), "Objects 4 and 5 joined into one arc from 50,100 round to 0,150, about 0,100: it is object 4 of 4.");
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+    }
+
+    #[test]
+    fn a_join_that_cannot_be_made_is_refused_and_the_drawing_is_left_alone() {
+        let mut b = Bench::new();
+        b.run(&["line 0,0 100,0", "", "line 100.001,0 100,60", "", "line 40,-50 160,-50", "", "circle 50,30 10", "line 0,-50 100,-50", ""]);
+        let original = b.d.entities.clone();
+        b.run(&["select 50,0 100,30", "", "join"]);
+        assert_eq!(
+            b.errors(),
+            ["Object 1 (line) ends at 100,0 and object 2 (line) at 100.001,0: those ends are 0.001 apart and do not touch. Ends are joined only where they are the same point. Nothing changed."]
+        );
+        assert_eq!((b.c.prompt(), b.c.selection()), ("Command:", &[0, 1][..]), "what was selected still is");
+        b.run(&["select none 20,-50 150,-50", "", "join"]);
+        assert_eq!(b.errors()[1], "Object 3 (line) and object 5 (line) overlap: both run from 40,-50 to 100,-50. Pieces that lie over each other are not joined. Nothing changed.");
+        b.run(&["select none 50,0 60,30", "", "join"]);
+        assert_eq!(b.errors()[2], "Object 4 (circle) has no end to join anything to. Nothing changed.");
+        b.run(&["select none 50,0", "", "join"]);
+        assert_eq!(b.errors()[3], "Join needs two or more objects that meet end to end, and one is selected. Nothing changed.");
+        // nothing chosen, nothing joined
+        b.run(&["select none", "", "join", ""]);
+        assert_eq!((*infos(&b).last().unwrap(), b.errors().len()), ("Nothing is selected.", 4));
+        assert_eq!(b.d.entities, original);
+    }
+
+    #[test]
+    fn explode_takes_the_polylines_of_the_selection_apart() {
+        let mut b = Bench::new();
+        b.run(&["line 0,-50 100,-50", "", "rectangle 0,0 @100,60", "fillet 10 50,0 100,30", "", "circle 50,30 10"]);
+        b.c.log.clear();
+        // with nothing selected it asks what to explode, and explodes at Enter
+        b.run(&["explode"]);
+        assert_eq!(b.c.prompt(), EXPLODE_SELECT);
+        b.run(&["50,0"]);
+        assert_eq!(b.d.entities.len(), 3, "nothing is exploded before Enter");
+        b.run(&[""]);
+        assert_eq!(b.c.prompt(), "Command:");
+        // the first side in the place of the polyline and the others after everything else, so
+        // that the line and the circle keep their places; the arc is about 90,10 to the last bit
+        assert_eq!(
+            b.d.entities,
+            [
+                a_line(0.0, -50.0, 100.0, -50.0),
+                a_line(0.0, 0.0, 90.0, 0.0),
+                Entity::Circle { center: p(50.0, 30.0), radius: 10.0 },
+                an_arc(p(90.0, 10.0), 10.0, p(90.0, 0.0), p(100.0, 10.0)),
+                a_line(100.0, 10.0, 100.0, 60.0),
+                a_line(100.0, 60.0, 0.0, 60.0),
+                a_line(0.0, 60.0, 0.0, 0.0),
+            ]
+        );
+        assert_eq!(
+            infos(&b),
+            ["Object 2 (polyline) selected; 1 in the selection.", "Object 2 (polyline, closed) exploded into 4 lines and 1 arc: side 1 is still object 2, and sides 2 to 5 are objects 4 to 7."]
+        );
+        assert_eq!(b.c.selection(), [1, 3, 4, 5, 6], "the sides are what is selected");
+        // so that join, straight after, makes the polyline again, vertex for vertex
+        b.run(&["join"]);
+        assert_eq!(b.d.entities.len(), 3);
+        assert_eq!(b.d.entities[1], outline(&[(0.0, 0.0, 0.0), (90.0, 0.0, QUARTER), (100.0, 10.0, 0.0), (100.0, 60.0, 0.0), (0.0, 60.0, 0.0)], true));
+        // with a selection it acts at once; what is one piece already stays and is named
+        b.run(&["polyline 200,0 240,0 a 240,30", "", "select all", "", "xp"]);
+        assert_eq!(b.d.entities.len(), 9);
+        assert_eq!(b.d.entities[3], a_line(200.0, 0.0, 240.0, 0.0));
+        assert_eq!(b.d.entities[8], an_arc(p(240.0, 15.0), 15.0, p(240.0, 0.0), p(240.0, 30.0)));
+        let said = infos(&b);
+        assert_eq!(
+            said[said.len() - 3..],
+            [
+                "Object 2 (polyline, closed) exploded into 4 lines and 1 arc: side 1 is still object 2, and sides 2 to 5 are objects 5 to 8.",
+                "Object 4 (polyline, open) exploded into 1 line and 1 arc: side 1 is still object 4, and side 2 is object 9.",
+                "Objects 1 and 3 are one piece each already and stay as they are.",
+            ]
+        );
+        assert_eq!(b.c.selection(), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+        // nothing but single pieces: refused, and Enter does not explode again
+        let before = b.d.entities.clone();
+        b.run(&["select none 50,-50", "", "explode"]);
+        assert_eq!(b.errors(), ["Object 1 (line) is one piece already; explode takes polylines apart. Nothing changed."]);
+        b.run(&["select all", "", "explode"]);
+        assert_eq!(b.errors()[1], "None of the 9 objects selected is a polyline; explode takes polylines apart. Nothing changed.");
+        b.run(&[""]);
+        assert_ne!(b.c.prompt(), "Command:");
+        assert_eq!(b.d.entities, before);
+    }
+
+    const ARRAY_KIND: &str = "array - r for rows and columns, or p for round a center:";
+    const ARRAY_ROWS: &str = "array - number of rows, counting the one the objects are in:";
+    const ARRAY_COLS: &str = "array - number of columns, counting the one the objects are in:";
+    const ARRAY_UP: &str = "array - distance from each row to the next one up (negative for down):";
+    const ARRAY_ACROSS: &str = "array - distance from each column to the next one to the right (negative for left):";
+    const ARRAY_CENTER: &str = "array - center point to go round:";
+    const ARRAY_COUNT: &str = "array - how many in all, counting the original:";
+    const ARRAY_FILL: &str = "array - angle to fill, in degrees counterclockwise (negative for clockwise; Enter for 360):";
+    const ARRAY_TURN: &str = "array - turn the copies as they go round? y or n (Enter for y):";
+    const ARRAY_CARRIED: &str = "array - point of the objects that is carried round (Enter for the middle of them):";
+
+    fn circles(b: &Bench) -> Vec<(f64, f64, f64)> {
+        b.d.entities
+            .iter()
+            .filter_map(|e| match e {
+                Entity::Circle { center, radius } => Some((center.x, center.y, *radius)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn array_asks_for_rows_and_columns_and_how_far_apart_they_are() {
+        let mut b = Bench::new();
+        b.run(&["circle 10.1,5 2", "select last", "", "array"]);
+        assert_eq!(*infos(&b).last().unwrap(), "1 object selected.");
+        assert_eq!(b.c.prompt(), ARRAY_KIND);
+        b.run(&["r"]);
+        assert_eq!(b.c.prompt(), ARRAY_ROWS);
+        b.run(&["2"]);
+        assert_eq!(b.c.prompt(), ARRAY_COLS);
+        b.run(&["4"]);
+        assert_eq!(b.c.prompt(), ARRAY_UP);
+        b.run(&["12.7"]);
+        assert_eq!((b.c.prompt(), b.d.entities.len()), (ARRAY_ACROSS, 1));
+        b.run(&["25.4"]);
+        assert_eq!(b.c.prompt(), "Command:");
+        // the rest of the first row, then the row above; every one an exact number of spacings on
+        assert_eq!(
+            circles(&b),
+            [(10.1, 5.0, 2.0), (35.5, 5.0, 2.0), (60.9, 5.0, 2.0), (86.3, 5.0, 2.0), (10.1, 17.7, 2.0), (35.5, 17.7, 2.0), (60.9, 17.7, 2.0), (86.3, 17.7, 2.0)]
+        );
+        assert_eq!(
+            *infos(&b).last().unwrap(),
+            "Arrayed 1 object in 2 rows upwards, 12.7 apart, and 4 columns to the right, 25.4 apart: the 7 copies are objects 2 to 8."
+        );
+        // the original stays selected, so the next array starts from it again
+        assert_eq!(b.c.selection(), [0]);
+        // one row asks for one distance only, and so does one column; all on one line, by
+        // the short name, leftwards and downwards
+        b.run(&["ar r 1 3 -0.1"]);
+        assert_eq!(circles(&b)[8..], [(10.0, 5.0, 2.0), (9.9, 5.0, 2.0)]);
+        assert_eq!(*infos(&b).last().unwrap(), "Arrayed 1 object in a row of 3 to the left, 0.1 apart: the 2 copies are objects 9 to 10.");
+        b.run(&["array rows 2 1 -7.5"]);
+        assert_eq!(circles(&b)[10..], [(10.1, -2.5, 2.0)]);
+        assert_eq!(*infos(&b).last().unwrap(), "Arrayed 1 object in a column of 2 downwards, 7.5 apart: the copy is object 11.");
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+        // with nothing selected it asks what to copy first; several objects go together
+        let mut b = Bench::new();
+        b.run(&["line 0,0 10,0", "", "circle 5,5 1", "array"]);
+        assert_eq!(b.c.prompt(), "array - select objects: click, drag, or type w, c, all, last, r (Enter when done):");
+        b.run(&["all", "", "r 2 2 20 30"]);
+        assert_eq!(b.d.entities.len(), 8);
+        assert_eq!(b.d.entities[2..4], [a_line(30.0, 0.0, 40.0, 0.0), Entity::Circle { center: p(35.0, 5.0), radius: 1.0 }]);
+        assert_eq!(b.d.entities[4..6], [a_line(0.0, 20.0, 10.0, 20.0), Entity::Circle { center: p(5.0, 25.0), radius: 1.0 }]);
+        assert_eq!(b.d.entities[6..], [a_line(30.0, 20.0, 40.0, 20.0), Entity::Circle { center: p(35.0, 25.0), radius: 1.0 }]);
+        assert_eq!(
+            *infos(&b).last().unwrap(),
+            "Arrayed 2 objects in 2 rows upwards, 20 apart, and 2 columns to the right, 30 apart: the 6 copies are objects 3 to 8."
+        );
+        // Enter with nothing chosen gives up, and Enter at a question ends the command
+        b.run(&["select none", "", "array", ""]);
+        assert_eq!((b.c.prompt(), *infos(&b).last().unwrap()), ("Command:", "Nothing is selected."));
+        b.run(&["array last", "", "r 3", ""]);
+        assert_eq!((b.c.prompt(), b.d.entities.len()), ("Command:", 8));
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+    }
+
+    #[test]
+    fn array_round_a_center_asks_how_many_and_the_angle_they_fill() {
+        let rise = 1875f64.sqrt();
+        let mut b = Bench::new();
+        b.run(&["circle 50,0 5", "select last", "", "array p"]);
+        assert_eq!(b.c.prompt(), ARRAY_CENTER);
+        b.run(&["0,0"]);
+        assert_eq!(b.c.prompt(), ARRAY_COUNT);
+        b.run(&["6"]);
+        assert_eq!(b.c.prompt(), ARRAY_FILL);
+        b.run(&["360"]);
+        assert_eq!((b.c.prompt(), b.d.entities.len()), (ARRAY_TURN, 1));
+        b.run(&["y"]);
+        assert_eq!(b.c.prompt(), "Command:");
+        // six in all: the sixth is one step short of the first, not on top of it
+        assert_eq!(
+            circles(&b),
+            [(50.0, 0.0, 5.0), (25.0, rise, 5.0), (-25.0, rise, 5.0), (-50.0, 0.0, 5.0), (-25.0, -rise, 5.0), (25.0, -rise, 5.0)]
+        );
+        assert_eq!(
+            *infos(&b).last().unwrap(),
+            "Arrayed 1 object round 0,0, 6 in all through a full turn counterclockwise, 60° apart, each turned as it goes: the 5 copies are objects 2 to 6."
+        );
+        assert_eq!(b.c.selection(), [0]);
+        // Enter for the angle is 360 and Enter for the last question is yes
+        let all_round = b.d.entities.clone();
+        let mut b = Bench::new();
+        b.run(&["circle 50,0 5", "array last", "", "polar 0,0 6", "", ""]);
+        assert_eq!(b.d.entities, all_round);
+        // less than a full turn ends on the angle: 4 through 90 are 30 apart; negative is clockwise
+        b.run(&["array p 0,0 4 -90 y"]);
+        assert_eq!(circles(&b)[6..], [(rise, -25.0, 5.0), (25.0, -rise, 5.0), (0.0, -50.0, 5.0)]);
+        assert_eq!(
+            *infos(&b).last().unwrap(),
+            "Arrayed 1 object round 0,0, 4 in all through 90° clockwise, 30° apart, each turned as it goes: the 3 copies are objects 7 to 9."
+        );
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+
+        // turned, a rectangle points along the radius; not turned, it stays as it stands and
+        // the point given is carried round
+        let mut b = Bench::new();
+        b.run(&["rectangle 40,-2 @10,4", "select last", "", "array p 0,0 4 360 y"]);
+        assert_eq!(b.d.entities[1], Entity::straight(vec![p(2.0, 40.0), p(2.0, 50.0), p(-2.0, 50.0), p(-2.0, 40.0)], true));
+        b.run(&["array p 0,0 4 360 n"]);
+        assert_eq!((b.c.prompt(), b.d.entities.len()), (ARRAY_CARRIED, 4));
+        // its corner at 40,-2 goes to 2,40, then to -40,2 and to -2,-40
+        b.run(&["40,-2"]);
+        assert_eq!(b.d.entities[4], rect(2.0, 40.0, 12.0, 44.0));
+        assert_eq!(b.d.entities[5], rect(-40.0, 2.0, -30.0, 6.0));
+        assert_eq!(b.d.entities[6], rect(-2.0, -40.0, 8.0, -36.0));
+        assert_eq!(
+            *infos(&b).last().unwrap(),
+            "Arrayed 1 object round 0,0, 4 in all through a full turn counterclockwise, 90° apart, not turned, carried by 40,-2: the 3 copies are objects 5 to 7."
+        );
+        // Enter carries it by the middle of what is selected, and says where that is
+        b.run(&["array p 0,0 2 180 n", ""]);
+        assert_eq!(b.d.entities[7], rect(-50.0, -2.0, -40.0, 2.0));
+        let said = infos(&b);
+        assert_eq!(
+            said[said.len() - 2..],
+            [
+                "  the middle, 45,0",
+                "Arrayed 1 object round 0,0, 2 in all through 180° counterclockwise, 180° apart, not turned, carried by 45,0: the copy is object 8."
+            ]
+        );
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+    }
+
+    #[test]
+    fn the_center_of_an_array_takes_snaps_and_clicks() {
+        // the centre of the big circle by name from a typed point, and by a click on it
+        let rise = 1875f64.sqrt();
+        for clicked in [false, true] {
+            let mut b = Bench::new();
+            b.run(&["circle 100.1,50.2 70", "circle 150.1,50.2 4", "select last", "", "array p"]);
+            assert!(b.c.snap_at(p(100.5, 50.0), &b.d, &b.v).is_some());
+            if clicked {
+                b.click(100.5, 50.0);
+                assert_eq!(*echoes(&b).last().unwrap(), format!("{ARRAY_CENTER} cen 100.1,50.2"));
+            } else {
+                b.run(&["cen 31,50"]);
+                assert_eq!(*infos(&b).last().unwrap(), "  cen at 100.1,50.2");
+            }
+            assert_eq!(b.c.prompt(), ARRAY_COUNT);
+            // the numbers are typed: a click answers none of them
+            b.click(0.0, 0.0);
+            assert_eq!(b.c.prompt(), ARRAY_COUNT);
+            b.run(&["3", "", ""]);
+            // 50.2 and 25 times the root of 3 make 93.5012701892219323..., and 50.2 less it
+            // 6.8987298107780676...: the stored numbers nearest those, which adding and taking
+            // away the numbers as they are stored does not reach
+            assert_eq!(circles(&b)[2..], [(75.1, 93.50127018922193, 4.0), (75.1, 6.898729810778067, 4.0)]);
+            assert_ne!(50.2 + rise, 93.50127018922193);
+            assert!(b.errors().is_empty(), "{:?}", b.errors());
+            // the point carried round takes a snap too; the centre of the hole takes it where
+            // a turn would
+            b.run(&["array p 100.1,50.2 3 360 n cen 150,54"]);
+            assert_eq!(circles(&b)[4..], circles(&b)[2..4]);
+            assert!(b.errors().is_empty(), "{:?}", b.errors());
+        }
+    }
+
+    #[test]
+    fn an_array_that_cannot_be_made_is_refused_and_the_drawing_is_left_alone() {
+        let mut b = Bench::new();
+        b.run(&["circle 50,0 5", "circle 0,0 20", "select 55,0", ""]);
+        let before = b.d.entities.clone();
+        // a count under 2 round a centre, at whatever the angle; the question is asked again
+        for count in ["1", "0", "-3"] {
+            b.run(&["array p 0,0", count]);
+            assert_eq!(
+                *b.errors().last().unwrap(),
+                format!("An array round a center needs 2 or more in all, counting the original; {count} would add nothing.")
+            );
+            assert_eq!(b.c.prompt(), ARRAY_COUNT);
+            b.c.cancel();
+        }
+        b.run(&["array p 0,0 2.5"]);
+        assert_eq!(*b.errors().last().unwrap(), "\"2.5\" is not a whole number, and objects are counted. Type one such as 4.");
+        b.run(&["six"]);
+        assert_eq!(*b.errors().last().unwrap(), "\"six\" is not a number of objects. Type a whole number such as 4.");
+        // the angle: not zero, not more than all the way round
+        b.run(&["6 0"]);
+        assert_eq!(*b.errors().last().unwrap(), "The angle to fill cannot be zero; the copies would lie on top of the originals.");
+        b.run(&["360.5"]);
+        assert_eq!(*b.errors().last().unwrap(), "The angle to fill cannot be more than 360 degrees, which is all the way round.");
+        b.run(&["-400"]);
+        assert_eq!(b.errors().len(), 8);
+        b.run(&["wide"]);
+        assert_eq!(*b.errors().last().unwrap(), "\"wide\" is not an angle. Type a number of degrees such as 90, or press Enter for 360.");
+        assert_eq!(b.c.prompt(), ARRAY_FILL);
+        b.run(&["360 maybe"]);
+        assert_eq!(
+            *b.errors().last().unwrap(),
+            "\"maybe\" is not an answer. Type y to turn the copies as they go round, or n to leave them as they stand."
+        );
+        // carried by the centre itself nothing would move; another point is asked for
+        b.run(&["n 0,0"]);
+        assert_eq!(
+            *b.errors().last().unwrap(),
+            "That point is the center itself, so carried round it no copy would move. Give another point of the objects. Nothing changed."
+        );
+        assert_eq!(b.c.prompt(), ARRAY_CARRIED);
+        b.c.cancel();
+        // rows and columns: whole numbers of 1 or more, not one of each, distances not zero
+        b.run(&["array r 0"]);
+        assert_eq!(*b.errors().last().unwrap(), "The number of rows has to be 1 or more; the objects are in the first.");
+        b.run(&["1.5"]);
+        assert_eq!(*b.errors().last().unwrap(), "\"1.5\" is not a whole number, and rows are counted. Type one such as 4.");
+        b.run(&["1 1"]);
+        assert_eq!(
+            *b.errors().last().unwrap(),
+            "One row of one column is the objects as they are and would add nothing; give 2 columns or more."
+        );
+        assert_eq!(b.c.prompt(), ARRAY_COLS);
+        b.run(&["-2"]);
+        assert_eq!(*b.errors().last().unwrap(), "The number of columns has to be 1 or more; the objects are in the first.");
+        b.run(&["3 0"]);
+        assert_eq!(*b.errors().last().unwrap(), "The distance cannot be zero; the copies would lie on top of the originals.");
+        b.run(&["far"]);
+        assert_eq!(*b.errors().last().unwrap(), "\"far\" is not a distance. Type a number such as 25.");
+        assert_eq!(b.c.prompt(), ARRAY_ACROSS);
+        b.c.cancel();
+        b.run(&["array sideways"]);
+        assert_eq!(
+            *b.errors().last().unwrap(),
+            "\"sideways\" is not a kind of array. Type r for rows and columns, or p for round a center."
+        );
+        b.c.cancel();
+        // more than one array may add
+        b.run(&["array r 101 100"]);
+        assert_eq!(
+            *b.errors().last().unwrap(),
+            "10100 places of 1 object would add 10099 objects; the most one array may add is 10000."
+        );
+        assert_eq!(b.c.prompt(), ARRAY_COLS);
+        b.run(&["99 1 1"]);
+        assert_eq!(b.d.entities.len(), 2 + 101 * 99 - 1);
+        b.d.entities.truncate(2);
+        b.run(&["array p 0,0 20000"]);
+        assert_eq!(
+            *b.errors().last().unwrap(),
+            "20000 places of 1 object would add 19999 objects; the most one array may add is 10000."
+        );
+        b.c.cancel();
+        assert_eq!(b.d.entities, before);
+        // a circle about the very centre it would be turned round: every copy would be on it
+        let errors = b.errors().len();
+        b.run(&["select all", "", "array p cen 20,0 6 360 y"]);
+        assert_eq!(
+            b.errors()[errors..],
+            ["Object 2 (circle) turned about 0,0 comes to lie exactly where it is, so a copy of it would be on top of it. \
+              Take it out of the selection first. Nothing changed."]
+        );
+        assert_eq!((b.c.prompt(), &b.d.entities), ("Command:", &before));
+        // a word that is another command takes over
+        b.run(&["array line"]);
+        assert_eq!(b.c.prompt(), "line - first point:");
+        assert_eq!(b.d.entities, before);
+    }
+
+    #[test]
+    fn array_by_the_same_typed_numbers_makes_the_same_copies_at_any_zoom() {
+        let mut seen: Vec<Vec<Entity>> = Vec::new();
+        for zoom in ["zoom 0.05", "zoom 1", "zoom 40"] {
+            let mut b = plate();
+            b.run(&[zoom, "", "select 24,14", "", "array p cen 1,1 6", "", "", "select none last", "", "array r 2 3 7.5 -0.1"]);
+            assert!(b.errors().is_empty(), "{zoom}: {:?}", b.errors());
+            assert_eq!(b.d.entities.len(), 5 + 5 + 5);
+            seen.push(b.d.entities);
+        }
+        assert!(seen[1..].iter().all(|made| *made == seen[0]));
     }
 }

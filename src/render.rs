@@ -108,7 +108,7 @@ fn draw_entity(c: &mut Canvas, view: &View, area: Rect, entity: &Entity, width: 
         Entity::Circle { center, radius } => {
             c.arc(screen(*center), radius * view.scale, None, width, color, dash);
         }
-        Entity::Arc { center, radius, start, end } => {
+        Entity::Arc { center, radius, start, end, .. } => {
             c.arc(screen(*center), radius * view.scale, Some((*start, *end)), width, color, dash);
         }
         Entity::Polyline { .. } => {
@@ -229,6 +229,13 @@ fn draw_drawing_area(c: &mut Canvas, app: &App) {
     }
     for index in app.marked() {
         draw_entity(c, view, area, &app.drawing.entities[index], 2.0, MARKED, None);
+    }
+    // What a click would cut off is marked; what it would add is dashed,
+    // like anything else a click would draw.
+    match app.piece() {
+        Some((piece, false)) => draw_entity(c, view, area, &piece, 2.0, MARKED, None),
+        Some((piece, true)) => draw_entity(c, view, area, &piece, 1.0, PREVIEW, Some(Dash { on: 6.0, off: 4.0 })),
+        None => {}
     }
 
     if let (Some((mx, my)), Some(aim)) = (app.mouse_in_drawing(), app.aim()) {
@@ -1291,5 +1298,65 @@ mod tests {
         assert_eq!(count(&c, area, PREVIEW), 0);
         assert_eq!(c.get(450, 137), SELECTED);
         assert!(c.get(450, 437) != SELECTED && c.get(450, 437) != ENTITY, "nothing is left where it was");
+    }
+
+    #[test]
+    fn trim_marks_the_piece_a_click_would_cut_off_and_extend_dashes_what_it_would_add() {
+        let mut app = three_shapes();
+        let area = app.layout.drawing;
+        // a line down column 500, through the rectangle (rows 237 to 317) and across the level
+        // line (row 437); the rectangle and the level line are the boundaries
+        typed(&mut app, "line 125.125,70.125 125.125,0.125");
+        typed(&mut app, "");
+        typed(&mut app, "select 110.125,50 150.125,10.125");
+        typed(&mut app, "trim");
+        // the mouse beside the part inside the rectangle: that part is marked, two pixels wide,
+        // and the parts above and below are as they were
+        app.handle(Event::MouseMove { x: 503, y: 280 });
+        let c = drawn(&app);
+        assert_eq!(c.get(500, 250), MARKED);
+        assert_eq!(c.get(500, 220), ENTITY);
+        assert_eq!(c.get(500, 380), ENTITY);
+        let lit = count(&c, Rect::new(480, 180, 40, 290), MARKED);
+        assert!((72..=84).contains(&lit), "{lit} marked pixels on a piece 80 long, less where the crosshair lies over it");
+        assert_eq!(count(&c, area, MARKED), lit, "nothing else is marked");
+        assert_eq!(count(&c, area, PREVIEW), 0);
+        // further down, the tail below the level line
+        app.handle(Event::MouseMove { x: 497, y: 460 });
+        let c = drawn(&app);
+        assert_eq!((c.get(500, 445), c.get(500, 280)), (MARKED, ENTITY));
+        // over a boundary that nothing crosses between its ends, and over nothing, nothing is marked
+        app.handle(Event::MouseMove { x: 420, y: 437 });
+        assert_eq!(count(&drawn(&app), area, MARKED), 0);
+        app.handle(Event::MouseMove { x: 300, y: 100 });
+        assert_eq!(count(&drawn(&app), area, MARKED), 0);
+        // the click cuts off what was marked
+        app.handle(Event::MouseDown { button: Button::Left, x: 503, y: 280, shift: false });
+        app.handle(Event::MouseMove { x: 300, y: 100 });
+        let c = drawn(&app);
+        assert!(c.get(500, 280) != ENTITY && c.get(500, 280) != MARKED, "the piece is gone");
+        assert_eq!((c.get(500, 220), c.get(500, 380)), (ENTITY, ENTITY));
+
+        // extend: a stub along column 560 between the rectangle and the level line, rows 357 to
+        // 397; near its upper end, the 40 pixels up to the rectangle are dashed like a rubber band
+        typed(&mut app, "");
+        typed(&mut app, "line 140.125,20.125 140.125,30.125");
+        typed(&mut app, "");
+        typed(&mut app, "extend");
+        app.handle(Event::MouseMove { x: 563, y: 362 });
+        let c = drawn(&app);
+        let dashed = count(&c, Rect::new(560, 318, 1, 39), PREVIEW);
+        assert!((20..=28).contains(&dashed), "{dashed} of 39 pixels of a dashed line");
+        assert_eq!(count(&c, area, PREVIEW), dashed);
+        assert_eq!(count(&c, area, MARKED), 0);
+        assert_eq!(c.get(560, 380), ENTITY, "the stub itself is as it was");
+        // near its lower end, the 40 pixels down to the level line
+        app.handle(Event::MouseMove { x: 563, y: 392 });
+        let c = drawn(&app);
+        assert_eq!(count(&c, Rect::new(560, 318, 1, 39), PREVIEW), 0);
+        assert!((20..=28).contains(&count(&c, Rect::new(560, 398, 1, 39), PREVIEW)));
+        // the mouse leaves: nothing is shown
+        app.handle(Event::MouseLeave);
+        assert_eq!(count(&drawn(&app), area, PREVIEW), 0);
     }
 }

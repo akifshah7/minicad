@@ -272,7 +272,8 @@ impl Canvas {
         // The pixels that can be touched: the box around the arc, inside the clip.
         let (mut x_lo, mut x_hi, mut y_lo, mut y_hi) = (cx - outer, cx + outer, cy - outer, cy + outer);
         if let Some((start, end)) = sweep {
-            let b = arc_bounds(Point::ORIGIN, r, start, end);
+            let at = |deg: f64| Point::ORIGIN.polar(r, deg);
+            let b = arc_bounds(Point::ORIGIN, r, start, end, at(start), at(end));
             (x_lo, x_hi) = (cx + b.min.x - reach, cx + b.max.x + reach);
             (y_lo, y_hi) = (cy - b.max.y - reach, cy - b.min.y + reach);
         }

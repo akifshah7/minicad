@@ -70,15 +70,6 @@ pub fn dist_to_segment(p: Point, a: Point, b: Point) -> f64 {
     p.dist(Point::new(a.x + t * dx, a.y + t * dy))
 }
 
-/// Distance from `p` to the nearest point of the arc of radius `r` about
-/// `center` running counterclockwise from `start` to `end` degrees.
-pub fn dist_to_arc(p: Point, center: Point, r: f64, start: f64, end: f64) -> f64 {
-    if p != center && angle_in_sweep(center.angle_to(p), start, end) {
-        return (center.dist(p) - r).abs();
-    }
-    p.dist(center.polar(r, start)).min(p.dist(center.polar(r, end)))
-}
-
 /// Centre and radius of the circle through three points, or `None` when they
 /// are in a line (or two of them are the same point).
 pub fn circle_through(a: Point, b: Point, c: Point) -> Option<(Point, f64)> {
@@ -98,13 +89,17 @@ pub fn circle_through(a: Point, b: Point, c: Point) -> Option<(Point, f64)> {
     (radius.is_finite() && center.x.is_finite() && center.y.is_finite()).then_some((center, radius))
 }
 
+/// Whether the way from `a` by `b` to `c` turns counterclockwise.
+pub fn turns_left(a: Point, b: Point, c: Point) -> bool {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) > 0.0
+}
+
 /// The arc from `a` through `b` to `c` as (centre, radius, start, end), with
 /// the angles ordered so that the arc runs counterclockwise from start to end.
 pub fn arc_through(a: Point, b: Point, c: Point) -> Option<(Point, f64, f64, f64)> {
     let (center, radius) = circle_through(a, b, c)?;
     let (from, to) = (center.angle_to(a), center.angle_to(c));
-    let turns_left = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) > 0.0;
-    let (start, end) = if turns_left { (from, to) } else { (to, from) };
+    let (start, end) = if turns_left(a, b, c) { (from, to) } else { (to, from) };
     (start != end).then_some((center, radius, start, end))
 }
 
@@ -186,9 +181,10 @@ pub fn bulge_arc(a: Point, b: Point, bulge: f64) -> (Point, f64, f64, f64) {
 }
 
 /// The box around the arc of radius `r` about `center` running
-/// counterclockwise from `start` to `end` degrees.
-pub fn arc_bounds(center: Point, r: f64, start: f64, end: f64) -> Bounds {
-    let mut b = Bounds::of(center.polar(r, start), center.polar(r, end));
+/// counterclockwise from `start` to `end` degrees, where its ends are the
+/// points `from` and `to`.
+pub fn arc_bounds(center: Point, r: f64, start: f64, end: f64, from: Point, to: Point) -> Bounds {
+    let mut b = Bounds::of(from, to);
     // The arc reaches furthest where it crosses an axis direction.
     for quarter in [0.0, 90.0, 180.0, 270.0] {
         if angle_in_sweep(quarter, start, end) {
@@ -586,6 +582,7 @@ mod tests {
     #[test]
     fn arc_bounds_reach_the_axis_crossings_inside_the_arc() {
         let c = Point::new(100.0, 50.0);
+        let arc_bounds = |c: Point, r: f64, start: f64, end: f64| arc_bounds(c, r, start, end, c.polar(r, start), c.polar(r, end));
         let b = arc_bounds(c, 10.0, 0.0, 90.0);
         assert_eq!((b.min, b.max), (Point::new(100.0, 50.0), Point::new(110.0, 60.0)));
         let b = arc_bounds(c, 10.0, 270.0, 90.0);

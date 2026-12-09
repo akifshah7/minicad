@@ -1,22 +1,29 @@
 //! minicad: a small 2D drafting program.
 
 mod app;
+mod array;
 mod canvas;
 mod commands;
 mod coords;
+mod corner;
 mod drawing;
+mod exact;
 mod font;
 mod geom;
 mod history;
 mod intersect;
+mod join;
 mod listing;
+mod offset;
 mod png;
 mod render;
 mod script;
 mod sdl;
 mod select;
 mod snap;
+mod split;
 mod track;
+mod trim;
 mod view;
 mod window;
 

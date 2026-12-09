@@ -1,6 +1,6 @@
 //! The drawing itself: the list of things drawn, in world units.
 
-use crate::geom::{Bounds, Point, arc_bounds, bulge_arc, dist_to_arc, dist_to_segment, sweep};
+use crate::geom::{Bounds, Point, angle_in_sweep, arc_bounds, bulge_arc, dist_to_segment, sweep};
 
 /// A corner of a polyline and the shape of the side that leaves it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -19,8 +19,13 @@ pub enum Entity {
     Line { a: Point, b: Point },
     Circle { center: Point, radius: f64 },
     /// Runs counterclockwise from angle `start` to angle `end`, both in
-    /// degrees from +X.
-    Arc { center: Point, radius: f64, start: f64, end: f64 },
+    /// degrees from +X. `from` and `to` are its two ends, at those angles.
+    /// The ends are stored and not worked out from the angles each time,
+    /// because an angle can only put a point within a rounding of where it
+    /// should be: an end trimmed to a crossing at 30,-40 is kept as exactly
+    /// 30,-40. They are what is listed, snapped to and measured from; the
+    /// angles say which way round the arc runs and how far.
+    Arc { center: Point, radius: f64, start: f64, end: f64, from: Point, to: Point },
     /// Straight and arc sides through `verts` in order, as one object;
     /// `closed` adds the side from the last vertex back to the first. A
     /// rectangle is a closed polyline.
@@ -31,6 +36,14 @@ impl Entity {
     /// A polyline with straight sides only.
     pub fn straight(pts: Vec<Point>, closed: bool) -> Entity {
         Entity::Polyline { verts: pts.into_iter().map(|p| Vertex { p, bulge: 0.0 }).collect(), closed }
+    }
+
+    /// The arc about `center` from angle `start` counterclockwise to angle
+    /// `end`, with its ends where those angles put them. The commands make
+    /// their arcs from points and keep those; this is for tests.
+    #[cfg(test)]
+    pub fn arc(center: Point, radius: f64, start: f64, end: f64) -> Entity {
+        Entity::Arc { center, radius, start, end, from: center.polar(radius, start), to: center.polar(radius, end) }
     }
 
     /// The simple shapes this is made of: the sides of a polyline as lines
@@ -47,7 +60,9 @@ impl Entity {
                     Entity::Line { a: from.p, b: to }
                 } else {
                     let (center, radius, start, end) = bulge_arc(from.p, to, from.bulge);
-                    Entity::Arc { center, radius, start, end }
+                    // The arc is kept counterclockwise: a negative bulge travels it from its far end.
+                    let (first, last) = if from.bulge > 0.0 { (from.p, to) } else { (to, from.p) };
+                    Entity::Arc { center, radius, start, end, from: first, to: last }
                 }
             })
             .collect()
@@ -59,7 +74,13 @@ impl Entity {
         match self {
             Entity::Line { a, b } => dist_to_segment(p, *a, *b),
             Entity::Circle { center, radius } => (center.dist(p) - radius).abs(),
-            Entity::Arc { center, radius, start, end } => dist_to_arc(p, *center, *radius, *start, *end),
+            Entity::Arc { center, radius, start, end, from, to } => {
+                if p != *center && angle_in_sweep(center.angle_to(p), *start, *end) {
+                    (center.dist(p) - radius).abs()
+                } else {
+                    p.dist(*from).min(p.dist(*to))
+                }
+            }
             Entity::Polyline { verts, .. } => {
                 let corners = verts.iter().map(|v| v.p.dist(p));
                 let sides = self.sides();
@@ -113,7 +134,7 @@ impl Entity {
                 Point::new(center.x - radius, center.y - radius),
                 Point::new(center.x + radius, center.y + radius),
             ),
-            Entity::Arc { center, radius, start, end } => arc_bounds(*center, *radius, *start, *end),
+            Entity::Arc { center, radius, start, end, from, to } => arc_bounds(*center, *radius, *start, *end, *from, *to),
             Entity::Polyline { verts, .. } => {
                 let corners = verts.iter().map(|v| Bounds::of(v.p, v.p));
                 let sides = self.sides();
@@ -171,7 +192,7 @@ mod tests {
         let p = Point::new;
         let circle = Entity::Circle { center: p(10.0, 20.0), radius: 5.0 };
         assert_eq!(circle.bounds(), Bounds::of(p(5.0, 15.0), p(15.0, 25.0)));
-        let arc = Entity::Arc { center: p(0.0, 0.0), radius: 10.0, start: 90.0, end: 180.0 };
+        let arc = Entity::arc(p(0.0, 0.0), 10.0, 90.0, 180.0);
         assert_eq!(arc.bounds(), Bounds::of(p(-10.0, 0.0), p(0.0, 10.0)));
         let poly = Entity::straight(vec![p(1.0, 1.0), p(9.0, -2.0), p(4.0, 6.0)], true);
         assert_eq!(poly.bounds(), Bounds::of(p(1.0, -2.0), p(9.0, 6.0)));
@@ -190,7 +211,7 @@ mod tests {
         assert_eq!(circle.distance_to(p(10.0, 10.0)), 5.0, "the middle of a circle is not on it");
         assert_eq!(circle.distance_to(p(10.0, 17.0)), 2.0);
         assert_eq!(circle.distance_to(p(13.0, 10.0)), 2.0);
-        let arc = Entity::Arc { center: p(0.0, 0.0), radius: 10.0, start: 0.0, end: 90.0 };
+        let arc = Entity::arc(p(0.0, 0.0), 10.0, 0.0, 90.0);
         assert_eq!(arc.distance_to(p(6.0, 8.0)), 0.0);
         assert_eq!(arc.distance_to(p(3.0, 4.0)), 5.0);
         assert_eq!(arc.distance_to(p(0.0, 0.0)), 10.0);
@@ -198,6 +219,12 @@ mod tests {
         assert_eq!(arc.distance_to(p(-3.0, 6.0)), 5.0);
         assert_eq!(arc.distance_to(p(10.0, -2.0)), 2.0);
         assert_eq!(arc.distance_to(p(-10.0, 0.0)), 200f64.sqrt());
+        // the ends are the stored points: one trimmed onto 6,-8 is no distance from it
+        let end = p(0.0, 0.0).angle_to(p(6.0, -8.0));
+        let cut = Entity::Arc { center: p(0.0, 0.0), radius: 10.0, start: 90.0, end, from: p(0.0, 10.0), to: p(6.0, -8.0) };
+        assert_eq!(cut.distance_to(p(6.0, -8.0)), 0.0);
+        assert_eq!(cut.distance_to(p(9.0, -4.0)), 5.0);
+        assert_eq!(cut.bounds(), Bounds::of(p(-10.0, -10.0), p(6.0, 10.0)));
         // a slot: nearest side, straight or round; its inside is not on it
         assert_eq!(slot().distance_to(p(120.0, 15.0)), 2.0);
         assert_eq!(slot().distance_to(p(160.0, 25.0)), 2.0);
@@ -237,7 +264,7 @@ mod tests {
         assert_eq!((line.length(), line.area()), (5.0, None));
         let circle = Entity::Circle { center: p(3.0, 3.0), radius: 2.0 };
         assert_eq!((circle.length(), circle.area()), (4.0 * PI, Some(4.0 * PI)));
-        let arc = Entity::Arc { center: p(0.0, 0.0), radius: 10.0, start: 270.0, end: 90.0 };
+        let arc = Entity::arc(p(0.0, 0.0), 10.0, 270.0, 90.0);
         assert_eq!((arc.length(), arc.area()), (10.0 * PI, None));
         let rect = Entity::straight(vec![p(0.0, 0.0), p(30.0, 0.0), p(30.0, 20.0), p(0.0, 20.0)], true);
         assert_eq!((rect.length(), rect.area()), (100.0, Some(600.0)));
@@ -295,7 +322,7 @@ mod tests {
                 // the side cut into short chords
                 let mut pts: Vec<Point> = match side {
                     Entity::Line { .. } => vec![from.p, to],
-                    Entity::Arc { center, radius, start, end } => {
+                    Entity::Arc { center, radius, start, end, .. } => {
                         let n = 20000;
                         (0..=n).map(|i| center.polar(radius, start + sweep(start, end) * i as f64 / n as f64)).collect()
                     }
@@ -330,11 +357,19 @@ mod tests {
             slot().sides(),
             [
                 Entity::Line { a: p(90.0, 17.0), b: p(150.0, 17.0) },
-                Entity::Arc { center: p(150.0, 25.0), radius: 8.0, start: 270.0, end: 90.0 },
+                Entity::arc(p(150.0, 25.0), 8.0, 270.0, 90.0),
                 Entity::Line { a: p(150.0, 33.0), b: p(90.0, 33.0) },
-                Entity::Arc { center: p(90.0, 25.0), radius: 8.0, start: 90.0, end: 270.0 },
+                Entity::arc(p(90.0, 25.0), 8.0, 90.0, 270.0),
             ]
         );
+        // an arc side ends on the vertices themselves, whichever way it is travelled
+        let v = |x: f64, y: f64, bulge: f64| Vertex { p: p(x, y), bulge };
+        let (a, b) = (p(0.1, 0.7), p(24.3, -9.9));
+        for bulge in [0.37, -0.37] {
+            let side = Entity::Polyline { verts: vec![v(a.x, a.y, bulge), v(b.x, b.y, 0.0)], closed: false }.sides().remove(0);
+            let Entity::Arc { from, to, .. } = side else { panic!("{side:?}") };
+            assert_eq!((from, to), if bulge > 0.0 { (a, b) } else { (b, a) });
+        }
         // the round ends reach 8 beyond the corners
         assert_eq!(slot().bounds(), Bounds::of(p(82.0, 17.0), p(158.0, 33.0)));
 

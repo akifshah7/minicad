@@ -9,7 +9,7 @@
 
 use crate::drawing::{Drawing, Entity};
 use crate::geom::{Bounds, Point, angle_in_sweep, sweep};
-use crate::intersect::{circle_of, meet};
+use crate::intersect::{circle_of, crossings, slack};
 
 /// A kind of object snap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +96,10 @@ impl Modes {
 
     pub fn with(self, mode: Mode) -> Modes {
         Modes(self.0 | mode.bit())
+    }
+
+    pub fn without(self, mode: Mode) -> Modes {
+        Modes(self.0 & !mode.bit())
     }
 
     pub fn contains(self, mode: Mode) -> bool {
@@ -249,39 +253,11 @@ fn nearest(shape: &Entity, cursor: Point) -> Option<Point> {
                 return Some(out);
             }
             // Off the swept part of an arc, its nearer end.
-            let Entity::Arc { start, end, .. } = shape else { return None };
-            let (s, e) = (center.polar(*radius, *start), center.polar(*radius, *end));
-            Some(if cursor.dist(s) <= cursor.dist(e) { s } else { e })
+            let Entity::Arc { from, to, .. } = shape else { return None };
+            Some(if cursor.dist(*from) <= cursor.dist(*to) { *from } else { *to })
         }
         Entity::Polyline { .. } => None,
     }
-}
-
-/// How large the numbers describing `shape` are; rounding grows with them.
-fn extent(shape: &Entity) -> f64 {
-    let b = shape.bounds();
-    let reach = b.min.x.abs().max(b.max.x.abs()).max(b.min.y.abs()).max(b.max.y.abs());
-    match circle_of(shape) {
-        Some((center, r)) => reach.max(center.x.abs() + r).max(center.y.abs() + r),
-        None => reach,
-    }
-}
-
-/// A meeting point of `a` and `b` with the coordinate that either of them,
-/// being an exactly level or upright line, fixes: a level line crosses an
-/// upright one at exactly the X of one and the Y of the other.
-fn squared(mut p: Point, a: &Entity, b: &Entity) -> Point {
-    for shape in [a, b] {
-        if let Entity::Line { a, b } = shape {
-            if a.x == b.x {
-                p.x = a.x;
-            }
-            if a.y == b.y {
-                p.y = a.y;
-            }
-        }
-    }
-    p
 }
 
 /// The ends, middles and centres of `entity`, whose sides are `sides`: the
@@ -293,9 +269,9 @@ fn fixed_points(entity: &Entity, sides: &[Entity], offer: &mut impl FnMut(Mode, 
             offer(Mode::End, *b);
             offer(Mode::Mid, side_middle(*a, *b, 0.0));
         }
-        Entity::Arc { center, radius, start, end } => {
-            offer(Mode::End, center.polar(*radius, *start));
-            offer(Mode::End, center.polar(*radius, *end));
+        Entity::Arc { center, radius, start, end, from, to } => {
+            offer(Mode::End, *from);
+            offer(Mode::End, *to);
             offer(Mode::Mid, center.polar(*radius, start + sweep(*start, *end) / 2.0));
         }
         Entity::Polyline { verts, .. } => {
@@ -385,9 +361,8 @@ pub fn find(drawing: &Drawing, cursor: Point, reach: f64, from: Option<Point>, m
         let crowd = &near[..near.len().min(MOST_TO_CROSS)];
         for (i, (a, _)) in crowd.iter().enumerate() {
             for (b, _) in &crowd[i + 1..] {
-                let tol = 1e-12 * (extent(a) + extent(b));
-                for p in meet(a, b, tol).points {
-                    pointed.offer(Mode::Intersection, squared(p, a, b));
+                for p in crossings(a, b) {
+                    pointed.offer(Mode::Intersection, p);
                 }
             }
         }
@@ -445,17 +420,17 @@ pub fn nearest_of(drawing: &Drawing, mode: Mode, to: Point, from: Option<Point>)
         Mode::End | Mode::Mid | Mode::Center => {}
         Mode::Intersection => {
             // Every pair whose boxes meet.
-            let sized: Vec<(Bounds, f64)> = shapes.iter().map(|s| (s.bounds(), extent(s))).collect();
+            let boxes: Vec<Bounds> = shapes.iter().map(Entity::bounds).collect();
             for (i, a) in shapes.iter().enumerate() {
                 for (j, b) in shapes.iter().enumerate().skip(i + 1) {
-                    let tol = 1e-12 * (sized[i].1 + sized[j].1);
-                    let (p, q) = (sized[i].0, sized[j].0);
+                    let tol = slack(a, b);
+                    let (p, q) = (boxes[i], boxes[j]);
                     let apart = p.max.x + tol < q.min.x
                         || q.max.x + tol < p.min.x
                         || p.max.y + tol < q.min.y
                         || q.max.y + tol < p.min.y;
                     if !apart {
-                        found.extend(meet(a, b, tol).points.into_iter().map(|at| squared(at, a, b)));
+                        found.extend(crossings(a, b));
                     }
                 }
             }
@@ -485,7 +460,7 @@ mod tests {
     }
 
     fn arc(x: f64, y: f64, radius: f64, start: f64, end: f64) -> Entity {
-        Entity::Arc { center: p(x, y), radius, start, end }
+        Entity::arc(p(x, y), radius, start, end)
     }
 
     fn drawing(entities: Vec<Entity>) -> Drawing {
@@ -541,11 +516,20 @@ mod tests {
     }
 
     #[test]
-    fn the_ends_of_an_arc_are_where_its_angles_put_them() {
+    fn the_ends_of_an_arc_are_its_stored_ends() {
         let d = drawing(vec![arc(120.0, -62.5, 32.5, 22.619864948040426, 157.38013505195957)]);
-        let Entity::Arc { center, radius, start, end } = d.entities[0] else { unreachable!() };
+        let Entity::Arc { center, radius, start, end, .. } = d.entities[0] else { unreachable!() };
         assert_eq!(one(&d, Mode::End, 150.5, -49.0, None), Some(center.polar(radius, start)));
         assert_eq!(one(&d, Mode::End, 89.0, -50.5, None), Some(center.polar(radius, end)));
+        // an end that was trimmed onto 30,-40, where the angle alone would put it a hair off
+        let o = p(0.0, 0.0);
+        let (start, end) = (o.angle_to(p(30.0, 40.0)), o.angle_to(p(30.0, -40.0)));
+        assert_ne!(o.polar(50.0, end), p(30.0, -40.0));
+        let d = drawing(vec![Entity::Arc { center: o, radius: 50.0, start, end, from: p(30.0, 40.0), to: p(30.0, -40.0) }]);
+        assert_eq!(one(&d, Mode::End, 30.5, -40.5, None), Some(p(30.0, -40.0)));
+        assert_eq!(one(&d, Mode::End, 30.5, 40.5, None), Some(p(30.0, 40.0)));
+        // off the swept part, the nearest point of the arc is that end
+        assert_eq!(one(&d, Mode::Nearest, 31.0, -40.0, None), Some(p(30.0, -40.0)));
         // a quarter circle between round points has round ends and a middle on the diagonal
         let quarter = drawing(vec![arc(10.0, 20.0, 5.0, 0.0, 90.0)]);
         assert_eq!(one(&quarter, Mode::End, 15.5, 20.5, None), Some(p(15.0, 20.0)));

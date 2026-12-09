@@ -4,7 +4,7 @@
 
 use crate::canvas::Rect;
 use crate::commands::{Commands, Effect};
-use crate::drawing::Drawing;
+use crate::drawing::{Drawing, Entity};
 use crate::font;
 use crate::geom::Point;
 use crate::history::{Row, last_rows};
@@ -239,6 +239,12 @@ impl App {
             Some(area) => select::in_box(&self.drawing, area.from, area.to, area.crossing),
             None => self.commands.marked(self.mouse_world(), &self.drawing, &self.view),
         }
+    }
+
+    /// While trim or extend asks: the piece a click at the mouse would cut
+    /// off, or with `true` the piece it would add.
+    pub fn piece(&self) -> Option<(Entity, bool)> {
+        self.commands.piece(self.mouse_world()?, &self.drawing, &self.view)
     }
 
     /// The point a click at the mouse would give the running command, and
@@ -927,5 +933,61 @@ mod tests {
         click(&mut a, Button::Left, 580, 330);
         assert_eq!(a.commands.selection(), [2]);
         assert_eq!(a.selection_box(), None);
+    }
+
+    #[test]
+    fn the_mouse_picks_the_boundaries_for_trim_and_then_the_pieces() {
+        let mut a = three_shapes();
+        // a line down through the rectangle and across the level line, along column 500
+        typed(&mut a, "line 125.125,70.125 125.125,0.125");
+        typed(&mut a, "");
+        typed(&mut a, "trim");
+        // the boundaries: a click on the rectangle's left side selects it when the button comes
+        // up, a crossing box dragged to the left over the level line adds that
+        click(&mut a, Button::Left, 440, 280);
+        press(&mut a, 480, 450, false);
+        release(&mut a, 420, 425);
+        assert_eq!(a.commands.selection(), [1, 2]);
+        // the right button says that is all
+        click(&mut a, Button::Right, 700, 100);
+        assert_eq!(a.commands.prompt(), "trim - click the piece to cut off (or type a point on it; Enter ends):");
+        // the mouse over the part of the new line inside the rectangle: that piece is what a
+        // click would cut off, and nothing else is marked
+        a.handle(Event::MouseMove { x: 502, y: 280 });
+        let inside = Entity::Line { a: Point::new(125.125, 60.125), b: Point::new(125.125, 40.125) };
+        assert_eq!(a.piece(), Some((inside, false)));
+        assert!(a.marked().is_empty());
+        // the click acts as the button goes down
+        press(&mut a, 502, 280, false);
+        assert_eq!(a.drawing.entities.len(), 5);
+        assert_eq!(a.drawing.entities[3], Entity::Line { a: Point::new(125.125, 70.125), b: Point::new(125.125, 60.125) });
+        assert_eq!(a.drawing.entities[4], Entity::Line { a: Point::new(125.125, 40.125), b: Point::new(125.125, 0.125) });
+        a.handle(Event::MouseUp { button: Button::Left });
+        assert_eq!(a.selection_box(), None);
+        assert_eq!(*said(&a).last().unwrap(), "Object 4 (line) trimmed between 125.125,60.125 and 125.125,40.125; the piece beyond is object 5.");
+        // the tail below the level line, then the right button ends the command
+        click(&mut a, Button::Left, 498, 460);
+        assert_eq!(a.drawing.entities[4], Entity::Line { a: Point::new(125.125, 40.125), b: Point::new(125.125, 10.125) });
+        click(&mut a, Button::Right, 700, 100);
+        assert_eq!(a.commands.prompt(), "Command:");
+        assert_eq!(a.commands.selection(), [1, 2]);
+
+        // extend with the same boundaries: the mouse near the upper end of the stub between the
+        // rectangle and the level line shows what would be added, dashed, and a click adds it
+        typed(&mut a, "line 140.125,20.125 140.125,30.125");
+        typed(&mut a, "");
+        typed(&mut a, "extend");
+        a.handle(Event::MouseMove { x: 561, y: 362 });
+        let added = Entity::Line { a: Point::new(140.125, 30.125), b: Point::new(140.125, 40.125) };
+        assert_eq!(a.piece(), Some((added, true)));
+        click(&mut a, Button::Left, 561, 362);
+        assert_eq!(a.drawing.entities[5], Entity::Line { a: Point::new(140.125, 20.125), b: Point::new(140.125, 40.125) });
+        // near its lower end it goes down to the level line
+        click(&mut a, Button::Left, 559, 395);
+        assert_eq!(a.drawing.entities[5], Entity::Line { a: Point::new(140.125, 10.125), b: Point::new(140.125, 40.125) });
+        // and from there nothing is ahead: said, and nothing changes
+        click(&mut a, Button::Left, 559, 430);
+        assert_eq!(*said(&a).last().unwrap(), "Object 6 (line) carried on from its end at 140.125,10.125 never meets a boundary. Nothing changed.");
+        assert_eq!(a.drawing.entities.len(), 6);
     }
 }

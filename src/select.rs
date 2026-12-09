@@ -54,11 +54,11 @@ fn side_touches(side: &Entity, area: Bounds) -> bool {
     match side {
         Entity::Line { a, b } => segment_touches(*a, *b, area),
         Entity::Circle { center, radius } => circle_touches(*center, *radius, area),
-        Entity::Arc { center, radius, start, end } => {
+        Entity::Arc { center, radius, from, to, .. } => {
             if !circle_touches(*center, *radius, area) {
                 return false;
             }
-            if holds(area, center.polar(*radius, *start)) || holds(area, center.polar(*radius, *end)) {
+            if holds(area, *from) || holds(area, *to) {
                 return true;
             }
             // Both ends outside: it is in the box only if it crosses an edge.
@@ -119,8 +119,8 @@ pub fn moved(entity: &Entity, from: Point, to: Point) -> Entity {
     match entity {
         Entity::Line { a, b } => Entity::Line { a: at(*a), b: at(*b) },
         Entity::Circle { center, radius } => Entity::Circle { center: at(*center), radius: *radius },
-        Entity::Arc { center, radius, start, end } => {
-            Entity::Arc { center: at(*center), radius: *radius, start: *start, end: *end }
+        Entity::Arc { center, radius, start, end, from, to } => {
+            Entity::Arc { center: at(*center), radius: *radius, start: *start, end: *end, from: at(*from), to: at(*to) }
         }
         Entity::Polyline { verts, closed } => Entity::Polyline {
             verts: verts.iter().map(|v| Vertex { p: at(v.p), bulge: v.bulge }).collect(),
@@ -173,7 +173,7 @@ mod tests {
         assert!(!inside(&circle(50.0, 30.5), a));
         assert!(!inside(&circle(95.0, 10.0), a));
         // an arc is as big as the part of the circle it runs over
-        let arc = |start: f64, end: f64| Entity::Arc { center: p(95.0, 30.0), radius: 10.0, start, end };
+        let arc = |start: f64, end: f64| Entity::arc(p(95.0, 30.0), 10.0, start, end);
         assert!(inside(&arc(90.0, 270.0), a), "the left half");
         assert!(!inside(&arc(270.0, 90.0), a), "the right half");
         // the round ends of a slot count, not only its corners
@@ -210,7 +210,7 @@ mod tests {
         assert!(touches(&circle(50.0, 30.0, 200.0), area(240.0, 20.0, 260.0, 40.0)));
 
         // an arc: only where it runs
-        let arc = |start: f64, end: f64| Entity::Arc { center: p(120.0, 30.0), radius: 40.0, start, end };
+        let arc = |start: f64, end: f64| Entity::arc(p(120.0, 30.0), 40.0, start, end);
         assert!(touches(&arc(120.0, 240.0), a), "in through the top and out through the bottom, both ends outside");
         assert!(touches(&arc(170.0, 200.0), a), "wholly inside");
         assert!(touches(&arc(0.0, 180.0), a), "an end inside");
@@ -263,8 +263,15 @@ mod tests {
             Entity::Circle { center: p(130.0, 34.64101615137754), radius: 5.0 }
         );
         assert_eq!(
-            moved(&Entity::Arc { center: p(120.0, -62.5), radius: 32.5, start: 22.61986494804043, end: 157.38013505195957 }, Point::ORIGIN, by),
-            Entity::Arc { center: p(270.0, -62.5), radius: 32.5, start: 22.61986494804043, end: 157.38013505195957 }
+            moved(&Entity::arc(p(120.0, -62.5), 32.5, 22.61986494804043, 157.38013505195957), Point::ORIGIN, by),
+            Entity::arc(p(270.0, -62.5), 32.5, 22.61986494804043, 157.38013505195957)
+        );
+        // an arc's stored ends move with it: one trimmed to end on 30,-40 ends on 180,-40
+        let (start, end) = (p(0.0, 0.0).angle_to(p(30.0, 40.0)), p(0.0, 0.0).angle_to(p(30.0, -40.0)));
+        let trimmed = Entity::Arc { center: p(0.0, 0.0), radius: 50.0, start, end, from: p(30.0, 40.0), to: p(30.0, -40.0) };
+        assert_eq!(
+            moved(&trimmed, Point::ORIGIN, by),
+            Entity::Arc { center: p(150.0, 0.0), radius: 50.0, start, end, from: p(180.0, 40.0), to: p(180.0, -40.0) }
         );
         let Entity::Polyline { verts, closed } = moved(&slot(), Point::ORIGIN, p(-0.5, 100.0)) else { panic!() };
         assert!(closed);
@@ -295,6 +302,6 @@ mod tests {
         assert_eq!(kind(&line(0.0, 0.0, 1.0, 1.0)), "line");
         assert_eq!(kind(&slot()), "polyline");
         assert_eq!(kind(&Entity::Circle { center: p(0.0, 0.0), radius: 1.0 }), "circle");
-        assert_eq!(kind(&Entity::Arc { center: p(0.0, 0.0), radius: 1.0, start: 0.0, end: 90.0 }), "arc");
+        assert_eq!(kind(&Entity::arc(p(0.0, 0.0), 1.0, 0.0, 90.0)), "arc");
     }
 }
