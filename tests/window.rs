@@ -1676,7 +1676,7 @@ fn a_break_a_join_or_an_explode_that_cannot_be_made_says_so_and_changes_nothing(
             "examples/join-refused.cmd:103: Object 16 (circle) has no end to join anything to. Nothing changed.",
             "examples/join-refused.cmd:108: Object 18 (polyline) is closed, so it has no end to join anything to. Nothing changed.",
             "examples/join-refused.cmd:113: Objects 20, 21 and 22 close up by themselves, which leaves no end for the others to join. Nothing changed.",
-            "examples/join-refused.cmd:118: Object 1 (line) is one piece already; explode takes polylines apart. Nothing changed.",
+            "examples/join-refused.cmd:118: Object 1 (line) is one piece already; explode takes polylines and inserted blocks apart. Nothing changed.",
         ]
     );
     // the twenty-three objects as list printed them before anything was asked, and again after
@@ -4680,7 +4680,7 @@ fn a_leader_that_cannot_be_drawn_and_one_that_is_cut_are_refused_with_the_reason
             cannot(47, "chamfered"),
             "examples/leader-refused.cmd:50: Object 4 (leader) cannot be trimmed: trim cuts lines, arcs and circles. Nothing changed.".to_string(),
             "examples/leader-refused.cmd:53: Object 4 (leader) cannot be extended: extend carries on lines and arcs. Nothing changed.".to_string(),
-            "examples/leader-refused.cmd:57: Object 4 (leader) is one piece already; explode takes polylines apart. Nothing changed.".to_string(),
+            "examples/leader-refused.cmd:57: Object 4 (leader) is one piece already; explode takes polylines and inserted blocks apart. Nothing changed.".to_string(),
             "examples/leader-refused.cmd:61: Object 4 (leader) points at a shape and is not measured itself. Point at a line, an arc or a side of a polyline.".to_string(),
             "examples/leader-refused.cmd:63: Object 4 (leader) points at a shape and has no radius of its own. Point at a circle, an arc or an arc side of a polyline.".to_string(),
             "examples/leader-refused.cmd:65: Object 4 (leader) points at a shape and is not measured itself. Point at a line or a straight side of a polyline.".to_string(),
@@ -4771,7 +4771,7 @@ fn the_chart_is_saved_as_the_dxf_kept_in_docs_at_any_window_size() {
         assert_eq!(run.status.code(), Some(1), "{history}");
         let name = script.display().to_string();
         let said: Vec<&str> = history.lines().filter(|line| line.starts_with("Saved ") || line.starts_with("Not in ") || line.starts_with(&name) || line.contains("is not")).collect();
-        let losses = "Not in the DXF: 1 dimension (dimensions, hatches and leaders are not written yet); lineweights; the line type scale 1 object has of its own. 2 texts of several lines are written as a text for each line. 1 colour is written as the nearest of the 255 a DXF of this kind has.";
+        let losses = "Not in the DXF: 1 dimension (dimensions, hatches, leaders and inserted blocks are not written yet); lineweights; the line type scale 1 object has of its own. 2 texts of several lines are written as a text for each line. 1 colour is written as the nearest of the 255 a DXF of this kind has.";
         assert_eq!(
             said,
             [
@@ -4945,11 +4945,11 @@ fn a_broken_file_is_refused_by_its_line_and_the_window_is_as_it_was() {
         [
             format!("{name}:1: Cannot open {to}/cut.mcad: line {line_of_circle}: the line ends where the centre should be. Nothing changed."),
             format!(
-                "{name}:2: Cannot open {to}/word.mcad: line {line_of_circle}: \"circel\" is no kind of object: the kinds are line, circle, arc, polyline, dimension, radial, angular, text, hatch, leader. Nothing changed."
+                "{name}:2: Cannot open {to}/word.mcad: line {line_of_circle}: \"circel\" is no kind of object: the kinds are line, circle, arc, polyline, dimension, radial, angular, text, hatch, leader, insert. Nothing changed."
             ),
             format!("{name}:3: Cannot open {to}/short.mcad: line {}: the file stops here, before its last line, \"end\" and the number of its objects: it was cut short. Nothing changed.", last - 1),
-            format!("{name}:4: Cannot open {to}/later.mcad: line 1: this is a drawing in format 3, written by a later minicad; this one reads format 1. Nothing changed."),
-            format!("{name}:5: Cannot open {to}/script.mcad: line 1: the file does not begin with \"minicad drawing 1\": it is not a minicad drawing. Nothing changed."),
+            format!("{name}:4: Cannot open {to}/later.mcad: line 1: this is a drawing in format 3, written by a later minicad; this one reads formats 1 and 2. Nothing changed."),
+            format!("{name}:5: Cannot open {to}/script.mcad: line 1: the file does not begin with \"minicad drawing 1\" or \"minicad drawing 2\": it is not a minicad drawing. Nothing changed."),
             format!("{name}:6: Cannot open {to}/nothing.mcad: No such file or directory (os error 2). Nothing changed."),
             format!("{name}:7: \"{to}/plate.dxf\" is a DXF file by its name, and open reads minicad's own format, .mcad: DXF is written, by save, but not read yet."),
         ],
@@ -4958,4 +4958,245 @@ fn a_broken_file_is_refused_by_its_line_and_the_window_is_as_it_was() {
     // the window is as the plate script left it, to the pixel, and the files are as they were
     assert_eq!(drawing_area_difference(&before, &after, 1280, 612), "0", "something on the screen changed");
     assert_eq!(std::fs::read_to_string(dir.join("plate.mcad")).unwrap(), good);
+}
+
+/// `examples/block.cmd` in a real window: the two blocks it makes are in
+/// the file `save` writes, the same to the byte at either size of window,
+/// and another run of the program opens that file with its blocks and
+/// saves it again as it was. `examples/block-refused.cmd` after it is
+/// refused seven times, each with its line.
+#[test]
+fn blocks_are_made_saved_and_opened_again_in_the_window() {
+    let dir = out_dir("blocks");
+    let mut saved = Vec::new();
+    for (size, sub) in [("1280x800", "large"), ("640x480", "small")] {
+        let to = dir.join(sub);
+        std::fs::create_dir(&to).unwrap();
+        let to = to.display().to_string();
+        let script = dir.join(format!("{sub}.cmd"));
+        std::fs::write(&script, format!("save {to}/blocks\n")).unwrap();
+        let run = in_xvfb(&["timeout", "60", MINICAD, "--size", size, "--script", "examples/block.cmd", "--script", script.to_str().unwrap()]);
+        let history = text(&run.stdout);
+        assert!(run.status.success(), "{history}");
+        let said: Vec<&str> = history.lines().filter(|line| line.starts_with("Block ") || line.starts_with("Saved ")).collect();
+        assert_eq!(
+            said,
+            [
+                "Block M6-NUT: 2 objects (1 polyline and 1 circle), base point 0,0. They stay in the drawing as they are. The drawing has 1 block.".to_string(),
+                "Block SLOT-30x10: 2 objects (1 polyline and 1 text), base point 40,0. They stay in the drawing as they are. The drawing has 2 blocks.".to_string(),
+                format!("Saved {to}/blocks.mcad (4 objects and 2 blocks)"),
+            ],
+            "{history}"
+        );
+        saved.push(std::fs::read_to_string(format!("{to}/blocks.mcad")).unwrap());
+    }
+    assert_eq!(saved[0], saved[1]);
+    let file = &saved[0];
+    assert_eq!(objects_in(file), 4, "{file}");
+    // a file with blocks says it is format 2, which a minicad from before them refuses as later
+    assert!(file.starts_with("minicad drawing 2\nltscale 1\n"), "{file}");
+    // the blocks stand between what is said of the whole drawing and its objects; the nut
+    // in its block is where it was drawn, and in the drawing 40 further up
+    let nut = file.find("\nblock \"M6-NUT\" 0,0\n  part layer 0 polyline closed 10,0 ").expect("the nut is in the file");
+    let slot = file.find("\nblock \"SLOT-30x10\" 40,0\n  part layer 0 polyline closed 30,-5 50,-5,1 50,5 30,5,1\n  part layer 0 text left 30,8 3.5 0 \"SLOT 30x10\"\n").expect("the slot is in the file");
+    let objects = file.find("\n  polyline closed 10,40 ").expect("the objects are in the file");
+    assert!(file.find("\nfollowed ").unwrap() < nut && nut < slot && slot < objects, "{file}");
+    assert!(file.contains("\n  part layer 0 circle 0,0 3\n") && file.contains("\n  circle 0,40 3\n"), "{file}");
+
+    // opened by another run, and saved again at once
+    let to = dir.display().to_string();
+    let again = dir.join("again.cmd");
+    std::fs::write(&again, format!("open {to}/large/blocks\nsave {to}/again\n")).unwrap();
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", again.to_str().unwrap()]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    assert!(history.lines().any(|line| line == format!("Opened {to}/large/blocks.mcad (4 objects and 2 blocks)")), "{history}");
+    assert_eq!(&std::fs::read_to_string(dir.join("again.mcad")).unwrap(), file);
+
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/block.cmd", "--script", "examples/block-refused.cmd"]);
+    let output = text(&run.stdout);
+    assert_eq!(run.status.code(), Some(1), "{output}");
+    let reported: Vec<&str> = output.lines().filter(|l| l.starts_with("examples/block-refused.cmd:")).collect();
+    assert_eq!(
+        reported,
+        [
+            "examples/block-refused.cmd:9: There is a block M6-NUT already, of 2 objects. Give another name: a block cannot be made again or deleted yet.",
+            "examples/block-refused.cmd:11: The name of a block is made of letters, digits, - _ and . only; \"M6/NUT\" has \"/\" in it.",
+            "examples/block-refused.cmd:13: \"THE-NUT-THAT-GOES-ON-THE-BOLT-OF-THE-PLATE\" has 42 characters; the name of a block has at most 31.",
+            "examples/block-refused.cmd:15: The name of a block is made of letters, digits, - _ and . only; \"0,0\" has \",\" in it.",
+            "examples/block-refused.cmd:17: \"here\" is not a point. Type 10,20 or @5,0 or @50<30, or click.",
+            "examples/block-refused.cmd:20: \"NUT\" does not select anything. Click or drag, or type w or c and two corners, a point on an object, all, last or none.",
+            "examples/block-refused.cmd:33: Layer HOLES has 1 object of the block HOLE-8 on it, and a block cannot be changed or deleted yet, so the layer cannot be deleted.",
+        ],
+        "{output}"
+    );
+}
+
+/// `examples/insert.cmd` in a real window: the nut is put on the plate
+/// five times and drawn there in the colour of its own layer; the file
+/// `save` writes has each as a line with the name of the block and its
+/// point, the same to the byte at either size of window, and another run
+/// of the program opens it and saves it again as it was.
+/// `examples/insert-refused.cmd` after it is refused nine times, each
+/// with its line.
+#[test]
+fn a_block_is_inserted_saved_and_opened_again_in_the_window() {
+    let dir = out_dir("inserts");
+    let shot = dir.join("insert.png");
+    let mut saved = Vec::new();
+    for (size, sub) in [("1280x800", "large"), ("640x480", "small")] {
+        let to = dir.join(sub);
+        std::fs::create_dir(&to).unwrap();
+        let to = to.display().to_string();
+        let script = dir.join(format!("{sub}.cmd"));
+        std::fs::write(&script, format!("save {to}/nuts\n")).unwrap();
+        let picture = dir.join(format!("{sub}.png"));
+        let run = in_xvfb(&["timeout", "60", MINICAD, "--size", size, "--script", "examples/insert.cmd", "--script", script.to_str().unwrap(), "--shot", picture.to_str().unwrap()]);
+        let history = text(&run.stdout);
+        assert!(run.status.success(), "{history}");
+        let said: Vec<&str> = history.lines().filter(|line| line.starts_with("Block M6-NUT inserted") || (line.starts_with("Saved ") && line.ends_with(".mcad (11 objects and 1 block)"))).collect();
+        let put = |at: &str, object: usize, times: &str| {
+            format!("Block M6-NUT inserted with its base point 0,0 on {at}: it is object {object} of {object}, one object of 2 parts, on layer 0. The drawing has the block in it {times}.")
+        };
+        let turned = |at: &str, how: &str, object: usize, times: &str| put(&format!("{at}, turned {how} about that point"), object, times);
+        assert_eq!(
+            said,
+            [
+                put("55,25", 5, "once"),
+                turned("145,25", "90\u{b0} counterclockwise", 6, "2 times"),
+                turned("145,-25", "180\u{b0} counterclockwise", 7, "3 times"),
+                turned("55,-25", "90\u{b0} clockwise", 8, "4 times"),
+                put("100.1,0.3", 9, "5 times"),
+                format!("Saved {to}/nuts.mcad (11 objects and 1 block)"),
+            ],
+            "{history}"
+        );
+        assert!(history.lines().any(|line| line == "  cen at 55,25"), "{history}");
+        saved.push(std::fs::read_to_string(format!("{to}/nuts.mcad")).unwrap());
+        if sub == "large" {
+            std::fs::rename(&picture, &shot).unwrap();
+        }
+    }
+    assert_eq!(saved[0], saved[1]);
+    let file = &saved[0];
+    assert_eq!(objects_in(file), 11, "{file}");
+    // the file has blocks, so it says format 2; the block comes before the objects, and each
+    // insert is the name of the block and the point it is on
+    assert!(file.starts_with("minicad drawing 2\nltscale 1\n"), "{file}");
+    let block = file.find("\nblock \"M6-NUT\" 0,0\n  part layer 1 polyline closed 8,0 ").expect("the block is in the file");
+    let inserts: Vec<&str> = file.lines().filter(|line| line.starts_with("  insert ")).collect();
+    assert_eq!(
+        inserts,
+        ["  insert \"M6-NUT\" 55,25", "  insert \"M6-NUT\" 145,25 turned 90", "  insert \"M6-NUT\" 145,-25 turned 180", "  insert \"M6-NUT\" 55,-25 turned -90", "  insert \"M6-NUT\" 100,0"]
+    );
+    assert!(block < file.find("\n  insert ").unwrap(), "{file}");
+    // the nut on 145,25 is drawn in the yellow of the layer NUTS, though the insert is on
+    // layer 0; between the nuts there is none of it
+    assert_eq!(png_size(&shot), (1280, 800));
+    assert!(pixels_of(&shot, "100x90+760+135", "#FFE04A") > 100);
+    assert_eq!(pixels_of(&shot, "60x60+680+380", "#FFE04A"), 0);
+
+    // opened by another run, and saved again at once
+    let to = dir.display().to_string();
+    let again = dir.join("again.cmd");
+    std::fs::write(&again, format!("open {to}/large/nuts\nsave {to}/again\n")).unwrap();
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", again.to_str().unwrap()]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    assert!(history.lines().any(|line| line == format!("Opened {to}/large/nuts.mcad (11 objects and 1 block)")), "{history}");
+    assert_eq!(&std::fs::read_to_string(dir.join("again.mcad")).unwrap(), file);
+
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/insert.cmd", "--script", "examples/insert-refused.cmd"]);
+    let output = text(&run.stdout);
+    assert_eq!(run.status.code(), Some(1), "{output}");
+    let reported: Vec<&str> = output.lines().filter(|l| l.starts_with("examples/insert-refused.cmd:")).collect();
+    let whole = "it is its block, whole, put at a point. It can be moved, copied and deleted, and explode makes objects of its parts. Nothing changed.";
+    let leave = "Leave inserted blocks out of the selection, or explode them first. Nothing changed.";
+    assert_eq!(
+        reported,
+        [
+            "examples/insert-refused.cmd:9: There is no block NUT. The drawing has the block M6-NUT.".to_string(),
+            "examples/insert-refused.cmd:14: \"here\" is not a point. Type 10,20 or @5,0 or @50<30, or click.".to_string(),
+            format!("examples/insert-refused.cmd:24: Object 8 is an inserted block, and an inserted block cannot be rotated yet. {leave}"),
+            format!("examples/insert-refused.cmd:27: Object 8 is an inserted block, and an inserted block cannot be scaled yet. {leave}"),
+            format!("examples/insert-refused.cmd:30: Object 8 is an inserted block, and an inserted block cannot be made part of a block yet. {leave}"),
+            "examples/insert-refused.cmd:34: Object 8 is an inserted block, and an inserted block cannot be turned as it goes round yet. Type n to carry the copies round as they stand. Nothing changed.".to_string(),
+            format!("examples/insert-refused.cmd:39: Object 8 is an inserted block and cannot be offset: {whole}"),
+            format!("examples/insert-refused.cmd:41: Object 8 is an inserted block and cannot be broken: {whole}"),
+            "examples/insert-refused.cmd:49: Object 8 (insert) is a block, and a dimension is not attached to a part of one. Give the two points themselves: a snap finds the ends and corners of its parts.".to_string(),
+        ],
+        "{output}"
+    );
+}
+
+/// A block made and put into the drawing with a real mouse and real keys
+/// (`tests/drive_insert.sh`): the rings and the tick above them chosen
+/// with a box dragged round them and the base point clicked near their
+/// centre; the block carried at the mouse, dashed, until a click near the
+/// centre of a hole puts it on that centre, and Enter where the angle is
+/// asked for leaves it as it was made; a click on nothing and a click
+/// straight above that put another where the first click was, a quarter
+/// of the way round, shown so before the second click; and a click on
+/// one ring of an insert selects all of it and nothing else.
+#[test]
+fn a_block_is_made_and_inserted_with_the_mouse() {
+    let dir = out_dir("insert-clicks");
+    let run = in_xvfb(&["sh", "tests/drive_insert.sh", MINICAD, dir.to_str().unwrap()]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    let to = dir.display();
+    let expected = [
+        "Command: block".to_string(),
+        "Window 25.125,22.875 to 57.625,55.375: 3 objects inside, 3 added; 3 in the selection.".to_string(),
+        "block - select objects: click, drag, or type w, c, all, last, r (Enter when done):".to_string(),
+        "3 objects selected.".to_string(),
+        "block - name of the block: RING".to_string(),
+        "block - base point: cen 40,40".to_string(),
+        "Block RING: 3 objects (2 circles and 1 line), base point 40,40. They stay in the drawing as they are. The drawing has 1 block.".to_string(),
+        "Command: select none".to_string(),
+        "Selection cleared.".to_string(),
+        "select - click, drag, or type w, c, all, last, none, r to remove (Enter ends): insert".to_string(),
+        "insert - name of the block: RING".to_string(),
+        "insert - point to put the base point of the block on: cen 150,60".to_string(),
+        "insert - angle in degrees, counterclockwise (or a point that way from the point it is on; Enter for 0):".to_string(),
+        "Block RING inserted with its base point 40,40 on 150,60: it is object 5 of 5, one object of 3 parts, on layer 0. The drawing has the block in it once.".to_string(),
+        "Command: insert ring".to_string(),
+        "insert - point to put the base point of the block on: 200.125,90.375".to_string(),
+        "insert - angle in degrees, counterclockwise (or a point that way from the point it is on; Enter for 0): 200.125,112.875".to_string(),
+        "Block RING inserted with its base point 40,40 on 200.125,90.375, turned 90\u{b0} counterclockwise about that point: it is object 6 of 6, one object of 3 parts, on layer 0. The drawing has the block in it 2 times.".to_string(),
+        "Command: select".to_string(),
+        "Object 5 (insert) selected; 1 in the selection.".to_string(),
+        format!("select - click, drag, or type w, c, all, last, none, r to remove (Enter ends): save {to}/rings"),
+        format!("Saved {to}/rings.mcad (6 objects and 1 block)"),
+        "Command: quit".to_string(),
+    ];
+    let from = history.lines().position(|line| line == "Command: block").expect("block was typed");
+    assert_eq!(history.lines().skip(from).collect::<Vec<_>>(), expected, "{history}");
+    let file = std::fs::read_to_string(dir.join("rings.mcad")).unwrap();
+    assert!(file.contains("\nblock \"RING\" 40,40\n  part layer 0 circle 40,40 10\n  part layer 0 circle 40,40 6\n  part layer 0 line 40,50 40,55\n"), "{file}");
+    assert!(file.ends_with("object 4 layer 0\n  insert \"RING\" 150,60\nobject 5 layer 0\n  insert \"RING\" 200.125,90.375 turned 90\nend 6\n"), "{file}");
+    // before the click the two rings are at the mouse, dashed in the colour of what a click
+    // would draw, and nowhere else: round the hole there is only the hole
+    let carried = dir.join("carried.png");
+    let at_mouse = tints(&carried, "100x100+350+150")[1];
+    assert!((100..400).contains(&at_mouse), "{at_mouse} pixels of the block at the mouse");
+    assert_eq!(tints(&carried, "100x100+550+222")[1], 0);
+    // asked for the angle with the mouse straight above the point, the block is on the point,
+    // dashed, a quarter of the way round: its tick, which was drawn above the rings, is to
+    // their left, and nothing of it is to their right
+    let turning = dir.join("turning.png");
+    let rings = tints(&turning, "100x100+750+100")[1];
+    assert!((100..500).contains(&rings), "{rings} pixels of the block on its point");
+    let (tick, none) = (tints(&turning, "16x9+741+146")[1], tints(&turning, "16x9+844+146")[1]);
+    assert!(tick >= 6 && none == 0, "{tick} pixels of the tick to the left, {none} to the right");
+    // selected, both rings of the insert on the hole are lit, and the other insert is not
+    let selected = dir.join("selected.png");
+    let lit = pixels_of(&selected, "100x100+550+222", "#FF9838");
+    assert!(lit > 300, "{lit} pixels of the selected insert");
+    assert_eq!(pixels_of(&selected, "100x100+750+100", "#FF9838"), 0);
+    assert!(pixels_of(&selected, "100x100+750+100", "#F0F0F0") > 0);
+    // and that other one is in the drawing as it was shown: its tick to the left of its
+    // rings, level with its point, and none above them, where it was drawn in the block
+    let (left, above) = (tints(&selected, "16x9+741+146")[0], tints(&selected, "9x16+796+90")[0]);
+    assert!(left >= 12 && above == 0, "{left} pixels of the tick to the left, {above} above");
 }

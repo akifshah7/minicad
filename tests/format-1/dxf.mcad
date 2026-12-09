@@ -1,0 +1,83 @@
+minicad drawing 1
+ltscale 0.5
+layer "0" color #f0f0f0 weight 0.25 type continuous on thawed unlocked
+layer "PLATE" color #f0f0f0 weight 0.50 type continuous on thawed unlocked
+layer "Holes.2" color #40a0ff weight 0.35 type continuous on thawed unlocked
+layer "CENTRE" color #ff5050 weight 0.25 type center on thawed unlocked
+layer "HIDDEN" color #ffe04a weight 0.25 type hidden on thawed unlocked
+layer "OFF" color #e070e0 weight 0.25 type continuous off thawed unlocked
+layer "FROZEN" color #40e0e0 weight 0.25 type continuous on frozen unlocked
+layer "LOCKED" color #4cd964 weight 0.25 type continuous on thawed locked
+layer "TEXT" color #ffe04a weight 0.25 type continuous on thawed unlocked
+current layer 0
+dimstyle "Standard" style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+current dimstyle 0
+next dimstyle 1
+next object 36
+followed 36
+object 0 layer 0
+  line 0,-20 200,-20
+object 1 layer 1
+  polyline closed 0,0 200,0 200,100 0,100
+object 5 layer 1
+  polyline closed 30,70 70,70,1 70,90 30,90,1
+object 8 layer 1
+  polyline open 110,90 130,90,-0.41421356237309503 150,70 150,60
+object 9 layer 2
+  circle 50,30 12
+object 10 layer 2
+  circle 100,30 8
+object 11 layer 3
+  line 30,30 70,30
+object 12 layer 3
+  line 50,10 50,50
+object 13 layer 4
+  arc 150,30 25 270 90 150,5 150,55
+object 14 layer 1
+  arc 150,30 10 90 180 150,40 140,30
+object 15 layer 1 color #4cd964
+  line 180,10 190,10
+object 16 layer 1 type hidden
+  circle 150,30 4
+object 17 layer 1 color #ff5050 type hidden scale 0.5
+  line 180,20 190,20
+object 18 layer 8
+  text left 0,-40 5 0 "LEFT END AT 0,-40"
+object 19 layer 8
+  line 0,-40 0,-46
+object 20 layer 8
+  text right 200,-40 5 0 "Ø12 ±0.1 45° 100%"
+object 21 layer 8
+  line 200,-40 200,-46
+object 22 layer 8
+  text centre 100,-52 4 0 "CENTRED ON 100,-52"
+object 23 layer 8
+  line 100,-52 100,-58
+object 24 layer 8
+  text left 212,0 4 90 "READS UPWARDS FROM 212,0"
+object 25 layer 8
+  line 212,0 206,0
+object 26 layer 8
+  text left 120,-80 4 30 "AT 30 DEGREES"
+object 27 layer 8
+  line 120,-80 120,-86
+object 28 layer 8
+  text left 0,-64 3 0 "NOTE OF THREE LINES" "second line, 4.8 lower" "third line, at 0,-73.6"
+object 29 layer 8
+  line 0,-64 -6,-64
+object 30 layer 8
+  text right 222,100 3 90 "ENDS AT 222,100" "and at 226.8,100"
+object 31 layer 8
+  line 222,100 222,106
+object 32 layer 0
+  dimension level 0,0 200,0 200,-10 style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+  tie 0 1 corner 0 of 4
+  tie 1 1 corner 1 of 4
+  settled same
+object 33 layer 5
+  line 10,110 60,110
+object 34 layer 6
+  line 75,110 125,110
+object 35 layer 7
+  line 140,110 190,110
+end 31

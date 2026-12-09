@@ -1,0 +1,38 @@
+minicad drawing 1
+ltscale 1
+layer "0" color #f0f0f0 weight 0.25 type continuous on thawed unlocked
+current layer 0
+dimstyle "Standard" style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+current dimstyle 0
+next dimstyle 1
+next object 9
+followed 9
+object 0 layer 0
+  polyline closed 0,0 60,0 60,40 0,40
+object 1 layer 0
+  circle 40,20 5
+object 2 layer 0
+  hatch lines 45 5 0,0 loop 0,0 60,0 60,40 0,40 loop 35,20,-1 45,20,-1
+  settled same
+  bound 10,10 shut
+  piece 0 0 forward
+  piece 0 1 forward
+  piece 0 2 forward
+  piece 0 3 forward
+  piece 1 0 backward
+  outside 0 forward
+  was 0 polyline closed 0,0 60,0 60,40 0,40
+  was 1 circle 40,20 5
+object 3 layer 0
+  line -10,10 70,10
+object 4 layer 0
+  line 90,0 150,0
+object 5 layer 0
+  line 150,0 150,40
+object 6 layer 0
+  line 150,40 90,40
+object 7 layer 0
+  line 90,40 90,1.5
+object 8 layer 0
+  circle 110,20 6
+end 9

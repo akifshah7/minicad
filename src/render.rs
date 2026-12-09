@@ -149,7 +149,8 @@ fn draw_stroke(c: &mut Canvas, view: &View, area: Rect, shape: &Entity, width: f
         | Entity::Angular { .. }
         | Entity::Text { .. }
         | Entity::Hatch { .. }
-        | Entity::Leader { .. } => {}
+        | Entity::Leader { .. }
+        | Entity::Insert { .. } => {}
     }
 }
 
@@ -228,6 +229,15 @@ fn draw_entity(c: &mut Canvas, view: &View, area: Rect, entity: &Entity, width: 
                 }
             }
         },
+        // An inserted block is its parts where it puts them, all drawn
+        // alike here: this is how one that a click would make is drawn.
+        // One in the drawing is drawn part by part (`draw_parts`), each
+        // as its layer has it.
+        Entity::Insert { .. } => {
+            for part in entity.placed() {
+                draw_entity(c, view, area, &part.entity, width, color, broken);
+            }
+        }
     }
 }
 
@@ -352,7 +362,24 @@ fn draw_drawing_area(c: &mut Canvas, app: &App) {
     // Hatches first, whatever their place in the drawing, so that a solid
     // one lies under the outlines round it and under what is written on it.
     let all = || app.drawing.entities.iter().enumerate().filter(|(index, _)| seen(index));
+    // The parts of the inserted block at `index` that are on the screen,
+    // each with the width, the colour and the dashes it is drawn with.
+    let parts = |index: usize| {
+        let seen = app.drawing.shown(index).map(|insert| insert.placed()).unwrap_or_default();
+        let drawn = |part: crate::block::Part| {
+            let look = app.drawing.part_look(index, &part);
+            let wide = app.commands.drawn_width(look.weight);
+            (part.entity, wide, look.color, Broken::As(look.line_type, wide, look.scale))
+        };
+        seen.into_iter().map(drawn).collect::<Vec<_>>()
+    };
     for (index, entity) in all().filter(|(_, entity)| entity.is_hatch()).chain(all().filter(|(_, entity)| !entity.is_hatch())) {
+        if entity.is_insert() {
+            for (part, wide, color, dashes) in parts(index) {
+                draw_entity(c, view, area, &part, wide, color, dashes);
+            }
+            continue;
+        }
         let look = app.drawing.look(index);
         draw_entity(c, view, area, entity, width(index), look.color, broken(index));
     }
@@ -364,11 +391,20 @@ fn draw_drawing_area(c: &mut Canvas, app: &App) {
     // Selected and marked objects are a pixel wider than they are drawn
     // otherwise, over the same dashes.
     let wider = |index: usize| width(index) + 1.0;
+    let lit = |c: &mut Canvas, index: usize, color: u32| {
+        if app.drawing.entities[index].is_insert() {
+            for (part, wide, _, dashes) in parts(index) {
+                draw_lit(c, view, area, &part, wide + 1.0, color, dashes);
+            }
+        } else {
+            draw_lit(c, view, area, &app.drawing.entities[index], wider(index), color, broken(index));
+        }
+    };
     for &index in app.commands.selection().iter().filter(|index| **index < app.drawing.entities.len() && seen(index)) {
-        draw_lit(c, view, area, &app.drawing.entities[index], wider(index), SELECTED, broken(index));
+        lit(c, index, SELECTED);
     }
     for index in app.marked() {
-        draw_lit(c, view, area, &app.drawing.entities[index], wider(index), MARKED, broken(index));
+        lit(c, index, MARKED);
     }
     // What a click would cut off is marked; what it would add is dashed,
     // like anything else a click would draw.
@@ -3172,4 +3208,119 @@ mod tests {
         assert_eq!(app.commands.selection(), [1]);
         assert!(count(&drawn(&app), level, SELECTED) >= 77);
     }
+
+    /// An inserted block is drawn as the objects it was made of would be
+    /// if they were drawn where it puts them: each part in the colour,
+    /// the width and the dashes of its own layer, lit when the insert is
+    /// selected, and gone when its layer is off.
+    #[test]
+    fn an_inserted_block_is_drawn_as_its_parts_would_be_there() {
+        let made = |last: &[&str]| {
+            let mut app = App::new(1280, 800, 2);
+            let first = ["layer new HOLES red 0.5 center", "rectangle 0,0 60,40", "layer set HOLES", "circle 40,20 12", "select last", "properties scale 0.5", "select none"];
+            for line in first.iter().chain(["text 5,5 4 0 PLATE", "layer set 0", "select all", "block PLATE 0,0", "select none", "lwdisplay on"].iter()).chain(last) {
+                typed(&mut app, line);
+            }
+            app.handle(Event::Escape);
+            assert!(app.commands.log.iter().all(|line| line.kind != crate::commands::LogKind::Error));
+            app
+        };
+        let mut inserted = made(&["insert PLATE 100.5,-60.25"]);
+        let mut copied = made(&["select all", "copy 0,0 100.5,-60.25", "select none"]);
+        assert_eq!((inserted.drawing.entities.len(), copied.drawing.entities.len()), (4, 6));
+        let area = inserted.layout.drawing;
+        let same = |a: &App, b: &App| {
+            let (a, b) = (drawn(a), drawn(b));
+            (area.y0..area.y1).all(|y| (area.x0..area.x1).all(|x| a.get(x, y) == b.get(x, y)))
+        };
+        // red and dashed where the hole is, thin and white where the plate is
+        let c = drawn(&inserted);
+        let red = inserted.drawing.layers[1].color;
+        let (x0, y0) = inserted.view.to_screen(Point::new(125.0, -45.0));
+        let hole = Rect::new(area.x0 + x0 as i32, area.y0 + y0 as i32 - (30.0 * inserted.view.scale) as i32, (30.0 * inserted.view.scale) as i32, (30.0 * inserted.view.scale) as i32);
+        assert!(count(&c, hole, red) > 40, "{}", count(&c, hole, red));
+        assert!(same(&inserted, &copied));
+        // selected, all of it is lit as the copies are
+        typed(&mut inserted, "select 130.5,-60.25");
+        for line in ["select w 95,-65 165,-15"] {
+            typed(&mut copied, line);
+        }
+        assert_eq!((inserted.commands.selection().len(), copied.commands.selection().len()), (1, 3));
+        assert!(count(&drawn(&inserted), hole, SELECTED) > 40 && count(&drawn(&inserted), hole, red) == 0);
+        assert!(same(&inserted, &copied));
+        // with the layer of the hole off, the hole of the insert is not drawn either
+        for app in [&mut inserted, &mut copied] {
+            typed(app, "select none");
+            typed(app, "layer off HOLES");
+            app.handle(Event::Escape);
+        }
+        assert_eq!(count(&drawn(&inserted), hole, red), 0);
+        assert!(same(&inserted, &copied));
+        // and with the layer the insert is on off, nothing of it is
+        for line in ["layer on HOLES", "layer new PARTS", "select 130.5,-60.25", "properties layer PARTS", "select none", "layer off PARTS"] {
+            typed(&mut inserted, line);
+        }
+        inserted.handle(Event::Escape);
+        for line in ["layer on HOLES", "select w 95,-65 165,-15", "delete"] {
+            typed(&mut copied, line);
+        }
+        copied.handle(Event::Escape);
+        assert_eq!(count(&drawn(&inserted), hole, red), 0);
+        assert!(same(&inserted, &copied));
+    }
+
+    /// A block put in at an angle is drawn as its objects would be if
+    /// they were copied to its point and rotated about it by that angle:
+    /// its text reads turned and the dashes of its hole run round the
+    /// hole where that is now. While `insert` asks for the angle, the
+    /// block is shown on its point, turned the way the mouse is from it.
+    #[test]
+    fn a_turned_block_is_drawn_as_its_parts_rotated_would_be() {
+        let made = |last: &[&str]| {
+            let mut app = App::new(1280, 800, 2);
+            let first = ["layer new HOLES red 0.5 center", "rectangle 0,0 60,40", "layer set HOLES", "circle 40,20 12", "select last", "properties scale 0.5", "select none"];
+            for line in first.iter().chain(["text 5,5 4 0 PLATE", "layer set 0", "select all", "block PLATE 0,0", "select none", "lwdisplay on"].iter()).chain(last) {
+                typed(&mut app, line);
+            }
+            assert!(app.commands.log.iter().all(|line| line.kind != crate::commands::LogKind::Error));
+            app
+        };
+        let area = made(&[]).layout.drawing;
+        let same = |a: &App, b: &App| {
+            let (a, b) = (drawn(a), drawn(b));
+            (area.y0..area.y1).all(|y| (area.x0..area.x1).all(|x| a.get(x, y) == b.get(x, y)))
+        };
+        let unturned = made(&["insert PLATE 100.5,-60.25"]);
+        for angle in ["90", "180", "-90", "30", "-112.5"] {
+            let turned = made(&[&format!("insert PLATE 100.5,-60.25 {angle}")]);
+            let rotated = made(&["select all", "copy 0,0 100.5,-60.25", "select none", "select w 95,-65 165,-15", &format!("rotate 100.5,-60.25 {angle}"), "select none"]);
+            assert_eq!((turned.drawing.entities.len(), rotated.drawing.entities.len()), (4, 6), "{angle}");
+            assert!(same(&turned, &rotated), "{angle}");
+            assert!(!same(&turned, &unturned), "{angle}");
+        }
+        // the part of the screen that shows these points of the drawing
+        let shows = |app: &App, x0: f64, y0: f64, x1: f64, y1: f64| {
+            let ((left, bottom), (right, top)) = (app.view.to_screen(Point::new(x0, y0)), app.view.to_screen(Point::new(x1, y1)));
+            Rect::new(area.x0 + left as i32, area.y0 + top as i32, (right - left) as i32, (bottom - top) as i32)
+        };
+        // asked for the angle with the mouse above the point, the block is shown stood on end
+        // to the left of the point; with the mouse to the right, as it was made. Ortho makes
+        // the two a quarter turn and none, to the degree
+        let mut asking = made(&["zoom w 0,-130 200,10", "ortho on", "insert PLATE", "100.5,-60.25"]);
+        assert!(asking.commands.prompt().starts_with("insert - angle in degrees"));
+        let (to_left, to_right) = (shows(&asking, 55.0, -55.0, 95.0, -5.0), shows(&asking, 106.0, -55.0, 165.0, -25.0));
+        let point_at = |app: &mut App, x: f64, y: f64| {
+            let (sx, sy) = app.view.to_screen(Point::new(x, y));
+            app.handle(Event::MouseMove { x: area.x0 + sx as i32, y: area.y0 + sy as i32 });
+            let c = drawn(app);
+            (count(&c, to_left, PREVIEW), count(&c, to_right, PREVIEW))
+        };
+        let (left, right) = point_at(&mut asking, 100.5, -20.25);
+        assert!(left > 100 && right == 0, "{left} {right}");
+        let (left, right) = point_at(&mut asking, 180.5, -60.25);
+        assert!(left == 0 && right > 100, "{left} {right}");
+        // nothing is in the drawing until the angle is given
+        assert_eq!(asking.drawing.entities.len(), 3);
+    }
 }
+

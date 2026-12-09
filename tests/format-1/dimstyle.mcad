@@ -1,0 +1,83 @@
+minicad drawing 1
+ltscale 1
+layer "0" color #f0f0f0 weight 0.25 type continuous on thawed unlocked
+layer "DIMS" color #4cd964 weight 0.18 type continuous on thawed unlocked
+current layer 0
+dimstyle "Standard" style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+dimstyle "MM" style 1 arrow 2.5 text 2.5 gap 0.6 decimals 1 mm decimal
+dimstyle "INCH" style 2 arrow 3.5 text 4 gap 1 decimals 4 inch fractional
+current dimstyle 1
+next dimstyle 3
+next object 23
+followed 23
+object 0 layer 0
+  polyline closed -6,-6 56,-6,0.41421356237309503 60,-2 60,2,0.41421356237309503 56,6 -6,6
+object 1 layer 0
+  circle 46,0 4
+object 2 layer 0
+  circle 0,0 2
+object 3 layer 0
+  polyline closed 0,-8.485281374238571 50.91168824543142,42.42640687119285 42.42640687119285,50.91168824543142 -8.485281374238571,0
+object 7 layer 0
+  polyline closed 22.627416997969522,19.79898987322333 39.59797974644667,36.76955262170047,1 36.76955262170048,39.59797974644666 19.79898987322333,22.627416997969522,1
+object 8 layer 1
+  radial radius 56,-2 4.000000000000001 72,-16 sweep 270 0 style 1 arrow 2.5 text 2.5 gap 0.6 decimals 1 mm decimal
+  tie 0 0 side 1 of 6
+  settled same
+object 9 layer 1
+  radial diameter 46,0 4 35.32917960675006,-21.341640786499873 whole style 1 arrow 2.5 text 2.5 gap 0.6 decimals 1 mm decimal
+  tie 0 1 round
+  settled same
+object 10 layer 1
+  angular 56,6 -6,6 0,-8.485281374238571 50.91168824543142,42.42640687119285 back ahead 42.20166734957718,17.480502970952692 style 1 arrow 2.5 text 2.5 gap 0.6 decimals 1 mm decimal
+  tie 0 0 corner 4 of 6
+  tie 1 0 corner 5 of 6
+  tie 2 3 corner 0 of 4
+  tie 3 3 corner 1 of 4
+  settled same
+object 11 layer 1
+  dimension level -6,-6 60,-2 25,-44 style 1 arrow 2.5 text 2.5 gap 0.6 decimals 1 mm decimal
+  tie 0 0 corner 0 of 6
+  tie 1 0 corner 2 of 6
+  settled same
+object 12 layer 1
+  dimension upright -6,-6 42.42640687119285,50.91168824543142 -16,16 style 1 arrow 2.5 text 2.5 gap 0.6 decimals 1 mm decimal
+  tie 0 0 corner 0 of 6
+  tie 1 3 corner 2 of 4
+  settled same
+object 13 layer 0
+  polyline closed 104,-6 166,-6,0.41421356237309503 170,-2 170,2,0.41421356237309503 166,6 104,6
+object 14 layer 0
+  circle 156,0 4
+object 15 layer 0
+  circle 110,0 2
+object 16 layer 0
+  polyline closed 110,-8.48528137423857 160.91168824543144,42.42640687119285 152.42640687119285,50.91168824543142 101.51471862576143,0
+object 17 layer 0
+  polyline closed 132.62741699796953,19.79898987322333 149.59797974644667,36.76955262170047,1 146.76955262170048,39.59797974644667 129.79898987322332,22.627416997969522,1
+object 18 layer 1
+  radial radius 166,-2 4.000000000000001 182,-16 sweep 270 0 style 2 arrow 3.5 text 4 gap 1 decimals 4 inch fractional
+  tie 0 13 side 1 of 6
+  settled same
+object 19 layer 1
+  radial diameter 156,0 4 145.32917960675007,-21.341640786499873 whole style 2 arrow 3.5 text 4 gap 1 decimals 4 inch fractional
+  tie 0 14 round
+  settled same
+object 20 layer 1
+  angular 166,6 104,6 110,-8.48528137423857 160.91168824543144,42.42640687119285 back ahead 152.20166734957718,17.480502970952692 style 2 arrow 3.5 text 4 gap 1 decimals 4 inch fractional
+  tie 0 13 corner 4 of 6
+  tie 1 13 corner 5 of 6
+  tie 2 16 corner 0 of 4
+  tie 3 16 corner 1 of 4
+  settled same
+object 21 layer 1
+  dimension level 104,-6 170,-2 135,-44 style 2 arrow 3.5 text 4 gap 1 decimals 4 inch fractional
+  tie 0 13 corner 0 of 6
+  tie 1 13 corner 2 of 6
+  settled same
+object 22 layer 1
+  dimension upright 104,-6 152.42640687119285,50.91168824543142 94,16 style 2 arrow 3.5 text 4 gap 1 decimals 4 inch fractional
+  tie 0 13 corner 0 of 6
+  tie 1 16 corner 2 of 4
+  settled same
+end 20

@@ -1,0 +1,58 @@
+minicad drawing 1
+ltscale 1
+layer "0" color #f0f0f0 weight 0.25 type continuous on thawed unlocked
+current layer 0
+dimstyle "Standard" style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+current dimstyle 0
+next dimstyle 1
+next object 24
+followed 24
+object 0 layer 0
+  line 0,0 90,0
+object 1 layer 0
+  line 100,10 100,60
+object 2 layer 0
+  arc 90,10 10 270 0 90,0 100,10
+object 3 layer 0
+  line 10,100 100,100
+object 4 layer 0
+  line 6,108 60,180
+object 5 layer 0
+  arc 10,105 5 143.13010235415598 270 6,108 10,100
+object 6 layer 0
+  arc 200,0 50 53.13010235415598 90 230,40 200,50
+object 7 layer 0
+  line 239,37 280,37
+object 8 layer 0
+  arc 239,52 15 233.13010235415598 270 230,40 239,37
+object 9 layer 0
+  arc 200,-100 50 0 53.13010235415598 250,-100 230,-60
+object 10 layer 0
+  line 190,-58 224,-58
+object 11 layer 0
+  arc 224,-68 10 53.13010235415598 90 230,-60 224,-58
+object 12 layer 0
+  arc 517,156 130 233.13010235415598 270 439,52 517,26
+object 13 layer 0
+  arc 350,120 65 270 292.61986494804046 350,55 375,60
+object 14 layer 0
+  arc 400,0 65 53.13010235415598 112.61986494804043 439,52 375,60
+object 15 layer 0
+  line 0,-200 80,-140
+object 16 layer 0
+  line 100,-200 80,-140
+object 17 layer 0
+  polyline closed 200,-250 205.77350269189625,-260 290,-260,0.41421356237309503 300,-250 300,-210,0.41421356237309503 290,-200 205,-200 200,-203
+object 18 layer 0
+  line 0,-300 95,-300
+object 19 layer 0
+  line 100,-297 100,-240
+object 20 layer 0
+  line 95,-300 100,-297
+object 21 layer 0
+  line 330,-300 388,-300
+object 22 layer 0
+  line 400,-288 400,-240
+object 23 layer 0
+  line 388,-300 400,-288
+end 24

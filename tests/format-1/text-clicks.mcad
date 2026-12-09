@@ -1,0 +1,18 @@
+minicad drawing 1
+ltscale 1
+layer "0" color #f0f0f0 weight 0.25 type continuous on thawed unlocked
+current layer 0
+dimstyle "Standard" style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+current dimstyle 0
+next dimstyle 1
+next object 4
+followed 4
+object 0 layer 0
+  line -100,-40 20,50
+object 1 layer 0
+  polyline closed 40,-40 140,-40 140,20 40,20
+object 2 layer 0
+  text left -100,-40 6 36.86989764584402 "RISE 3 IN 4 (36.87°)"
+object 3 layer 0
+  text centre 90,-5 6 0 "PLATE" "100 x 60"
+end 4

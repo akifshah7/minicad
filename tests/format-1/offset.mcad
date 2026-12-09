@@ -1,0 +1,52 @@
+minicad drawing 1
+ltscale 1
+layer "0" color #f0f0f0 weight 0.25 type continuous on thawed unlocked
+current layer 0
+dimstyle "Standard" style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+current dimstyle 0
+next dimstyle 1
+next object 33
+followed 33
+object 0 layer 0
+  line 0,0 40,30
+object 1 layer 0
+  line -3,4 37,34
+object 2 layer 0
+  line 3,-4 43,26
+object 3 layer 0
+  line -6,8 34,38
+object 4 layer 0
+  circle 100,20 25
+object 5 layer 0
+  circle 100,20 20
+object 6 layer 0
+  circle 100,20 30
+object 7 layer 0
+  circle 100,20 5
+object 8 layer 0
+  arc 200,0 50 53.13010235415598 143.13010235415598 230,40 160,30
+object 9 layer 0
+  arc 200,0 60 53.13010235415598 143.13010235415598 236,48 152,36
+object 10 layer 0
+  arc 200,0 25 53.13010235415598 143.13010235415598 215,20 180,15
+object 14 layer 0
+  polyline closed 90,-80 150,-80,1 150,-64 90,-64,1
+object 15 layer 0
+  polyline closed 90,-82 150,-82,1 150,-62 90,-62,1
+object 16 layer 0
+  polyline closed 90,-77 150,-77,1 150,-67 90,-67,1
+object 21 layer 0
+  polyline closed 0,-200 92,-200 100,-194 100,-140 0,-140
+object 22 layer 0
+  polyline closed 6,-194 90,-194 94,-191 94,-146 6,-146
+object 23 layer 0
+  polyline closed 15,-185 85,-185 85,-155 15,-155
+object 24 layer 0
+  polyline closed -6,-206 94,-206 106,-197 106,-134 -6,-134
+object 25 layer 0
+  polyline closed -12,-212 96,-212 112,-200 112,-128 -12,-128
+object 31 layer 0
+  polyline closed 0,-300 40,-300,-1 60,-300 100,-300 100,-240 0,-240
+object 32 layer 0
+  polyline closed -6,-306 40,-306,0.414213562373095 46,-300,-1 54,-300,0.414213562373095 60,-306 106,-306 106,-234 -6,-234
+end 21

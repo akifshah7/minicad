@@ -29,7 +29,7 @@ fn on(shape: &Entity, p: Point, tol: f64) -> bool {
         Entity::Line { a, b } => dist_to_segment(p, *a, *b) <= tol,
         Entity::Circle { center, radius } => (center.dist(p) - radius).abs() <= tol,
         Entity::Arc { .. } => shape.distance_to(p) <= tol,
-        Entity::Polyline { .. } | Entity::Dimension { .. } | Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Hatch { .. } | Entity::Leader { .. } => false,
+        Entity::Polyline { .. } | Entity::Dimension { .. } | Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Hatch { .. } | Entity::Leader { .. } | Entity::Insert { .. } => false,
     }
 }
 

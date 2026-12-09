@@ -45,7 +45,11 @@ pub fn reading(entity: &Entity) -> String {
 /// The lines `list` prints for `entity`, which is number `number` of the
 /// `count` objects in the drawing, in the order they were drawn.
 pub fn describe(entity: &Entity, number: usize, count: usize) -> Vec<String> {
-    let head = format!("object {number} of {count}:");
+    described(entity, &format!("object {number} of {count}:"))
+}
+
+/// The same lines with `head` in place of the number of the object.
+fn described(entity: &Entity, head: &str) -> Vec<String> {
     match entity {
         Entity::Line { a, b } => vec![format!(
             "{head} line from {} to {}   length {}   angle {}\u{b0}   delta {}",
@@ -217,6 +221,23 @@ pub fn describe(entity: &Entity, number: usize, count: usize) -> Vec<String> {
                 fmt_exact(style.arrow),
                 fmt_exact(style.height),
             )]
+        }
+        // Which block, where it is put, and each part as it lies there:
+        // the numbers a part would be listed with if it were drawn so.
+        Entity::Insert { block, at, angle } => {
+            let count = block.parts.len();
+            let mut lines = vec![format!(
+                "{head} insert of block {}   at {}   angle {}\u{b0}   base point {}   {count} {}",
+                block.name,
+                fmt_point_exact(*at),
+                fmt_exact(*angle),
+                fmt_point_exact(block.base),
+                if count == 1 { "part" } else { "parts" },
+            )];
+            for (nth, part) in entity.placed().iter().enumerate() {
+                lines.extend(described(&part.entity, &format!("  part {} of {count}:", nth + 1)));
+            }
+            lines
         }
     }
 }

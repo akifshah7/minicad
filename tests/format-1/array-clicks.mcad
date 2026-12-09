@@ -1,0 +1,26 @@
+minicad drawing 1
+ltscale 1
+layer "0" color #f0f0f0 weight 0.25 type continuous on thawed unlocked
+current layer 0
+dimstyle "Standard" style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+current dimstyle 0
+next dimstyle 1
+next object 8
+followed 8
+object 0 layer 0
+  circle 0,0 60
+object 1 layer 0
+  circle 45,0 5
+object 2 layer 0
+  polyline closed 20,-4 30,-4 30,4 20,4
+object 3 layer 0
+  circle 22.5,38.97114317029974 5
+object 4 layer 0
+  circle -22.5,38.97114317029974 5
+object 5 layer 0
+  circle -45,0 5
+object 6 layer 0
+  circle -22.5,-38.97114317029974 5
+object 7 layer 0
+  circle 22.5,-38.97114317029974 5
+end 8

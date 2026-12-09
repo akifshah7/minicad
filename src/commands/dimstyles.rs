@@ -475,6 +475,15 @@ impl Commands {
                          Make another style the current one first: dimstyle set and its name."
                     ));
                 }
+                // What a block is made of is not in the drawing to be
+                // drawn in another style.
+                let in_blocks = drawing.blocks_in_style(place);
+                if !in_blocks.is_empty() {
+                    return self.refuse(format!(
+                        "Style {name} has {} drawn in it, and a block cannot be changed or deleted yet, so the style cannot be deleted.",
+                        Commands::of_blocks(&in_blocks, drawing)
+                    ));
+                }
                 // The word after the name, unless another command starts
                 // there, is the style the dimensions are drawn in instead.
                 let named = self.next_word.as_deref().is_some_and(|next| drawing.find_style(next).is_some() || super::lookup(next).is_none());

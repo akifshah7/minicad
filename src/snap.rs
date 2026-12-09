@@ -256,7 +256,7 @@ fn nearest(shape: &Entity, cursor: Point) -> Option<Point> {
             let Entity::Arc { from, to, .. } = shape else { return None };
             Some(if cursor.dist(*from) <= cursor.dist(*to) { *from } else { *to })
         }
-        Entity::Polyline { .. } | Entity::Dimension { .. } | Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Hatch { .. } | Entity::Leader { .. } => None,
+        Entity::Polyline { .. } | Entity::Dimension { .. } | Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Hatch { .. } | Entity::Leader { .. } | Entity::Insert { .. } => None,
     }
 }
 
@@ -282,7 +282,7 @@ fn fixed_points(entity: &Entity, sides: &[Entity], offer: &mut impl FnMut(Mode, 
                 offer(Mode::Mid, side_middle(verts[i].p, verts[(i + 1) % verts.len()].p, verts[i].bulge));
             }
         }
-        Entity::Circle { .. } | Entity::Dimension { .. } | Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Hatch { .. } | Entity::Leader { .. } => {}
+        Entity::Circle { .. } | Entity::Dimension { .. } | Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Hatch { .. } | Entity::Leader { .. } | Entity::Insert { .. } => {}
     }
     for side in sides {
         if let Some((center, _)) = circle_of(side) {
@@ -336,7 +336,8 @@ impl Pointed {
 /// reach wins. Failing those, the object under the mouse decides, nearest
 /// object first: per, then tan, then nea, then the centre of the circle or
 /// arc whose outline is pointed at. Objects on layers that are off or
-/// frozen take no part; those on locked layers do.
+/// frozen take no part; those on locked layers do, and so do the parts of
+/// an inserted block that are on the screen.
 pub fn find(drawing: &Drawing, cursor: Point, reach: f64, from: Option<Point>, modes: Modes) -> Option<Snap> {
     if modes.is_empty() || !(reach > 0.0) || !(cursor.x.is_finite() && cursor.y.is_finite()) {
         return None;
@@ -344,15 +345,14 @@ pub fn find(drawing: &Drawing, cursor: Point, reach: f64, from: Option<Point>, m
     let mut pointed = Pointed { cursor, reach, modes, held: None };
     // The lines, arcs and circles within reach, polylines side by side.
     let mut near: Vec<(Entity, f64)> = Vec::new();
-    for (place, entity) in drawing.entities.iter().enumerate() {
-        // What is not on the screen cannot be pointed at, and a dimension
-        // has no point of its own to give: it is on the points of others.
-        // Nor has a text: its strokes are letters, not ends and middles.
-        if !drawing.seen(place) || entity.annotates() {
-            continue;
-        }
+    // What is not on the screen cannot be pointed at, and a dimension
+    // has no point of its own to give: it is on the points of others.
+    // Nor has a text: its strokes are letters, not ends and middles. The
+    // shapes among the parts of an inserted block are pointed at like
+    // those of the drawing, where the block puts them.
+    for entity in drawing.shapes() {
         let sides = entity.sides();
-        fixed_points(entity, &sides, &mut |mode, point| pointed.offer(mode, point));
+        fixed_points(&entity, &sides, &mut |mode, point| pointed.offer(mode, point));
         for side in sides {
             let d = side.distance_to(cursor);
             if d <= reach {
@@ -415,12 +415,9 @@ pub fn nearest_of(drawing: &Drawing, mode: Mode, to: Point, from: Option<Point>)
     }
     let mut found: Vec<Point> = Vec::new();
     let mut shapes: Vec<Entity> = Vec::new();
-    for (place, entity) in drawing.entities.iter().enumerate() {
-        if !drawing.seen(place) || entity.annotates() {
-            continue;
-        }
+    for entity in drawing.shapes() {
         let sides = entity.sides();
-        fixed_points(entity, &sides, &mut |kind, point| {
+        fixed_points(&entity, &sides, &mut |kind, point| {
             if kind == mode {
                 found.push(point);
             }

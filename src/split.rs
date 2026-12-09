@@ -172,7 +172,7 @@ pub fn split(entity: &Entity, first: Point, second: Option<Point>) -> Result<Cha
     let tol = rounding(entity);
     match *entity {
         // A dimension or a text is refused by the command before it asks here.
-        Entity::Polyline { .. } | Entity::Dimension { .. } | Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Hatch { .. } | Entity::Leader { .. } => Err(Why::Outline),
+        Entity::Polyline { .. } | Entity::Dimension { .. } | Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Hatch { .. } | Entity::Leader { .. } | Entity::Insert { .. } => Err(Why::Outline),
         Entity::Circle { center, radius } => {
             let one = on_circle(center, radius, first, tol).ok_or(Why::Center(first))?;
             let Some(second) = second else { return Err(Why::Whole) };

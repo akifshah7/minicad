@@ -1,0 +1,90 @@
+minicad drawing 1
+ltscale 2
+layer "0" color #f0f0f0 weight 0.25 type continuous on thawed unlocked
+layer "CONSTR" color #5a8cff weight 0.18 type continuous off thawed unlocked
+layer "OUTLINE" color #f0f0f0 weight 0.50 type continuous on thawed locked
+layer "CENTRE" color #ff5050 weight 0.25 type center on thawed unlocked
+layer "HIDDEN" color #ffe04a weight 0.25 type hidden on thawed unlocked
+layer "HATCH" color #8c96a0 weight 0.25 type continuous on frozen unlocked
+layer "DIMS" color #4cd964 weight 0.18 type continuous on thawed unlocked
+current layer 6
+dimstyle "Standard" style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+current dimstyle 0
+next dimstyle 1
+next object 43
+followed 43
+object 0 layer 1
+  line 0,0 200,120
+object 1 layer 1
+  line 200,0 0,120
+object 2 layer 1
+  polyline closed 20,20 180,20 180,100 20,100
+object 3 layer 2
+  polyline closed 0,0 200,0 200,120 0,120
+object 4 layer 2
+  circle 100,60 25
+object 5 layer 2
+  circle 20,20 6
+object 6 layer 2
+  circle 180,20 6
+object 7 layer 2
+  circle 180,100 6
+object 8 layer 2
+  circle 20,100 6
+object 9 layer 3
+  line -10,60 210,60
+object 10 layer 3
+  line 100,-10 100,130
+object 11 layer 3
+  line 10,20 30,20
+object 12 layer 3
+  line 20,10 20,30
+object 13 layer 3
+  line 170,20 190,20
+object 14 layer 3
+  line 180,10 180,30
+object 15 layer 3
+  line 10,100 30,100
+object 16 layer 3
+  line 20,90 20,110
+object 17 layer 3
+  line 170,100 190,100
+object 18 layer 3
+  line 180,90 180,110
+object 19 layer 4
+  circle 100,60 35
+object 22 layer 4
+  polyline open 0,52 52,52,1 52,68 0,68
+object 23 layer 5
+  line 4,52 20,68
+object 24 layer 5
+  line 12,52 28,68
+object 25 layer 5
+  line 20,52 36,68
+object 26 layer 5
+  line 28,52 44,68
+object 27 layer 5
+  line 36,52 52,68
+object 28 layer 5
+  line 44,52 57.657,65.657
+object 29 layer 6
+  line 0,-5 0,-25
+object 30 layer 6
+  line 200,-5 200,-25
+object 31 layer 6
+  line 0,-20 200,-20
+object 33 layer 6
+  polyline open 7,-17.5 0,-20 7,-22.5
+object 35 layer 6
+  polyline open 193,-17.5 200,-20 193,-22.5
+object 36 layer 6
+  line 205,0 225,0
+object 37 layer 6
+  line 205,120 225,120
+object 38 layer 6
+  line 220,0 220,120
+object 40 layer 6
+  polyline open 217.5,7 220,0 222.5,7
+object 42 layer 6
+  polyline open 217.5,113 220,120 222.5,113
+end 37

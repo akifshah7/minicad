@@ -2,6 +2,7 @@
 
 mod app;
 mod array;
+mod block;
 mod canvas;
 mod commands;
 mod coords;

@@ -102,14 +102,20 @@ impl Commands {
         }
     }
 
-    /// The object at place `index` is a dimension, a text, a hatch or a
-    /// leader, which `verb` cannot be done to: says so. False if it is none of
+    /// The object at place `index` is a dimension, a text, a hatch, a
+    /// leader or an inserted block, which `verb` cannot be done to: says so. False if it is none of
     /// them, and nothing is said.
     pub(super) fn only_measures(&mut self, index: usize, verb: &str, drawing: &Drawing) -> bool {
         let Some(entity) = drawing.entities.get(index).filter(|entity| entity.annotates()) else {
             return false;
         };
-        self.error(if entity.is_leader() {
+        self.error(if entity.is_insert() {
+            format!(
+                "Object {} is an inserted block and cannot be {verb}: it is its block, whole, put at a point. \
+                 It can be moved, copied and deleted, and explode makes objects of its parts. Nothing changed.",
+                index + 1
+            )
+        } else if entity.is_leader() {
             format!(
                 "Object {} is a leader and cannot be {verb}: it is a line drawn from its arrow to its note, and follows the shape the arrow is on. \
                  It can be moved, copied, rotated and scaled, and textedit changes its note. Nothing changed.",
@@ -170,6 +176,9 @@ impl Commands {
             }
             Entity::Leader { .. } => {
                 return self.refuse(format!("{what} points at a shape and is not measured itself. Point at a line, an arc or a side of a polyline."));
+            }
+            Entity::Insert { .. } => {
+                return self.refuse(format!("{what} is a block, and a dimension is not attached to a part of one. Give the two points themselves: a snap finds the ends and corners of its parts."));
             }
         };
         if a == b {
@@ -258,6 +267,7 @@ impl Commands {
             Entity::Text { .. } => return self.refuse(format!("O{object} is written, not an outline, so it has no radius. {wanted}")),
             Entity::Hatch { .. } => return self.refuse(format!("O{object} fills an area and has no radius of its own. {wanted}")),
             Entity::Leader { .. } => return self.refuse(format!("O{object} points at a shape and has no radius of its own. {wanted}")),
+            Entity::Insert { .. } => return self.refuse(format!("O{object} is a block, and a radius is not measured of a part of one. {wanted}")),
         };
         let Some((tie, curve)) = drawing.tie_to_curve(index, on) else { return false };
         self.info(format!("O{object}: center {}, radius {}.", fmt_point_exact(curve.center), fmt_num(curve.radius, 9)));
@@ -343,6 +353,9 @@ impl Commands {
             }
             Entity::Leader { .. } => {
                 return self.refuse(format!("O{object} points at a shape and is not measured itself. {wanted}"));
+            }
+            Entity::Insert { .. } => {
+                return self.refuse(format!("O{object} is a block, and an angle is not measured between parts of one. {wanted}"));
             }
         };
         if ends[0] == ends[1] {

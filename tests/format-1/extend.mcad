@@ -1,0 +1,20 @@
+minicad drawing 1
+ltscale 1
+layer "0" color #f0f0f0 weight 0.25 type continuous on thawed unlocked
+current layer 0
+dimstyle "Standard" style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+current dimstyle 0
+next dimstyle 1
+next object 5
+followed 5
+object 0 layer 0
+  circle 0,0 50
+object 1 layer 0
+  line -70,-60 30,40
+object 2 layer 0
+  line -90,50 0,50
+object 3 layer 0
+  arc 150,0 50 53.13010235415598 306.86989764584405 180,40 180,-40
+object 4 layer 0
+  line 180,-70 180,70
+end 5

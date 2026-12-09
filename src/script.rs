@@ -142,10 +142,12 @@ mod tests {
             // Only these make layers: the layers example, the dimensions examples, which put
             // their dimensions on one, the text example, which puts its text on another, and
             // the hatch example, which has one for its hatching, and the leader example,
-            // which draws the same bracket, and the DXF chart, which has one of each kind.
+            // which draws the same bracket, and the DXF chart, which has one of each kind,
+            // and the refusals of block, one of which is of a layer that cannot be deleted,
+            // and the insert example, whose nut is on a layer of its own.
             // The scripts that follow the first have none when played alone, and the layers
             // they try to make are refused.
-            let layered = ["layers.cmd", "dims.cmd", "dims-bracket.cmd", "dimstyle.cmd", "text.cmd", "hatch.cmd", "leader.cmd", "dxf.cmd"].contains(&name.as_str());
+            let layered = ["layers.cmd", "dims.cmd", "dims-bracket.cmd", "dimstyle.cmd", "text.cmd", "hatch.cmd", "leader.cmd", "dxf.cmd", "block-refused.cmd", "insert.cmd"].contains(&name.as_str());
             assert_eq!(app.drawing.layered(), layered, "{name}");
             // And only the three dimension style examples make styles, which bring the
             // dimension style panel and the layer panel above it.
@@ -907,7 +909,7 @@ mod tests {
                 Entity::Polyline { verts: verts.iter().map(|v| Vertex { p: at(v.p), bulge: v.bulge }).collect(), closed: *closed }
             }
             Entity::Dimension { a, b, at: line, kind, .. } => Entity::Dimension { a: at(*a), b: at(*b), at: at(*line), kind: *kind, style: Style::STANDARD },
-            Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Hatch { .. } | Entity::Leader { .. } => entity.clone(),
+            Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Hatch { .. } | Entity::Leader { .. } | Entity::Insert { .. } => entity.clone(),
         }
     }
 
@@ -1502,7 +1504,7 @@ mod tests {
                 "Object 16 (circle) has no end to join anything to. Nothing changed.",
                 "Object 18 (polyline) is closed, so it has no end to join anything to. Nothing changed.",
                 "Objects 20, 21 and 22 close up by themselves, which leaves no end for the others to join. Nothing changed.",
-                "Object 1 (line) is one piece already; explode takes polylines apart. Nothing changed.",
+                "Object 1 (line) is one piece already; explode takes polylines and inserted blocks apart. Nothing changed.",
             ]
         );
         assert_eq!(app.drawing.entities, before);
@@ -2220,6 +2222,172 @@ mod tests {
         let [Entity::Leader { points, text, .. }] = &shown[..] else { panic!("{shown:?}") };
         assert_eq!((text.as_str(), &points[..]), ("", &[Point::new(0.0, -20.125), Point::new(30.125, -33.625)][..]));
         assert_eq!(app.marked(), [0]);
+    }
+
+    /// `examples/block.cmd`: the nut and the slot are kept as blocks, each
+    /// a copy of its objects as they stood with its base point, the nut
+    /// as it was before it was moved; and the same at any zoom.
+    #[test]
+    fn the_block_example_keeps_a_nut_and_a_slot_as_they_were_drawn() {
+        let script = include_str!("../examples/block.cmd");
+        let moved = script.find("\n# the nut is moved").expect("the script moves the nut at its end");
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, &script[..moved]);
+        let drawn = app.drawing.entities.clone();
+        assert_eq!((errors(&app).len(), drawn.len(), app.commands.selection()), (0, 4, &[2usize, 3][..]));
+        let blocks = app.drawing.blocks().to_vec();
+        let found: Vec<(&str, Point, usize)> = blocks.iter().map(|block| (block.name.as_str(), block.base, block.parts.len())).collect();
+        assert_eq!(found, [("M6-NUT", Point::new(0.0, 0.0), 2), ("SLOT-30x10", Point::new(40.0, 0.0), 2)]);
+        let parts: Vec<&Entity> = blocks.iter().flat_map(|block| block.parts.iter()).map(|part| &part.entity).collect();
+        assert_eq!(parts, drawn.iter().collect::<Vec<_>>());
+        assert!(blocks.iter().flat_map(|block| block.parts.iter()).all(|part| part.layer == 0 && !part.own.any()));
+        let Entity::Polyline { verts, closed: true } = &drawn[0] else { panic!("{:?}", drawn[0]) };
+        assert_eq!((verts.len(), verts[0].p, verts[3].p), (6, Point::new(10.0, 0.0), Point::new(-10.0, 0.0)));
+        assert!(matches!(&drawn[3], Entity::Text { lines, .. } if lines[..] == ["SLOT 30x10".to_string()]));
+        // the nut goes up 40 and its block stays where the nut was drawn
+        play(&mut app, &script[moved..]);
+        assert_eq!(app.drawing.entities[1], Entity::Circle { center: Point::new(0.0, 40.0), radius: 3.0 });
+        assert_eq!(app.drawing.entities[2..], drawn[2..]);
+        assert_eq!(app.drawing.blocks(), blocks);
+        assert_eq!(errors(&app), [""; 0]);
+        // typed, it is the same drawing with the same blocks at any zoom, to the last digit
+        let file = app.drawing.file_text();
+        assert!(file.contains("\nblock \"M6-NUT\" 0,0\n  part layer 0 polyline closed 10,0 ") && file.contains("\nblock \"SLOT-30x10\" 40,0\n  part layer 0 polyline closed 30,-5 50,-5,1 50,5 30,5,1\n"), "{file}");
+        for other in at_three_zooms(script) {
+            assert_eq!(other.drawing.file_text(), file);
+        }
+    }
+
+    /// `examples/block-refused.cmd` after `examples/block.cmd`: six
+    /// refusals that make nothing, then a block of a hole on a layer of
+    /// its own, which is the layer's to keep once the hole is deleted.
+    #[test]
+    fn the_block_refused_example_says_why_seven_times() {
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, include_str!("../examples/block.cmd"));
+        let before = app.drawing.file_text();
+        let script = include_str!("../examples/block-refused.cmd");
+        let hole = script.find("\n# a layer that a block has an object on").expect("the script ends with a layer that cannot be deleted");
+        play(&mut app, &script[..hole]);
+        assert_eq!(
+            errors(&app),
+            [
+                "There is a block M6-NUT already, of 2 objects. Give another name: a block cannot be made again or deleted yet.",
+                "The name of a block is made of letters, digits, - _ and . only; \"M6/NUT\" has \"/\" in it.",
+                "\"THE-NUT-THAT-GOES-ON-THE-BOLT-OF-THE-PLATE\" has 42 characters; the name of a block has at most 31.",
+                "The name of a block is made of letters, digits, - _ and . only; \"0,0\" has \",\" in it.",
+                "\"here\" is not a point. Type 10,20 or @5,0 or @50<30, or click.",
+                "\"NUT\" does not select anything. Click or drag, or type w or c and two corners, a point on an object, all, last or none.",
+            ]
+        );
+        assert_eq!(app.drawing.file_text(), before);
+        assert_eq!(app.commands.prompt(), "Command:");
+        play(&mut app, &script[hole..]);
+        let refused = errors(&app);
+        assert_eq!(refused.len(), 7, "{refused:#?}");
+        assert_eq!(refused[6], "Layer HOLES has 1 object of the block HOLE-8 on it, and a block cannot be changed or deleted yet, so the layer cannot be deleted.");
+        let d = &app.drawing;
+        assert_eq!(d.blocks().iter().map(|block| block.name.as_str()).collect::<Vec<_>>(), ["M6-NUT", "SLOT-30x10", "HOLE-8"]);
+        // the hole is gone from the drawing and kept in its block, on the layer that stays for it
+        assert_eq!((d.entities.len(), d.count_on(1), d.layers[1].name.as_str()), (4, 0, "HOLES"));
+        let kept = &d.blocks()[2];
+        assert_eq!((kept.base, kept.parts.len(), kept.parts[0].layer), (Point::new(80.0, 0.0), 1, 1));
+        assert_eq!(kept.parts[0].entity, Entity::Circle { center: Point::new(80.0, 0.0), radius: 4.0 });
+    }
+
+    /// `examples/insert.cmd`: the nut is on the plate five times, each an
+    /// object that is the block, a point and an angle, with its hole on
+    /// that point and its hexagon as far from it as it was drawn from
+    /// 0,0, turned about the point by the angle; the copy that is
+    /// exploded is a hexagon and a hole again, on the layer of the nut;
+    /// and the same at any zoom.
+    #[test]
+    fn the_insert_example_puts_a_nut_on_the_plate_five_times_and_takes_one_apart() {
+        let script = include_str!("../examples/insert.cmd");
+        let exploding = script.find("\n# explode makes objects").expect("the script explodes a nut at its end");
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, &script[..exploding]);
+        assert_eq!(errors(&app), [""; 0]);
+        let d = &app.drawing;
+        assert_eq!((d.blocks().len(), d.blocks()[0].name.as_str(), d.blocks()[0].base, d.blocks()[0].parts.len()), (1, "M6-NUT", Point::new(0.0, 0.0), 2));
+        let at = |x: f64, y: f64| Point::new(x, y);
+        let put: Vec<(Point, f64)> = d.entities[4..].iter().map(|entity| match entity {
+            Entity::Insert { block, at, angle } if std::rc::Rc::ptr_eq(block, &d.blocks()[0]) => (*at, *angle),
+            other => panic!("{other:?}"),
+        }).collect();
+        // on the centre of the hole that is drawn; on a typed point, a quarter of the way round;
+        // twice by a distance from the last, half way round and a quarter the other way; on a
+        // point with digits to it and then moved to 100,0, and the copy 20 above
+        assert_eq!(
+            put,
+            [(at(55.0, 25.0), 0.0), (at(145.0, 25.0), 90.0), (at(145.0, -25.0), 180.0), (at(55.0, -25.0), -90.0), (at(100.0, 0.0), 0.0), (at(100.0, 20.0), 0.0)]
+        );
+        // the inserts are on the current layer, 0; their parts are on the layer of the nut
+        assert!((4..10).all(|i| d.layer_of(i) == 0) && d.blocks()[0].parts.iter().all(|part| part.layer == 1));
+        let Entity::Polyline { verts: drawn, .. } = &d.entities[0] else { panic!() };
+        for (insert, (at, angle)) in d.entities[4..].iter().zip(&put) {
+            let placed = insert.placed();
+            let Entity::Polyline { verts, closed: true } = &placed[0].entity else { panic!("{placed:?}") };
+            // the hole on the point whatever the angle, and the hexagon as far from it as it
+            // was drawn from 0,0, each corner turned about the point as rotate turns one
+            assert_eq!(placed[1].entity, Entity::Circle { center: *at, radius: 3.0 });
+            let there: Vec<Entity> = drawn.iter().map(|was| Entity::Line { a: *at, b: Point::new(at.x + was.p.x, at.y + was.p.y) }).collect();
+            let turned = if *angle == 0.0 { there } else { crate::array::turned(&there, *at, *angle) };
+            let corners: Vec<Point> = turned.iter().map(|line| match line { Entity::Line { b, .. } => *b, _ => unreachable!() }).collect();
+            assert_eq!(verts.iter().map(|v| v.p).collect::<Vec<_>>(), corners, "{at:?} {angle}");
+        }
+        // the corner drawn 8 to the right of the hole is 8 above it, 8 to its left and 8 below it
+        let corner = |index: usize| match &d.entities[index].placed()[0].entity { Entity::Polyline { verts, .. } => (verts[0].p.x.to_bits(), verts[0].p.y.to_bits()), _ => unreachable!() };
+        let bits = |x: f64, y: f64| (x.to_bits(), y.to_bits());
+        assert_eq!([corner(4), corner(5), corner(6), corner(7)], [bits(63.0, 25.0), bits(145.0, 33.0), bits(137.0, -25.0), bits(55.0, -33.0)]);
+        // what list said of the nut put on 100.1,0.3: every number as it is kept
+        let listed: Vec<&str> = app.commands.log.iter().map(|line| line.text.as_str()).filter(|line| line.contains("part 2 of 2") || line.starts_with("  2  ")).collect();
+        assert_eq!(
+            listed,
+            ["  2  104.1,7.2282032302755095   line to 3   length 8   angle 180°", "  part 2 of 2: circle   center 100.1,0.3   radius 3   diameter 6   circumference 18.849555922   area 28.274333882"]
+        );
+        // the copy exploded: a hexagon in its place and its hole after it, both on NUTS
+        play(&mut app, &script[exploding..]);
+        let d = &app.drawing;
+        assert_eq!((errors(&app).len(), d.entities.len(), d.blocks().len()), (0, 11, 1));
+        assert!(matches!(&d.entities[9], Entity::Polyline { verts, closed: true } if verts.len() == 6 && verts[0].p == at(108.0, 20.0)));
+        assert_eq!(d.entities[10], Entity::Circle { center: at(100.0, 20.0), radius: 3.0 });
+        assert_eq!((d.layer_of(9), d.layer_of(10), d.entities[4..9].iter().filter(|entity| entity.is_insert()).count()), (1, 1, 5));
+        // typed, it is the same drawing at any zoom, to the last digit
+        let file = d.file_text();
+        assert!(file.starts_with("minicad drawing 2\n") && file.contains("\n  insert \"M6-NUT\" 55,25\n") && file.contains("\n  insert \"M6-NUT\" 100,0\n"), "{file}");
+        assert!(file.contains("\n  insert \"M6-NUT\" 145,25 turned 90\n") && file.contains("\n  insert \"M6-NUT\" 145,-25 turned 180\n") && file.contains("\n  insert \"M6-NUT\" 55,-25 turned -90\n"), "{file}");
+        for other in at_three_zooms(script) {
+            assert_eq!(other.drawing.file_text(), file);
+        }
+    }
+
+    /// `examples/insert-refused.cmd` after `examples/insert.cmd`: nine
+    /// refusals, each with its reason, and the drawing as it was.
+    #[test]
+    fn the_insert_refused_example_says_why_nine_times_and_leaves_the_drawing_alone() {
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, include_str!("../examples/insert.cmd"));
+        let before = app.drawing.file_text();
+        play(&mut app, include_str!("../examples/insert-refused.cmd"));
+        let whole = "it is its block, whole, put at a point. It can be moved, copied and deleted, and explode makes objects of its parts. Nothing changed.";
+        let leave = "Leave inserted blocks out of the selection, or explode them first. Nothing changed.";
+        assert_eq!(
+            errors(&app),
+            [
+                "There is no block NUT. The drawing has the block M6-NUT.".to_string(),
+                "\"here\" is not a point. Type 10,20 or @5,0 or @50<30, or click.".to_string(),
+                format!("Object 8 is an inserted block, and an inserted block cannot be rotated yet. {leave}"),
+                format!("Object 8 is an inserted block, and an inserted block cannot be scaled yet. {leave}"),
+                format!("Object 8 is an inserted block, and an inserted block cannot be made part of a block yet. {leave}"),
+                "Object 8 is an inserted block, and an inserted block cannot be turned as it goes round yet. Type n to carry the copies round as they stand. Nothing changed.".to_string(),
+                format!("Object 8 is an inserted block and cannot be offset: {whole}"),
+                format!("Object 8 is an inserted block and cannot be broken: {whole}"),
+                "Object 8 (insert) is a block, and a dimension is not attached to a part of one. Give the two points themselves: a snap finds the ends and corners of its parts.".to_string(),
+            ]
+        );
+        assert_eq!(app.drawing.file_text(), before);
+        assert_eq!(app.commands.prompt(), "Command:");
     }
 
     /// `examples/leader-refused.cmd`: every refusal leaves the drawing as

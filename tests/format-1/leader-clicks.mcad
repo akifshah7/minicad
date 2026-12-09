@@ -1,0 +1,22 @@
+minicad drawing 1
+ltscale 1
+layer "0" color #f0f0f0 weight 0.25 type continuous on thawed unlocked
+current layer 0
+dimstyle "Standard" style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+current dimstyle 0
+next dimstyle 1
+next object 4
+followed 4
+object 0 layer 0
+  polyline closed -120,-50 0,-50 0,30 -120,30
+object 1 layer 0
+  circle -65,0 15
+object 2 layer 0
+  leader -54.276209093975964,10.488103193803733 -39.875,49.875 -29.875,49.875 style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal "BORE 30"
+  settled same
+  grip 1 0 0.1232316845112126 circle -65,0 15
+object 3 layer 0
+  leader 0,30 15.125,13.875 style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal "CORNER"
+  settled same
+  grip 0 1 1 polyline closed -120,-50 0,-50 0,30 -120,30
+end 4

@@ -1,0 +1,41 @@
+minicad drawing 1
+ltscale 1
+layer "0" color #f0f0f0 weight 0.25 type continuous on thawed unlocked
+layer "DIMS" color #4cd964 weight 0.18 type continuous on thawed unlocked
+layer "TEXT" color #ffe04a weight 0.18 type continuous on thawed unlocked
+current layer 0
+dimstyle "Standard" style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+current dimstyle 0
+next dimstyle 1
+next object 13
+followed 13
+object 0 layer 0
+  polyline closed -6,-6 56,-6,0.41421356237309503 60,-2 60,2,0.41421356237309503 56,6 -6,6
+object 1 layer 0
+  circle 46,0 4
+object 2 layer 0
+  circle 0,0 2
+object 3 layer 0
+  polyline closed 0,-8.485281374238571 50.91168824543142,42.42640687119285 42.42640687119285,50.91168824543142 -8.485281374238571,0
+object 7 layer 0
+  polyline closed 22.627416997969522,19.79898987322333 39.59797974644667,36.76955262170047,1 36.76955262170048,39.59797974644666 19.79898987322333,22.627416997969522,1
+object 8 layer 2
+  text centre 27.577164466275356,31.81980515339464 2.4 45 "SLOT 4 WIDE"
+object 9 layer 1
+  radial radius 56,-2 4.000000000000001 70,-14 sweep 270 0 style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+  tie 0 0 side 1 of 6
+  settled same
+object 10 layer 1
+  radial diameter 46,0 4 37.32917960675006,-17.341640786499873 whole style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+  tie 0 1 round
+  settled same
+object 11 layer 1
+  angular 56,6 -6,6 0,-8.485281374238571 50.91168824543142,42.42640687119285 back ahead 42.20166734957718,17.480502970952692 style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+  tie 0 0 corner 4 of 6
+  tie 1 0 corner 5 of 6
+  tie 2 3 corner 0 of 4
+  tie 3 3 corner 1 of 4
+  settled same
+object 12 layer 2
+  text left 62,36 2.4 0 "NOTES" "1. Hole Ø8 ±0.1 through" "2. Leg set at 45° to the strap" "3. Break all edges 0.5 max" "4. Finish: zinc plated"
+end 10

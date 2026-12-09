@@ -1,0 +1,82 @@
+minicad drawing 1
+ltscale 1
+layer "0" color #f0f0f0 weight 0.25 type continuous on thawed unlocked
+current layer 0
+dimstyle "Standard" style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+current dimstyle 0
+next dimstyle 1
+next object 36
+followed 36
+object 0 layer 0
+  circle 0,0 70
+object 1 layer 0
+  circle 50,0 5
+object 2 layer 0
+  circle 200.1,50.2 70
+object 3 layer 0
+  circle 200.1,100.2 4
+object 4 layer 0
+  circle 0.3,-160.2 3
+object 5 layer 0
+  polyline closed 240,-162 260,-162 260,-158 240,-158
+object 6 layer 0
+  polyline closed 400,-162 420,-162 420,-158 400,-158
+object 7 layer 0
+  circle 25,43.30127018922193 5
+object 8 layer 0
+  circle -25,43.30127018922193 5
+object 9 layer 0
+  circle -50,0 5
+object 10 layer 0
+  circle -25,-43.30127018922193 5
+object 11 layer 0
+  circle 25,-43.30127018922193 5
+object 12 layer 0
+  circle 235.45533905932737,85.55533905932738 4
+object 13 layer 0
+  circle 250.1,50.2 4
+object 14 layer 0
+  circle 235.45533905932737,14.844660940672624 4
+object 15 layer 0
+  circle 200.1,0.2 4
+object 16 layer 0
+  circle 164.74466094067262,14.844660940672624 4
+object 17 layer 0
+  circle 150.1,50.2 4
+object 18 layer 0
+  circle 164.74466094067262,85.55533905932738 4
+object 19 layer 0
+  circle 25.7,-160.2 3
+object 20 layer 0
+  circle 51.1,-160.2 3
+object 21 layer 0
+  circle 76.5,-160.2 3
+object 22 layer 0
+  circle 0.3,-147.5 3
+object 23 layer 0
+  circle 25.7,-147.5 3
+object 24 layer 0
+  circle 51.1,-147.5 3
+object 25 layer 0
+  circle 76.5,-147.5 3
+object 26 layer 0
+  circle 0.3,-134.8 3
+object 27 layer 0
+  circle 25.7,-134.8 3
+object 28 layer 0
+  circle 51.1,-134.8 3
+object 29 layer 0
+  circle 76.5,-134.8 3
+object 30 layer 0
+  polyline closed 235.64101615137756,-141.73205080756887 252.96152422706632,-131.73205080756887 250.96152422706632,-128.26794919243113 233.64101615137756,-138.26794919243113
+object 31 layer 0
+  polyline closed 221.73205080756887,-126.35898384862246 231.73205080756887,-109.03847577293368 228.26794919243113,-107.03847577293368 218.26794919243113,-124.35898384862246
+object 32 layer 0
+  polyline closed 202,-120 202,-100 198,-100 198,-120
+object 33 layer 0
+  polyline closed 350,-112 370,-112 370,-108 350,-108
+object 34 layer 0
+  polyline closed 300,-162 320,-162 320,-158 300,-158
+object 35 layer 0
+  polyline closed 350,-212 370,-212 370,-208 350,-208
+end 36

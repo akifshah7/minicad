@@ -192,7 +192,7 @@ fn real(change: Change, or: Why) -> Result<Change, Why> {
 /// A crossing at an end of the object cuts nothing off and is not counted.
 pub fn trim(drawing: &Drawing, index: usize, pick: Point, boundaries: &[usize]) -> Result<Change, Why> {
     match drawing.entities[index] {
-        Entity::Polyline { .. } | Entity::Dimension { .. } | Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Hatch { .. } | Entity::Leader { .. } => Err(Why::NotCut),
+        Entity::Polyline { .. } | Entity::Dimension { .. } | Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Hatch { .. } | Entity::Leader { .. } | Entity::Insert { .. } => Err(Why::NotCut),
         Entity::Line { a, b } => {
             let (ux, uy) = (b.x - a.x, b.y - a.y);
             let length = ux.hypot(uy);
@@ -284,7 +284,7 @@ pub fn trim(drawing: &Drawing, index: usize, pick: Point, boundaries: &[usize]) 
 /// next one. An arc is not carried on past its own other end.
 pub fn extend(drawing: &Drawing, index: usize, pick: Point, boundaries: &[usize]) -> Result<Change, Why> {
     match drawing.entities[index] {
-        Entity::Polyline { .. } | Entity::Dimension { .. } | Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Hatch { .. } | Entity::Leader { .. } => Err(Why::NotCarried),
+        Entity::Polyline { .. } | Entity::Dimension { .. } | Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Hatch { .. } | Entity::Leader { .. } | Entity::Insert { .. } => Err(Why::NotCarried),
         Entity::Circle { .. } => Err(Why::NoEnd),
         Entity::Line { a, b } => {
             let (ux, uy) = (b.x - a.x, b.y - a.y);
@@ -427,7 +427,7 @@ mod tests {
         match shape {
             Entity::Line { a, b } => off_line(q, *a, *b).abs(),
             Entity::Circle { center, radius } | Entity::Arc { center, radius, .. } => off_circle(q, *center, *radius).abs(),
-            Entity::Polyline { .. } | Entity::Dimension { .. } | Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Hatch { .. } | Entity::Leader { .. } => panic!("not a simple shape"),
+            Entity::Polyline { .. } | Entity::Dimension { .. } | Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Hatch { .. } | Entity::Leader { .. } | Entity::Insert { .. } => panic!("not a simple shape"),
         }
     }
 

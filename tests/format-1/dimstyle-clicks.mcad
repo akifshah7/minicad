@@ -1,0 +1,29 @@
+minicad drawing 1
+ltscale 1
+layer "0" color #f0f0f0 weight 0.25 type continuous on thawed unlocked
+current layer 0
+dimstyle "Standard" style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+dimstyle "SHOP" style 1 arrow 2.5 text 4.5 gap 1 decimals 3 inch fractional
+current dimstyle 1
+next dimstyle 3
+next object 5
+followed 5
+object 0 layer 0
+  polyline closed 0,0 120,0 120,70 0,70
+object 1 layer 0
+  circle 35,35 10
+object 2 layer 0
+  dimension level 0,0 120,0 60,-14 style 1 arrow 2.5 text 4.5 gap 1 decimals 3 inch fractional
+  tie 0 0 corner 0 of 4
+  tie 1 0 corner 1 of 4
+  settled same
+object 3 layer 0
+  dimension upright 0,0 0,70 -14,35 style 1 arrow 2.5 text 4.5 gap 1 decimals 3 inch fractional
+  tie 0 0 corner 0 of 4
+  tie 1 0 corner 3 of 4
+  settled same
+object 4 layer 0
+  radial diameter 35,35 10 59,59 whole style 1 arrow 2.5 text 4.5 gap 1 decimals 3 inch fractional
+  tie 0 1 round
+  settled same
+end 5

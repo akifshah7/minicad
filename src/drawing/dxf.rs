@@ -57,6 +57,8 @@ pub struct Report {
     /// text of several lines: each line is written as a text by itself,
     /// where it is, and they are no longer one object.
     pub notes: usize,
+    /// How many blocks the drawing has. None of them is in the file.
+    pub blocks: usize,
 }
 
 /// A number as a DXF has it: with a decimal point always, in full, so
@@ -230,10 +232,10 @@ impl Drawing {
     /// line type scale of the drawing. Coordinates are written in full.
     ///
     /// Not in it: dimensions, hatches and leaders; lineweights; the
-    /// line type scale of single objects; which layer is current. A colour
-    /// is one of 255.
+    /// line type scale of single objects; which layer is current; the
+    /// blocks. A colour is one of 255.
     pub fn dxf_text(&self) -> (String, Report) {
-        let mut report = Report::default();
+        let mut report = Report { blocks: self.blocks.len(), ..Report::default() };
         let mut out = Pairs::default();
 
         out.put(0, "SECTION");
@@ -357,7 +359,8 @@ impl Drawing {
                 | Entity::Radial { .. }
                 | Entity::Angular { .. }
                 | Entity::Hatch { .. }
-                | Entity::Leader { .. } => {
+                | Entity::Leader { .. }
+                | Entity::Insert { .. } => {
                     let kind = crate::select::kind(entity);
                     match report.left_out.iter_mut().find(|(known, _)| *known == kind) {
                         Some((_, many)) => *many += 1,
@@ -1184,7 +1187,7 @@ mod tests {
         let expected: String = expected.split(['|', '\n']).filter(|pair| !pair.is_empty()).map(|pair| pair.replacen(' ', "\n", 1) + "\n").collect();
         let (text, report) = d.dxf_text();
         assert_eq!(text, expected);
-        assert_eq!(report, Report { written: 6, left_out: vec![], nearest: 1, weights: true, scales: 1, notes: 1 });
+        assert_eq!(report, Report { written: 6, left_out: vec![], nearest: 1, weights: true, scales: 1, notes: 1, blocks: 0 });
         assert_eq!(checked(&d, "small"), text);
     }
 
@@ -1250,7 +1253,7 @@ mod tests {
     #[test]
     fn the_chart_in_docs_is_the_dxf_the_program_writes() {
         let (text, report) = chart();
-        assert_eq!(report, Report { written: 30, left_out: vec![("dimension", 1)], nearest: 1, weights: true, scales: 1, notes: 2 });
+        assert_eq!(report, Report { written: 30, left_out: vec![("dimension", 1)], nearest: 1, weights: true, scales: 1, notes: 2, blocks: 0 });
         let read = check(&text).unwrap();
         // One of each thing a DXF from minicad can hold is in it.
         let kinds: Vec<&str> = read.shapes.iter().map(|shape| shape.kind.as_str()).collect();
@@ -1320,7 +1323,7 @@ mod tests {
             }
         }
         assert!(files >= 500 && shapes >= 4000, "{files} files, {shapes} shapes");
-        assert_eq!(left_out.into_iter().collect::<Vec<_>>(), ["dimension", "hatch", "leader"]);
+        assert_eq!(left_out.into_iter().collect::<Vec<_>>(), ["dimension", "hatch", "insert", "leader"]);
         assert!(texts >= 150 && notes >= 30, "{texts} texts, {notes} of them of several lines");
     }
 

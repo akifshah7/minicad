@@ -1,0 +1,18 @@
+minicad drawing 1
+ltscale 1
+layer "0" color #f0f0f0 weight 0.25 type continuous on thawed unlocked
+current layer 0
+dimstyle "Standard" style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+current dimstyle 0
+next dimstyle 1
+next object 4
+followed 4
+object 0 layer 0
+  text left 10,20 3.5 0 "SLOT 4 WIDE"
+object 1 layer 0
+  text left 100,50 3 0 "NOTES" "1. Break all edges" "2. Zinc plated"
+object 2 layer 0
+  line 0,0 0,40
+object 3 layer 0
+  line 60,0 60,40
+end 4

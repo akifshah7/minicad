@@ -1,5 +1,6 @@
 //! The drawing itself: the list of things drawn, in world units.
 
+use crate::block::{Block, Part};
 use crate::dimension::{self, Measure};
 use crate::dimstyle::{self, Named, Style};
 use crate::geom::{Bounds, Point, angle_in_sweep, arc_bounds, bulge_arc, dist_to_segment, sweep};
@@ -9,7 +10,9 @@ use crate::leader::{self, Spot, Went};
 use crate::props::{Look, Own};
 use crate::region::{Area, Map};
 use crate::text::{self, Justify};
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 pub mod dxf;
 pub mod file;
@@ -86,6 +89,12 @@ pub enum Entity {
     /// dimension. Which shape the arrow is on is kept beside the entity,
     /// in `Drawing`, as its layer is.
     Leader { points: Vec<Point>, text: String, style: Style },
+    /// A block put into the drawing (`block.rs`): the parts of `block`,
+    /// each as far from `at` as it is from the base point of the block,
+    /// and all of them turned about `at` by `angle` degrees,
+    /// counterclockwise, as `rotate` would turn them. The angle is the
+    /// number that was given, and 0 for a block that is not turned.
+    Insert { block: Rc<Block>, at: Point, angle: f64 },
 }
 
 /// A circle or an arc as a radius or a diameter is measured of it: its
@@ -313,12 +322,28 @@ impl Entity {
         matches!(self, Entity::Leader { .. })
     }
 
-    /// Whether this is a dimension, a text, a hatch or a leader: something
-    /// put on the drawing, not a shape of it. It is drawn from strokes worked out
-    /// for it, whole whatever its line type, has no point for a snap to
-    /// find, and is not cut, carried on, copied beside or rounded.
+    pub fn is_insert(&self) -> bool {
+        matches!(self, Entity::Insert { .. })
+    }
+
+    /// The parts of an inserted block where it has them, each on its
+    /// layer and with what it has of its own; nothing for any other
+    /// object.
+    pub fn placed(&self) -> Vec<Part> {
+        match self {
+            Entity::Insert { block, at, angle } => block.placed(*at, *angle),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether this is a dimension, a text, a hatch, a leader or an
+    /// inserted block: something put on the drawing, not a shape of it.
+    /// It is drawn from strokes worked out for it, whole whatever its line
+    /// type, has no point of its own for a snap to find (the parts of an
+    /// inserted block have theirs, `Drawing::shapes`), and is not cut,
+    /// carried on, copied beside or rounded.
     pub fn annotates(&self) -> bool {
-        self.is_dimension() || self.is_text() || self.is_hatch() || self.is_leader()
+        self.is_dimension() || self.is_text() || self.is_hatch() || self.is_leader() || self.is_insert()
     }
 
     /// What a text is drawn with; nothing for any other object.
@@ -433,7 +458,8 @@ impl Entity {
             | Entity::Angular { .. }
             | Entity::Text { .. }
             | Entity::Hatch { .. }
-            | Entity::Leader { .. } => false,
+            | Entity::Leader { .. }
+            | Entity::Insert { .. } => false,
         }
     }
 
@@ -493,6 +519,8 @@ impl Entity {
                     lines.iter().map(|&(from, to)| dist_to_segment(p, from, to)).fold(f64::INFINITY, f64::min)
                 }
             }
+            // The nearest of its parts.
+            Entity::Insert { .. } => self.placed().iter().map(|part| part.entity.distance_to(p)).fold(f64::INFINITY, f64::min),
         }
     }
 
@@ -513,6 +541,8 @@ impl Entity {
             Entity::Hatch { loops, .. } => hatch::sides(loops).iter().map(Entity::length).sum(),
             // From its arrow point to its last point.
             Entity::Leader { points, .. } => points.windows(2).map(|pair| pair[0].dist(pair[1])).sum(),
+            // All of its parts, one after another.
+            Entity::Insert { block, .. } => block.parts.iter().map(|part| part.entity.length()).sum(),
         }
     }
 
@@ -566,6 +596,7 @@ impl Entity {
             }
             Entity::Text { at, .. } => self.written().and_then(|written| written.bounds()).unwrap_or(Bounds::of(*at, *at)),
             Entity::Hatch { loops, origin, .. } => hatch::bounds(loops).unwrap_or(Bounds::of(*origin, *origin)),
+            Entity::Insert { at, .. } => self.placed().iter().map(|part| part.entity.bounds()).reduce(Bounds::union).unwrap_or(Bounds::of(*at, *at)),
         }
     }
 }
@@ -687,6 +718,15 @@ pub struct Drawing {
     hatch_notes: Vec<HatchNote>,
     /// The same of leaders (`leader_notes`).
     leader_notes: Vec<LeaderNote>,
+    /// The blocks, in the order they were made (`block.rs`). Their parts
+    /// are no objects of the drawing: they are not counted, and are drawn
+    /// and pointed at only where an `Entity::Insert` has put the block.
+    /// But each is on one of `layers`, and a dimension or a leader among
+    /// them is drawn in one of `dim_styles`, as an object is. An inserted
+    /// block shares its block with this list: when a block here is
+    /// changed, which only the place of a layer or the settings of a
+    /// style do, `reblock` gives it to the inserts again.
+    blocks: Vec<Rc<Block>>,
 }
 
 /// How the objects of a drawing are filed and drawn, apart from their
@@ -706,6 +746,9 @@ pub struct Filing {
     next_style: u32,
     /// The settings each dimension is drawn with; nothing for other objects.
     styled: Vec<Option<Style>>,
+    /// For each block, the layer of each of its parts and the settings a
+    /// dimension among them is drawn with.
+    parts: Vec<Vec<(usize, Option<Style>)>>,
 }
 
 impl Filing {
@@ -747,6 +790,7 @@ impl Drawing {
             next_style: 1,
             hatch_notes: Vec::new(),
             leader_notes: Vec::new(),
+            blocks: Vec::new(),
         }
     }
 
@@ -830,14 +874,16 @@ impl Drawing {
             dim_current: self.dim_current,
             next_style: self.next_style,
             styled: self.entities.iter().map(Entity::style).collect(),
+            parts: self.blocks.iter().map(|block| block.parts.iter().map(|part| (part.layer, part.entity.style())).collect()).collect(),
         }
     }
 
     /// Files the objects as they were when `filing` was taken. It has to
-    /// be of the same objects: false, and nothing done, if the drawing
-    /// has more or fewer by now.
+    /// be of the same objects and the same blocks: false, and nothing
+    /// done, if the drawing has more or fewer by now.
     pub fn refile(&mut self, filing: Filing) -> bool {
-        if filing.places.len() != self.entities.len() {
+        let same_blocks = filing.parts.len() == self.blocks.len() && filing.parts.iter().zip(&self.blocks).all(|(parts, block)| parts.len() == block.parts.len());
+        if filing.places.len() != self.entities.len() || !same_blocks {
             return false;
         }
         self.layers = filing.layers;
@@ -853,6 +899,19 @@ impl Drawing {
                 entity.restyle(style);
             }
         }
+        for (block, parts) in self.blocks.iter_mut().zip(filing.parts) {
+            let differs = block.parts.iter().zip(&parts).any(|(part, (layer, style))| part.layer != *layer || part.entity.style() != *style);
+            if !differs {
+                continue;
+            }
+            for (part, (layer, style)) in Rc::make_mut(block).parts.iter_mut().zip(parts) {
+                part.layer = layer;
+                if let Some(style) = style {
+                    part.entity.restyle(style);
+                }
+            }
+        }
+        self.reblock();
         true
     }
 
@@ -929,6 +988,15 @@ impl Drawing {
             entity.restyle(settings);
             count += 1;
         }
+        // The dimensions in blocks are drawn in the style as well, and
+        // are not counted: they are not in the drawing.
+        let drawn_in = |part: &Part| part.entity.style().is_some_and(|had| had.id == settings.id);
+        for block in self.blocks.iter_mut().filter(|block| block.parts.iter().any(drawn_in)) {
+            for part in Rc::make_mut(block).parts.iter_mut().filter(|part| drawn_in(part)) {
+                part.entity.restyle(settings);
+            }
+        }
+        self.reblock();
         count
     }
 
@@ -942,10 +1010,10 @@ impl Drawing {
     }
 
     /// Takes the style at `style` out of the list. No dimension may be
-    /// drawn in it, and it may be neither `Standard` nor the current one;
-    /// false if it is.
+    /// drawn in it, in the drawing or in a block, and it may be neither
+    /// `Standard` nor the current one; false if it is.
     pub fn remove_style(&mut self, style: usize) -> bool {
-        if style == 0 || style >= self.dim_styles.len() || style == self.dim_current || !self.drawn_in(style).is_empty() {
+        if style == 0 || style >= self.dim_styles.len() || style == self.dim_current || !self.drawn_in(style).is_empty() || !self.blocks_in_style(style).is_empty() {
             return false;
         }
         self.dim_styles.remove(style);
@@ -1703,10 +1771,11 @@ impl Drawing {
         }
     }
 
-    /// Takes the layer at `layer` out of the list. It has to be empty, and
-    /// neither `0` nor the current one; false if it is not.
+    /// Takes the layer at `layer` out of the list. It has to be empty,
+    /// with no part of a block on it either, and neither `0` nor the
+    /// current one; false if it is not.
     pub fn remove_layer(&mut self, layer: usize) -> bool {
-        if layer == 0 || layer >= self.layers.len() || layer == self.current || self.count_on(layer) > 0 {
+        if layer == 0 || layer >= self.layers.len() || layer == self.current || self.count_on(layer) > 0 || !self.blocks_on(layer).is_empty() {
             return false;
         }
         self.in_step();
@@ -1715,10 +1784,142 @@ impl Drawing {
         for place in self.places.iter_mut().filter(|place| **place > layer) {
             *place -= 1;
         }
+        for block in self.blocks.iter_mut().filter(|block| block.parts.iter().any(|part| part.layer > layer)) {
+            for part in Rc::make_mut(block).parts.iter_mut().filter(|part| part.layer > layer) {
+                part.layer -= 1;
+            }
+        }
+        self.reblock();
         if self.current > layer {
             self.current -= 1;
         }
         true
+    }
+
+    /// Whether the dimension, the hatch or the leader at `index` is
+    /// attached to anything: an object it goes along with.
+    pub fn is_tied(&self, index: usize) -> bool {
+        self.holds.get(index).is_some_and(|hold| hold.ties.iter().any(Option::is_some) || hold.bound.is_some() || hold.grip.is_some())
+    }
+
+    /// The blocks, in the order they were made.
+    pub fn blocks(&self) -> &[Rc<Block>] {
+        &self.blocks
+    }
+
+    /// Gives every inserted block the block of its name as it is now. A
+    /// block that is changed is another copy from then on, and the
+    /// inserts still have the one it was.
+    fn reblock(&mut self) {
+        for entity in &mut self.entities {
+            let Entity::Insert { block, .. } = entity else { continue };
+            if let Some(now) = self.blocks.iter().find(|now| now.name == block.name).filter(|now| !Rc::ptr_eq(now, block)) {
+                *block = Rc::clone(now);
+            }
+        }
+    }
+
+    /// Puts the block at `block` into the drawing with its base point on
+    /// `at`, turned about that point by `angle` degrees, as one object
+    /// on the current layer with nothing of its own. False, with nothing
+    /// added, if there is no such block.
+    pub fn insert(&mut self, block: usize, at: Point, angle: f64) -> bool {
+        let Some(block) = self.blocks.get(block).map(Rc::clone) else { return false };
+        self.add(Entity::Insert { block, at, angle: crate::block::turn(angle) });
+        true
+    }
+
+    /// How many times the block at `block` is in the drawing.
+    pub fn inserts_of(&self, block: usize) -> usize {
+        let Some(named) = self.blocks.get(block) else { return 0 };
+        self.entities.iter().filter(|entity| matches!(entity, Entity::Insert { block, .. } if block.name == named.name)).count()
+    }
+
+    /// How a part of the inserted block at `index` is drawn: with what
+    /// the insert has of its own, where it has it, and otherwise as the
+    /// part was drawn, with what it has of its own and for the rest what
+    /// its layer has. The line type scales of the two are multiplied.
+    pub fn part_look(&self, index: usize, part: &Part) -> Look {
+        let (over, layer) = (self.own(index), &self.layers[if part.layer < self.layers.len() { part.layer } else { 0 }]);
+        Look {
+            color: over.color.or(part.own.color).unwrap_or(layer.color),
+            weight: over.weight.or(part.own.weight).unwrap_or(layer.weight),
+            line_type: over.line_type.or(part.own.line_type).unwrap_or(layer.line_type),
+            scale: self.ltscale * over.scale() * part.own.scale(),
+        }
+    }
+
+    /// The entity at `index` as much as it is on the screen: nothing when
+    /// its layer is off or frozen, and of an inserted block the parts
+    /// whose own layers are on and thawed, or nothing when none is. What
+    /// is pointed at, boxed or snapped to is this.
+    pub fn shown(&self, index: usize) -> Option<Cow<'_, Entity>> {
+        let entity = self.entities.get(index).filter(|_| self.seen(index))?;
+        let Entity::Insert { block, at, angle } = entity else { return Some(Cow::Borrowed(entity)) };
+        let seen = |part: &&Part| self.layers.get(part.layer).is_some_and(Layer::seen);
+        match block.parts.iter().filter(seen).count() {
+            0 => None,
+            all if all == block.parts.len() => Some(Cow::Borrowed(entity)),
+            _ => {
+                let parts = block.parts.iter().filter(seen).cloned().collect();
+                Some(Cow::Owned(Entity::Insert { block: Rc::new(Block { name: block.name.clone(), base: block.base, parts }), at: *at, angle: *angle }))
+            }
+        }
+    }
+
+    /// Every shape on the screen that a snap can find a point of: the
+    /// lines, circles, arcs and polylines of the drawing, and those among
+    /// the parts of each inserted block, where the block puts them.
+    pub fn shapes(&self) -> Vec<Cow<'_, Entity>> {
+        let mut all = Vec::new();
+        for index in 0..self.entities.len() {
+            match self.shown(index) {
+                Some(entity) if entity.is_insert() => all.extend(entity.placed().into_iter().filter(|part| !part.entity.annotates()).map(|part| Cow::Owned(part.entity))),
+                Some(entity) if !entity.annotates() => all.push(entity),
+                _ => {}
+            }
+        }
+        all
+    }
+
+    /// The place of the block called `name`, whatever the case of its letters.
+    pub fn find_block(&self, name: &str) -> Option<usize> {
+        self.blocks.iter().position(|block| block.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Makes a block called `name` of the entities at `places`, in the
+    /// order they are in the drawing, with `base` as its base point. Each
+    /// part is the entity as it stands, on its layer and with what it has
+    /// of its own; the entities stay as they are. Gives the place of the
+    /// block, or nothing, with nothing made, if `places` names no entity.
+    pub fn add_block(&mut self, name: &str, base: Point, places: &[usize]) -> Option<usize> {
+        let mut places: Vec<usize> = places.iter().copied().filter(|&place| place < self.entities.len()).collect();
+        places.sort_unstable();
+        places.dedup();
+        if places.is_empty() {
+            return None;
+        }
+        let parts = places.iter().map(|&place| Part { entity: self.entities[place].clone(), layer: self.layer_of(place), own: self.own(place) }).collect();
+        self.blocks.push(Rc::new(Block { name: name.to_string(), base, parts }));
+        Some(self.blocks.len() - 1)
+    }
+
+    /// The blocks that have parts on the layer at `layer`, each by its
+    /// place with how many.
+    pub fn blocks_on(&self, layer: usize) -> Vec<(usize, usize)> {
+        self.blocks_with(|part| part.layer == layer)
+    }
+
+    /// The blocks that have dimensions or leaders drawn in the style at
+    /// `style`, each by its place with how many.
+    pub fn blocks_in_style(&self, style: usize) -> Vec<(usize, usize)> {
+        let Some(id) = self.dim_styles.get(style).map(|named| named.style.id) else { return Vec::new() };
+        self.blocks_with(|part| part.entity.style().is_some_and(|had| had.id == id))
+    }
+
+    fn blocks_with(&self, wanted: impl Fn(&Part) -> bool) -> Vec<(usize, usize)> {
+        let counted = self.blocks.iter().map(|block| block.parts.iter().filter(|part| wanted(part)).count());
+        counted.enumerate().filter(|(_, many)| *many > 0).collect()
     }
 
     /// The entity pointed at from `p` with a reach of `reach`: the nearest
@@ -1750,10 +1951,8 @@ impl Drawing {
         // a hole in a solid one, is meant for the line or the hole.
         let mut best: Option<(usize, f64, (bool, bool))> = None;
         for (i, entity) in self.entities.iter().enumerate() {
-            if !self.seen(i) || !wanted(entity) {
-                continue;
-            }
-            let (d, rank) = (entity.distance_to(p), (self.open(i), !entity.is_hatch()));
+            let Some(shown) = self.shown(i).filter(|_| wanted(entity)) else { continue };
+            let (d, rank) = (shown.distance_to(p), (self.open(i), !entity.is_hatch()));
             if d <= reach && best.is_none_or(|(_, nearest, over)| if rank == over { d <= nearest } else { rank > over }) {
                 best = Some((i, d, rank));
             }
@@ -1766,10 +1965,18 @@ impl Drawing {
         (0..self.entities.len()).rev().find(|&i| self.seen(i))
     }
 
-    /// The box round everything that is not on a frozen layer.
+    /// The box round everything that is not on a frozen layer. Of an
+    /// inserted block that is the parts whose own layers are not frozen.
     pub fn bounds(&self) -> Option<Bounds> {
         let thawed = self.entities.iter().enumerate().filter(|(i, _)| !self.layer(*i).frozen);
-        thawed.map(|(_, entity)| entity.bounds()).reduce(Bounds::union)
+        let of = |entity: &Entity| match entity {
+            Entity::Insert { .. } => {
+                let parts = entity.placed().into_iter().filter(|part| self.layers.get(part.layer).is_some_and(|layer| !layer.frozen));
+                parts.map(|part| part.entity.bounds()).reduce(Bounds::union)
+            }
+            other => Some(other.bounds()),
+        };
+        thawed.filter_map(|(_, entity)| of(entity)).reduce(Bounds::union)
     }
 }
 
@@ -3235,4 +3442,195 @@ mod tests {
         assert_eq!(d.entities[5], leader(&[(140.0, 25.0), (150.0, 35.0), (156.0, 35.0)], "HOLE"));
         assert_eq!(d.entities[2], leader(&[(40.0, 25.0), (50.0, 35.0), (56.0, 35.0)], "HOLE"));
     }
+
+    /// A line on layer `0`, a red circle on `B` and a dimension in the
+    /// style `ISO` on `C`, with the layer `A` before them all.
+    fn for_blocks() -> Drawing {
+        let mut d = on_layers(&["A", "B", "C"]);
+        d.entities.clear();
+        d.in_step();
+        d.add_on(Entity::Line { a: p(0.0, 0.0), b: p(100.0, 0.0) }, 0);
+        d.add_on(Entity::Circle { center: p(50.0, 30.0), radius: 8.0 }, 2);
+        d.set_own(1, Own { color: Some(0xff5050), ..Own::default() });
+        let iso = d.add_style("ISO");
+        d.add_on(Entity::Dimension { a: p(0.0, 0.0), b: p(100.0, 0.0), at: p(50.0, -20.0), kind: Measure::Level, style: d.dim_styles[iso].style }, 3);
+        d
+    }
+
+    #[test]
+    fn a_block_is_a_copy_of_its_objects_as_they_stand() {
+        let mut d = for_blocks();
+        let was = d.entities.clone();
+        // out of order and named twice, the objects are parts once each, in the order drawn
+        assert_eq!(d.add_block("Plate", p(50.0, 30.0), &[2, 0, 1, 2]), Some(0));
+        assert_eq!(d.add_block("HOLE", p(0.1 + 0.2, -0.0), &[1]), Some(1));
+        // nothing is made of nothing, or of places the drawing has not got
+        assert_eq!((d.add_block("NONE", p(0.0, 0.0), &[]), d.add_block("NONE", p(0.0, 0.0), &[3, 9])), (None, None));
+        assert_eq!(d.blocks().len(), 2);
+        let plate = &d.blocks()[0];
+        assert_eq!((plate.name.as_str(), plate.base), ("Plate", p(50.0, 30.0)));
+        let red = Own { color: Some(0xff5050), ..Own::default() };
+        assert_eq!(
+            plate.parts,
+            [
+                Part { entity: was[0].clone(), layer: 0, own: Own::default() },
+                Part { entity: was[1].clone(), layer: 2, own: red },
+                Part { entity: was[2].clone(), layer: 3, own: Own::default() },
+            ]
+        );
+        // the base point is kept as it was given, to the sign of a zero
+        let hole = &d.blocks()[1];
+        assert_eq!((hole.base.x, hole.base.y.to_bits()), (0.30000000000000004, (-0.0f64).to_bits()));
+        assert_eq!(hole.parts, [Part { entity: was[1].clone(), layer: 2, own: red }]);
+        // found by name whatever the case of its letters
+        assert_eq!((d.find_block("plate"), d.find_block("HOLE"), d.find_block("PLAT")), (Some(0), Some(1), None));
+        // the objects are as they were, and none of the parts is one of them
+        assert_eq!((d.entities.len(), &d.entities), (3, &was));
+        assert!(d.in_step_now());
+        // what becomes of the objects afterwards is nothing to the blocks
+        let made = d.blocks().to_vec();
+        d.entities[1] = Entity::Circle { center: p(0.0, 0.0), radius: 1.0 };
+        d.put_on(1, 0);
+        d.set_own(1, Own::default());
+        d.remove_all(&[0, 2]);
+        assert_eq!(d.blocks(), made);
+        assert_eq!(d.count_on(2), 0, "a part is not counted as an object of its layer");
+    }
+
+    #[test]
+    fn a_layer_or_a_style_with_a_part_of_a_block_stays_and_the_parts_stay_on_theirs() {
+        let mut d = for_blocks();
+        d.add_block("PLATE", p(0.0, 0.0), &[0, 1, 2]);
+        d.add_block("HOLE", p(0.0, 0.0), &[1]);
+        d.remove_all(&[0, 1, 2]);
+        assert_eq!((d.blocks_on(0), d.blocks_on(1), d.blocks_on(2), d.blocks_on(3)), (vec![(0, 1)], vec![], vec![(0, 1), (1, 1)], vec![(0, 1)]));
+        assert_eq!((d.blocks_in_style(0), d.blocks_in_style(1), d.blocks_in_style(7)), (vec![], vec![(0, 1)], vec![]));
+        // nothing in the drawing is on B or C or drawn in ISO, and they stay for the blocks
+        assert!(!d.remove_layer(2) && !d.remove_layer(3) && !d.remove_style(1));
+        assert_eq!((names(&d).len(), d.layers.len(), d.dim_styles().len()), (0, 4, 2));
+        // A goes, and the parts are on the layers they were on, which have moved up one
+        let layers = |d: &Drawing| -> Vec<Vec<String>> { d.blocks().iter().map(|block| block.parts.iter().map(|part| d.layers[part.layer].name.clone()).collect()).collect() };
+        let before = layers(&d);
+        assert_eq!(before, [vec!["0", "B", "C"], vec!["B"]]);
+        let kept = d.filing();
+        assert!(d.remove_layer(1));
+        assert_eq!(layers(&d), before);
+        assert_eq!(d.blocks()[0].parts.iter().map(|part| part.layer).collect::<Vec<_>>(), [0, 1, 2]);
+        // a style changed is given to the dimension in the block as to one in the drawing
+        let wider = Style { arrow: 6.0, ..d.dim_styles()[1].style };
+        assert_eq!(d.set_style(1, wider), 0, "no dimension of the drawing is in it");
+        assert_eq!(d.blocks()[0].parts[2].entity.style(), Some(wider));
+        d.set_style(0, Style { arrow: 9.0, ..Style::STANDARD });
+        assert_eq!(d.blocks()[0].parts[2].entity.style(), Some(wider), "it is not in Standard");
+        // the filing has the layer and the style of every part, and puts them back
+        assert!(d.filing() != kept);
+        assert!(d.refile(kept.clone()));
+        assert!(d.filing() == kept);
+        assert_eq!((layers(&d), d.layers.len()), (before, 4));
+        assert_eq!(d.blocks()[0].parts.iter().map(|part| part.layer).collect::<Vec<_>>(), [0, 2, 3]);
+        assert_eq!(d.blocks()[0].parts[2].entity.style().map(|style| style.arrow), Some(3.0));
+        // it is the filing of these blocks: with one more it is not put back
+        d.add(Entity::Circle { center: Point::ORIGIN, radius: 9.0 });
+        let with_object = d.filing();
+        d.add_block("MORE", p(0.0, 0.0), &[0]);
+        d.ltscale = 2.0;
+        assert!(!d.refile(with_object));
+        assert_eq!(d.ltscale, 2.0, "nothing done");
+    }
+
+    #[test]
+    fn an_inserted_block_is_its_parts_as_far_from_its_point_as_from_the_base_point() {
+        let mut d = Drawing::default();
+        d.layers.push(Layer::new("HOLES"));
+        d.add(Entity::straight(vec![p(0.0, 0.0), p(60.0, 0.0), p(60.0, 40.0), p(0.0, 40.0)], true));
+        // a hole that sticks out of the plate on the right
+        d.add_on(Entity::Circle { center: p(70.0, 20.0), radius: 15.0 }, 1);
+        assert_eq!(d.add_block("PLATE", p(10.0, 10.0), &[0, 1]), Some(0));
+        // no such block, no object
+        assert!(!d.insert(1, p(0.0, 0.0), 0.0) && d.entities.len() == 2);
+        assert!(d.insert(0, p(110.0, 60.0), 0.0) && d.entities.len() == 3);
+        assert_eq!((d.inserts_of(0), d.inserts_of(1), d.count_on(0), d.layer_of(2), d.own(2)), (1, 0, 2, 0, Own::default()));
+        let insert = d.entities[2].clone();
+        assert!(insert.is_insert() && insert.annotates() && !insert.comes_round() && insert.area().is_none());
+        assert_eq!(crate::select::kind(&insert), "insert");
+        // the parts are 100,50 from where they were drawn, on their layers
+        let placed = insert.placed();
+        assert_eq!(placed[0], Part { entity: Entity::straight(vec![p(100.0, 50.0), p(160.0, 50.0), p(160.0, 90.0), p(100.0, 90.0)], true), layer: 0, own: Own::default() });
+        assert_eq!(placed[1], Part { entity: Entity::Circle { center: p(170.0, 70.0), radius: 15.0 }, layer: 1, own: Own::default() });
+        // it reaches as far as they do, is as near as the nearest of them, and as long as all
+        assert_eq!(insert.bounds(), Bounds::of(p(100.0, 50.0), p(185.0, 90.0)));
+        assert_eq!((insert.distance_to(p(130.0, 48.0)), insert.distance_to(p(170.0, 70.0)), insert.distance_to(p(190.0, 70.0))), (2.0, 10.0, 5.0));
+        assert_eq!(insert.length(), 200.0 + std::f64::consts::TAU * 15.0);
+        assert_eq!(d.bounds(), Some(Bounds::of(p(0.0, 0.0), p(185.0, 90.0))));
+        // all of it is on the screen, and a snap has the plate, the hole and each of them again
+        assert!(matches!(d.shown(2), Some(Cow::Borrowed(_))));
+        assert_eq!(d.shapes().iter().map(|shape| shape.bounds().min).collect::<Vec<_>>(), [p(0.0, 0.0), p(55.0, 5.0), p(100.0, 50.0), p(155.0, 55.0)]);
+        // a snap finds the middle of a side of the inserted plate, and where its hole crosses it
+        use crate::snap::{Mode, nearest_of};
+        assert_eq!(nearest_of(&d, Mode::Mid, p(131.0, 51.0), None), Some(p(130.0, 50.0)));
+        let crossing = nearest_of(&d, Mode::Intersection, p(161.0, 82.0), None).unwrap();
+        assert!(crossing.x == 160.0 && (crossing.y - (70.0 + 125f64.sqrt())).abs() < 1e-12, "{crossing:?}");
+        // with the layer of the hole off, what is seen of the insert is its plate
+        d.layers[1].on = false;
+        assert_eq!(nearest_of(&d, Mode::Intersection, p(161.0, 82.0), None), Some(p(160.0, 90.0)));
+        let seen = d.shown(2).unwrap().into_owned();
+        assert_eq!(seen.placed(), placed[..1]);
+        assert_eq!((seen.bounds(), d.shapes().len(), d.pick(p(185.0, 70.0), 1.0), d.pick(p(160.0, 70.0), 1.0)), (Bounds::of(p(100.0, 50.0), p(160.0, 90.0)), 2, None, Some(2)));
+        // off is still in the box round everything; frozen is not
+        assert_eq!(d.bounds().map(|all| all.max), Some(p(185.0, 90.0)));
+        d.layers[1].frozen = true;
+        assert_eq!(d.bounds().map(|all| all.max), Some(p(160.0, 90.0)));
+        // with the layer the insert is on off, nothing of it is seen
+        d.layers[1] = Layer::new("HOLES");
+        d.layers.push(Layer::new("PARTS"));
+        d.put_on(2, 2);
+        d.layers[2].on = false;
+        assert!(d.shown(2).is_none() && d.shapes().len() == 2 && d.pick(p(160.0, 70.0), 1.0).is_none());
+        // and one whose every part is hidden is not seen either, though its own layer is
+        d.layers[2].on = true;
+        d.layers[1].on = false;
+        d.remove_all(&[0]);
+        d.layers[0].on = false;
+        assert!(d.seen(1) && d.shown(1).is_none());
+    }
+
+    #[test]
+    fn a_turned_insert_is_its_parts_turned_about_its_point_by_the_angle_it_was_given() {
+        let mut d = Drawing::default();
+        d.layers.push(Layer::new("HOLES"));
+        d.add(Entity::straight(vec![p(0.0, 0.0), p(60.0, 0.0), p(60.0, 40.0), p(0.0, 40.0)], true));
+        d.add_on(Entity::Circle { center: p(70.0, 20.0), radius: 15.0 }, 1);
+        assert_eq!(d.add_block("PLATE", p(10.0, 10.0), &[0, 1]), Some(0));
+        // the angle is kept as the number given, and any number of whole turns as none
+        for (given, kept) in [(90.0, 90.0), (-90.0, -90.0), (450.0, 450.0), (0.1 + 0.2, 0.1 + 0.2), (360.0, 0.0), (-720.0, 0.0), (-0.0, 0.0), (0.0, 0.0)] {
+            assert!(d.insert(0, p(110.0, 60.0), given));
+            assert!(matches!(d.entities.last(), Some(Entity::Insert { angle, .. }) if angle.to_bits() == f64::to_bits(kept)), "{given}");
+        }
+        // a quarter turn: what was 50 to the right of the base point is 50 above the point
+        let quarter = d.entities[2].clone();
+        let placed = quarter.placed();
+        assert_eq!(placed[0], Part { entity: Entity::straight(vec![p(120.0, 50.0), p(120.0, 110.0), p(80.0, 110.0), p(80.0, 50.0)], true), layer: 0, own: Own::default() });
+        assert_eq!(placed[1], Part { entity: Entity::Circle { center: p(100.0, 120.0), radius: 15.0 }, layer: 1, own: Own::default() });
+        // and the other way round, and by a whole turn more, they are where rotate puts them
+        let unturned: Vec<Entity> = d.entities[9].placed().into_iter().map(|part| part.entity).collect();
+        for (index, angle) in [(2, 90.0), (3, -90.0), (4, 450.0), (5, 0.1 + 0.2)] {
+            let parts: Vec<Entity> = d.entities[index].placed().into_iter().map(|part| part.entity).collect();
+            assert_eq!(parts, crate::array::turned(&unturned, p(110.0, 60.0), angle), "{angle}");
+        }
+        assert_eq!(d.entities[2].placed(), d.entities[4].placed());
+        // it reaches, is pointed at and is snapped to where it is turned to
+        assert_eq!(quarter.bounds(), Bounds::of(p(80.0, 50.0), p(120.0, 135.0)));
+        assert_eq!((quarter.distance_to(p(122.0, 80.0)), quarter.distance_to(p(100.0, 120.0)), quarter.length()), (2.0, 10.0, 200.0 + std::f64::consts::TAU * 15.0));
+        use crate::snap::{Mode, nearest_of};
+        d.remove_all(&[3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(nearest_of(&d, Mode::Center, p(101.0, 121.0), None), Some(p(100.0, 120.0)));
+        assert_eq!(nearest_of(&d, Mode::Mid, p(121.0, 81.0), None), Some(p(120.0, 80.0)));
+        assert_eq!((d.pick(p(100.0, 135.0), 1.0), d.pick(p(185.0, 70.0), 1.0)), (Some(2), None));
+        // with the layer of the hole off, what is seen of it is its plate, turned as it is
+        d.layers[1].on = false;
+        let seen = d.shown(2).unwrap().into_owned();
+        assert_eq!(seen.placed(), placed[..1]);
+        assert_eq!((seen.bounds(), d.pick(p(100.0, 135.0), 1.0), d.pick(p(120.0, 80.0), 1.0)), (Bounds::of(p(80.0, 50.0), p(120.0, 110.0)), None, Some(2)));
+    }
 }
+

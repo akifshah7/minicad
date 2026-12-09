@@ -31,9 +31,11 @@ angle, `textedit` to change what is written, `hatch` to fill the area a
 point is in, solid or ruled with lines, round whatever lies inside it,
 tied to the objects that bound it so that it follows them, `leader` for a
 note at the end of a line whose arrow is on a shape and goes along with
-it, `list` to read any of it back in numbers, and `save` and `open` to
+it, `list` to read any of it back in numbers, `save` and `open` to
 write the drawing to a file and read it back with everything in it as it
-was drawn.
+was drawn, `block` to keep what is selected under a name, with a
+base point, and `insert` to put such a block into the drawing at a point,
+turned by an angle if one is given, as often as it is wanted.
 `DESIGN.md` says how it is put together, `FEATURES.md` what is done and what
 is planned, `CHANGELOG.md` what changed and when.
 
@@ -76,8 +78,10 @@ Type at the command line; nothing needs to be clicked first.
 | `chamfer` (`cha`) | cut the corner between two lines, or two straight sides of a polyline, off with a line: two distances, or `a`, a distance and an angle, then for each corner a point on each of the two |
 | `break` (`br`) | cut a line or an arc in two at a point, or take the piece between two points out of a line, an arc or a circle: the object, the point, then a second point or Enter |
 | `join` (`j`) | make one object of what is selected: lines in one line become one line, arcs of one circle one arc, anything else that meets end to end one polyline |
-| `explode` (`xp`) | take each selected polyline apart into its sides, lines and arcs between the same vertices |
+| `explode` (`xp`) | take each selected polyline apart into its sides, lines and arcs between the same vertices, and each inserted block into its parts |
 | `array` (`ar`) | copy what is selected in rows and columns (`r`: rows, columns, the distance between rows, the distance between columns) or round a centre (`p`: the centre, how many in all, the angle they fill, and whether the copies are turned) |
+| `block` (`b`) | keep a copy of what is selected under a name, as a block: the name, then its base point |
+| `insert` (`i`) | put a block into the drawing: its name, the point its base point goes on, and the angle it is turned by about that point (`insert NAME 120,40 90`; a line that stops at the point leaves it unturned). It is one object, with every part as far from that point as it is from the base point in the block |
 | `properties` (`pr`) | what is selected: `layer` and a name to put it on another layer; `color`, `type` or `lineweight` and a value to give it one of its own in place of its layer's, or `bylayer` to give that back; `scale` and a number for a line type scale of its own; alone, what the selection has of each |
 | `match` (`ma`, `matchprop`) | make objects like another one: point at the one to copy from, then at each of the others, which take its layer, colour, line type, lineweight and line type scale; `only` and some of `layer color type lineweight scale` copies those alone, `all` everything again, `undo` puts the last one back |
 | `lwdisplay` (`lwt`) | `on` or `off`: lines are drawn as wide as their lineweights say, or all one pixel wide |
@@ -2108,10 +2112,10 @@ read to its end before anything is changed, so one that is broken on its
 last line is refused as wholly as one broken on its first. The refusal
 names the line and what is wrong there:
 
-    Cannot open plate.mcad: line 14: "circel" is no kind of object: the kinds are line, circle, arc, polyline, dimension, radial, angular, text, hatch, leader. Nothing changed.
+    Cannot open plate.mcad: line 14: "circel" is no kind of object: the kinds are line, circle, arc, polyline, dimension, radial, angular, text, hatch, leader, insert. Nothing changed.
     Cannot open plate.mcad: line 22: the file stops here, before its last line, "end" and the number of its objects: it was cut short. Nothing changed.
     Cannot open plate.mcad: line 14: a radius of 0 is none: it has to be more than 0. Nothing changed.
-    Cannot open notes.mcad: line 1: the file does not begin with "minicad drawing 1": it is not a minicad drawing. Nothing changed.
+    Cannot open notes.mcad: line 1: the file does not begin with "minicad drawing 1" or "minicad drawing 2": it is not a minicad drawing. Nothing changed.
     Cannot open plate.mcad: No such file or directory (os error 2). Nothing changed.
 
 So are a file cut short anywhere, a line the format has not got, a word
@@ -2182,6 +2186,201 @@ to save under the last one, a name with spaces in it, and a question
 before quitting, or before `open` replaces a drawing, with changes
 unsaved.
 
+## Blocks
+
+A block is a group of objects kept under a name, to be put into the
+drawing wherever it is wanted. `block` makes one, and `insert` puts it
+in (below, under "Putting a block into the drawing").
+
+    select w -11,-11 11,11
+    block M6-NUT cen 1,1
+
+keeps what the window took (the nut of `examples/block.cmd`, a hexagon
+and its hole) as the block `M6-NUT`, with the centre nearest to 1,1 as
+its base point, and says what it holds:
+
+    2 objects selected.
+      cen at 0,0
+    Block M6-NUT: 2 objects (1 polyline and 1 circle), base point 0,0. They stay in the drawing as they are. The drawing has 1 block.
+
+`block` acts on what is selected, like `copy`, and with nothing selected
+asks for the objects first. Then it asks for the name and for the base
+point, which is the point of the block that will go on the point it is
+put at. The base point is a point like any other: a click snaps to what
+is drawn, a snap word such as `cen` or `end` takes that point of an
+object, and a typed point is taken as typed.
+
+The block is a copy. The objects it was made of stay where they are,
+still selected, and can be moved, changed or deleted afterwards without
+the block changing. Each part of it is the object as it stood, on its
+layer and with whatever colour, lineweight, line type or line type scale
+it had of its own, at the coordinates it was drawn with. A dimension, a
+hatch or a leader is in the block as it stood too, attached to nothing,
+and the report says so:
+
+    Block PLATE: 3 objects (1 polyline, 1 circle and 1 dimension), base point 0,0. They stay in the drawing as they are. 1 of them is attached to an object; in the block it is as it stands now, attached to nothing. The drawing has 2 blocks.
+
+A name is one word of letters, digits, `-`, `_` and `.`, of at most 31
+characters, and capitals make no difference between two names. A name
+that a block has already is refused, since a block cannot be made again
+yet, and so are a name that cannot be one and a word that is no point
+where the base point is asked for; `block` then goes on asking and the
+rest of the typed line is dropped:
+
+    There is a block M6-NUT already, of 2 objects. Give another name: a block cannot be made again or deleted yet.
+    The name of a block is made of letters, digits, - _ and . only; "M6/NUT" has "/" in it.
+
+Blocks are kept with the drawing. `save` writes them to the file and
+`open` reads them back as they were, and both count them: `Saved
+plate.mcad (4 objects and 2 blocks)`. In the file each block has a line
+with its name and base point and a line for each part, before the
+objects:
+
+    block "M6-NUT" 0,0
+      part layer 0 polyline closed 10,0 5,8.660254037844387 -5,8.660254037844387 -10,0 -5,-8.660254037844387 5,-8.660254037844387
+      part layer 0 circle 0,0 3
+
+A file with blocks begins `minicad drawing 2`, and a file without any
+begins `minicad drawing 1` as it always has, and is the same file a
+minicad from before the blocks would write. That older minicad opens the
+second kind as before, and says of the first:
+
+    Cannot open plate.mcad: line 1: this is a drawing in format 2, written by a later minicad; this one reads format 1. Nothing changed.
+
+This minicad opens both. Every file saved before there were blocks opens
+as the drawing it was.
+
+A DXF does not hold blocks or inserted blocks, and `save NAME.dxf` says
+how many of each it left out.
+
+While a block has a part on a layer, or a dimension in a dimension
+style, that layer or style cannot be deleted, also when nothing in the
+drawing is on it any more:
+
+    Layer HOLES has 1 object of the block HOLE-8 on it, and a block cannot be changed or deleted yet, so the layer cannot be deleted.
+
+A change to the style, and a new name for either, reach the block as
+they reach the drawing.
+
+### Putting a block into the drawing
+
+![A plate with a nut on each of its four holes and one in the middle, each the block M6-NUT put there by insert, two of them a quarter of the way round, and the nut the block was made of beside it](docs/insert.png)
+
+    insert M6-NUT cen 56,26
+
+puts the block `M6-NUT` into the drawing with its base point on the
+centre of the hole at 55,25, and says where it is:
+
+    Block M6-NUT inserted with its base point 0,0 on 55,25: it is object 5 of 5, one object of 2 parts, on layer 0. The drawing has the block in it once.
+
+An angle after the point turns the block about that point, in degrees,
+counterclockwise, or clockwise for a negative angle:
+
+    insert M6-NUT 145,25 90
+    Block M6-NUT inserted with its base point 0,0 on 145,25, turned 90° counterclockwise about that point: it is object 6 of 6, one object of 2 parts, on layer 0. The drawing has the block in it 2 times.
+
+`insert` (`i`) asks for the name, for the point and for the angle, or
+takes them on its line. The name is a block of the drawing, whatever its
+capitals. The point is a point like any other: a click snaps to what is
+drawn, a snap word takes that point of an object, `@` is measured from
+the last point, and while the point is asked for the block is shown at
+the mouse as a click would put it. Enter at the empty prompt is `insert`
+again.
+
+The angle is a number, or a point: the block is turned the way that
+point is from the point it is on, so a click gives it, and with `ortho`
+on the click gives a quarter turn exactly. While the angle is asked for
+the block is shown on its point, turned towards the mouse. Enter there
+is 0, the block as it was made. A typed line that has the name and the
+point on it and stops there does not ask: `insert M6-NUT 145,25` puts
+the block in unturned at once, as it did before there were angles. The
+angle is asked for when the point is clicked, or typed on a line by
+itself:
+
+    insert - name of the block: m6-nut
+    insert - point to put the base point of the block on: 100.1,0.3
+    insert - angle in degrees, counterclockwise (or a point that way from the point it is on; Enter for 0):
+
+The angle is kept as the number that was given: -90 is not made 270,
+and `list` and the file have it as it was typed. Any number of whole
+turns (0, 360, -720) is no turn.
+
+The block lands exactly. Its base point is on the point given, to the
+last digit, and every other point of it is that point plus its distance
+from the base point, worked out once and not in two steps: this is how
+`move` takes an object from one point to another. `list` shows each part
+where it lies:
+
+    object 9 of 9, on layer 0: insert of block M6-NUT   at 100.1,0.3   angle 0°   base point 0,0   2 parts
+      part 1 of 2: polyline, closed, 6 vertices
+      1  108.1,0.3                  line to 2   length 8   angle 120°
+      2  104.1,7.2282032302755095   line to 3   length 8   angle 180°
+      ...
+      part 2 of 2: circle   center 100.1,0.3   radius 3   diameter 6   circumference 18.849555922   area 28.274333882
+
+A block put in at an angle is turned exactly as `rotate` turns objects:
+it is the block put on the point as above, with every part then turned
+about that point by the same working `rotate` uses, so a quarter turn
+and a half turn move each point by whole swaps of its two distances from
+the point and nothing else. The corner of the nut that was drawn 8 to
+the right of its hole is at 145,33 after `insert M6-NUT 145,25 90`, at
+137,-25 after `180` on 145,-25 and at 55,-33 after `-90` on 55,-25, with
+no digits after them. And for any angle, `insert NAME point angle` and
+then `explode` leave the very objects that `insert NAME point`,
+`explode` and `rotate point angle` leave, to the last digit of every
+number: a text in the block reads turned by as much, the lines of a
+hatch run turned, and a dimension is turned as `rotate` turns one (after
+a quarter turn it measures up what it measured across). So what
+`move` rounds when it puts the block on a point such as 100.1,0.3 (a
+part 0.1 to the right of the base point is kept at 100.19999999999999)
+is turned as it stands, as `rotate` would turn it.
+
+An inserted block is one object, not a copy of the parts. It holds the
+block, the point and the angle, and its parts are drawn from the block
+each time, so the file has one line for it (`insert "M6-NUT" 55,25`
+under its `object` line, or `insert "M6-NUT" 145,25 turned 90`) however
+much is in the block. A click on any part of it, or a box, selects all
+of it. `move`, `copy`, `delete`, `stretch` (by the point it is put at)
+and `array` in rows act on it whole and leave it turned as it was, and
+an object snap finds the ends, middles, centres and crossings of its
+parts where they are.
+
+Each part is drawn on its own layer, with that layer's colour, lineweight
+and line type or its own, whatever layer the insert is on: the nuts above
+are yellow, as the layer `NUTS` they were drawn on is, though the inserts
+are on layer `0`. A part whose layer is off or frozen is not seen, and
+not pointed at; an insert whose own layer is off or frozen is not seen
+at all, and one on a locked layer cannot be selected. What the insert is
+given of its own with `properties` (a colour, a lineweight, a line type,
+a line type scale) goes before what its parts have.
+
+`explode` makes objects of the parts again, where the insert had them
+and turned as it had them, each on the layer of its part and drawn as it
+was in the insert:
+
+    Object 10 (insert of block M6-NUT at 100,20) exploded into 2 objects (1 polyline and 1 circle): part 1 is still object 10, and part 2 is object 11.
+
+What an inserted block cannot do yet is refused, with nothing changed. It
+is turned when it is put in and has no size of its own: `rotate`, `scale`
+and an array that turns its copies refuse a selection with one in it
+(`array` goes on asking, and `n` carries it round as it stands). It is not
+trimmed, extended, offset, broken, filleted or joined, a block is not
+made of inserted blocks, and `dim` pointed at one is refused: a
+dimension given two points on its parts measures between them, attached
+to nothing. A hatch does not take its parts for a boundary, and a leader
+is not tied to them.
+
+    There is no block NUT. The drawing has the block M6-NUT.
+    Object 8 is an inserted block, and an inserted block cannot be rotated yet. Leave inserted blocks out of the selection, or explode them first. Nothing changed.
+    Object 8 is an inserted block and cannot be offset: it is its block, whole, put at a point. It can be moved, copied and deleted, and explode makes objects of its parts. Nothing changed.
+
+`examples/insert.cmd` draws the plate above, and
+`examples/insert-refused.cmd`, run after it, has the refusals.
+
+Not built: an inserted block scaled, or turned by `rotate` once it is in
+the drawing; a list of the blocks; and making a block again, renaming it
+or deleting it.
+
 ## DXF
 
     save plate.dxf
@@ -2190,7 +2389,7 @@ writes the shapes and the text of the drawing and their layers as a DXF,
 for LibreCAD, AutoCAD and other programs, and says what the file holds:
 
     Saved plate.dxf as DXF (30 of 31 objects)
-    Not in the DXF: 1 dimension (dimensions, hatches and leaders are not written yet); lineweights; the line type scale 1 object has of its own. 2 texts of several lines are written as a text for each line. 1 colour is written as the nearest of the 255 a DXF of this kind has.
+    Not in the DXF: 1 dimension (dimensions, hatches, leaders and inserted blocks are not written yet); lineweights; the line type scale 1 object has of its own. 2 texts of several lines are written as a text for each line. 1 colour is written as the nearest of the 255 a DXF of this kind has.
 
 The second line is there only when something is not in the file as it is
 in the drawing. The name has to end in `.dxf`, in either case of letters;
@@ -2399,7 +2598,13 @@ and four for leaders: the bracket with a leader to the hole in its strap
 (`leader-moved.cmd`, [picture](docs/leader-moved.png)), two leaders drawn
 with the mouse and a third begun (`leader-clicks.cmd`,
 [picture](docs/leader-clicks.png)), and what is refused
-(`leader-refused.cmd`, exit status 1 on purpose).
+(`leader-refused.cmd`, exit status 1 on purpose),
+and four for blocks: a nut and a slot with its label each kept as a block
+(`block.cmd`), and, run after it, what is refused (`block-refused.cmd`,
+exit status 1 on purpose); a nut kept as a block and inserted on the
+holes of a plate (`insert.cmd`, [picture](docs/insert.png)), and, run
+after it, what is refused of `insert` and of an inserted block
+(`insert-refused.cmd`, exit status 1 on purpose).
 
 In a script, a line that begins with `#` or `!` is a comment or a mouse
 line whatever is being asked, so a text that begins with one of them is

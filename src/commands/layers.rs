@@ -754,6 +754,15 @@ impl Commands {
                 if current {
                     return self.refuse(format!("{name} is the current layer, the one new shapes land on, so it cannot be deleted. {fix}"));
                 }
+                // What a block is made of is not in the drawing to be put
+                // on another layer.
+                let in_blocks = drawing.blocks_on(place);
+                if !in_blocks.is_empty() {
+                    return self.refuse(format!(
+                        "Layer {name} has {} on it, and a block cannot be changed or deleted yet, so the layer cannot be deleted.",
+                        Commands::of_blocks(&in_blocks, drawing)
+                    ));
+                }
                 if held > 0 && layer.locked {
                     return self.refuse(format!(
                         "Layer {name} is locked, so {} cannot be put on another layer, and it cannot be deleted while it has {}. \

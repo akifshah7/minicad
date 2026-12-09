@@ -3,6 +3,511 @@
 Newest first. Each entry names the commit that holds it. Work before the
 first entry is in the git history (`git log`).
 
+## 2026-12-09: blocks so far: `block`, `insert` and format 2 (not committed yet)
+
+The work on blocks is the three entries below this one: `block`, with
+version 2 of the file format; `insert`; and an angle for `insert`. No
+code is changed here, and none of it is committed. Measuring, the other
+half of the round, has not been started.
+
+### What it added
+
+- `block NAME point` keeps what is selected under a name, with a base
+  point. The block is a copy of the objects as they stood, each on its
+  layer; the objects stay in the drawing.
+- `insert NAME point` puts a block into the drawing with its base point
+  on the point, as one object that refers to the block. Every other
+  point of it is the point plus its distance from the base point, as
+  `move` would put it.
+- `insert NAME point angle` turns it about the point. A block put in at
+  an angle and exploded is, to the last bit, the block put in unturned,
+  exploded and rotated about the point by that angle; 90 and 180 round
+  nothing. Where putting the block on its point has rounded, the turn
+  carries that with it as `rotate` would. This was looked at again at
+  the end and kept.
+- An inserted block is selected, moved, copied, stretched, arrayed in
+  rows, deleted, listed and snapped to as one object; `explode` makes
+  objects of its parts. Each part is drawn as its own layer has it.
+- Format 2 of the `.mcad` file: a drawing with a block says `minicad
+  drawing 2` and has `block` and `part` lines and, among its objects,
+  `insert "NAME" X,Y` or `insert "NAME" X,Y turned ANGLE`. A minicad
+  from before the blocks refuses it as a later format. A drawing without
+  a block is still written as format 1, byte for byte the file it was,
+  and every format 1 file opens as it did. `tests/format-1/` keeps 63
+  files written by the earlier program to hold it to that.
+- Blocks and inserted blocks are left out of a DXF, and its report
+  counts them.
+
+### Checked
+
+- The whole suite, run again at the end: 847 unit tests and 79
+  real-window tests pass, and the build gives no warning. Nothing
+  failed, so nothing was fixed. The round began at 809 and 76.
+- `examples/` has 67 scripts and `tests/` 19 drivers; the round began
+  with 63 and 18.
+- `FEATURES.md`, section 9: each piece was ticked as it was made (244
+  boxes ticked, 220 before), so no box was ticked now.
+
+### Changed
+
+- `FEATURES.md`, section 9, has four new open boxes for what came up on
+  the way and was left: parts drawn on layer `0` taking the layer of
+  the insert, as other programs have it; the parts of blocks counted by
+  `layer list` and the layer panel; `insert` in a script with its name
+  and point on lines of their own, where a command on the next line
+  takes over and nothing is put in; and the time thousands of inserts
+  take, which has not been measured. The box for `rotate` of an insert
+  that is in the drawing says what it has to settle.
+- The open box about a turned block carrying the rounding of `move` is
+  gone: it is how a turned block is meant to land, and the ticked box
+  for the turn says so.
+
+### Not checked
+
+- Speed with thousands of inserted blocks.
+- A format 2 file in the hands of the earlier program beyond its first
+  line: it was run against such files once, when format 2 was made, and
+  not again since `turned` was added. It stops at the first line either
+  way.
+
+### Not done, listed in `FEATURES.md`
+
+A scale for an inserted block; `rotate` and a turning array of one that
+is in the drawing; the layer `0` rule; dimensions, hatches and leaders
+attached to the parts of an insert, or kept attached inside a block; a
+block inside a block; a list of the blocks; a block made again, renamed
+or deleted, and with that a way to delete a layer or a style a block
+uses; blocks and inserts in the DXF; `insert` offering the last block;
+the layer of each part in `list`. Measuring (section 7) is untouched.
+
+## 2026-12-09: an angle for `insert` (not committed yet)
+
+![A plate with a nut on each of its four holes and one in the middle, each the block M6-NUT put there by insert, two of them a quarter of the way round](docs/insert.png)
+
+The third piece of the blocks and measuring round. `insert NAME point
+angle` puts a block in turned about its point. No scale yet.
+
+### Added
+
+- `insert BOLT 120,40 90` puts the block in turned 90 degrees
+  counterclockwise about 120,40; a negative angle is clockwise. It
+  reports `Block BOLT inserted with its base point 0,0 on 120,40, turned
+  90° counterclockwise about that point: it is object 6 of 6, ...`.
+- A turned block lands as `rotate` lands it. The parts are put on the
+  point as before and then turned by the function `rotate` uses, so
+  `insert NAME point angle` followed by `explode` leaves exactly what
+  `insert NAME point`, `explode` and `rotate point angle` leave, to the
+  last bit, for every angle. A quarter turn and a half turn round
+  nothing: a corner drawn 8 to the right of the base point is 8 above
+  the point after 90 and 8 to its left after 180.
+- The angle can be a point instead of a number: the block is turned the
+  way that point is from the point it is on. A click gives it, a snap
+  word finds it, and with ortho on a click gives a quarter turn exactly.
+- Asked for one thing at a time, `insert` asks for the angle after the
+  point: `insert - angle in degrees, counterclockwise (or a point that
+  way from the point it is on; Enter for 0):`. The block is shown on its
+  point, dashed, turned towards the mouse. Enter is no turn.
+- `list` shows the angle of an insert (`angle 90°`, and `angle 0°` for
+  one that is not turned), and each part where the turn puts it.
+- In the `.mcad` file a turned insert has `turned` and the angle after
+  its point: `insert "BOLT" 120,40 turned 90`. One that is not turned
+  is written as before. The format is still version 2, which has not
+  been committed yet.
+- A turned insert is drawn, pointed at, boxed, snapped to and exploded
+  where it is turned to, and stays turned when it is moved, copied,
+  stretched or arrayed in rows.
+
+### Changed
+
+- `insert NAME point` on one line still puts the block in unturned at
+  once. A point that is clicked, or typed on a line of its own, is now
+  followed by the angle prompt, where it used to end the command. A
+  script that gives `insert` its name and point on separate lines needs
+  an angle or `!enter` after them; without one the next command takes
+  over and nothing is inserted. `examples/insert.cmd` had such lines and
+  has `!enter` now.
+- `list` of an insert has `angle N°` after its point.
+- `explode` names the angle of a turned insert: `Object 4 (insert of
+  block PLATE at 300,101.5, turned 90°) exploded into ...`.
+- `examples/insert.cmd` turns three of its five nuts (90, 180 and -90),
+  and `docs/insert.png` shows them. `examples/insert-refused.cmd` points
+  at a corner of a turned nut; its refusals are at lines 9, 14, 24, 27,
+  30, 34, 39, 41 and 49.
+- `tests/drive_insert.sh` gives the block a tick above its rings, ends
+  its first insert with Enter at the angle prompt and turns its second
+  with a click straight above the point.
+
+### Refused, with nothing changed
+
+- A word that is neither a number nor a point where the angle is asked
+  for, and the point of the block itself given for the direction.
+- In a file: `turned` with no number after it, or with an angle of 0 or
+  of whole turns.
+- `rotate`, `scale` and an array that turns its copies still refuse an
+  inserted block, turned or not.
+
+### Decided on the way, and easy to change
+
+- The turn is `rotate` applied to the block where `insert` put it, and
+  not each part's distance from the base point turned and then added to
+  the point. The two agree wherever putting the block on its point
+  rounds nothing. Where it does round (a part 0.1 to the right of the
+  base point, on 100.1, is kept at 100.19999999999999), the first
+  carries that round with it (100.00000000000001 after a half turn) and
+  matches `rotate` to the bit; the second would give 100 and would not
+  match. The change would be in `Block::placed` alone.
+- The angle is kept as the number given. -90 stays -90 in `list` and in
+  the file; it is not made 270, because 360 minus an angle is not always
+  a number that is stored exactly. Whole turns are kept as 0.
+- A line that stops at the point does not ask for the angle; a point
+  given by itself does. See "Changed" above.
+- `rotate` does not turn an insert that is in the drawing yet, though an
+  insert now has an angle it could add to.
+- The angle is the word `turned` and a number in the file, so that a
+  scale can follow it later.
+
+### Checked
+
+- 847 unit tests and 79 real-window tests pass, up from 841 and 79 (one
+  real-window test drives more than it did). The build has no warnings.
+- The 63 drawings of `tests/format-1`, each kept whole as a block and
+  put in at 12 angles: turned and exploded against exploded and rotated,
+  every number of 10,272 parts of all ten kinds the same to the bit.
+- In the real program, six angles (90, 180, 270, -90, 30, -30.1): the
+  file saved after `insert NUT 100.1,0.3 ANGLE` and `explode` against
+  the file saved after `insert NUT 100.1,0.3`, `explode` and `rotate
+  100.1,0.3 ANGLE`, the same bytes each time.
+- The picture of a turned insert against the picture of the same
+  objects copied and rotated, pixel for pixel, at five angles.
+- With a real mouse: Enter at the angle prompt, and a click straight
+  above the point, which turns the block 90 degrees; the block is shown
+  turned before the click and drawn turned after it.
+- Fifteen deliberate mistakes, one at a time (the turn about the base
+  point, the other way round, the angle brought into 0 to 360, whole
+  turns kept, a line that always or never asks, the angle lost on a
+  move, a copy, an array, a hidden layer or in the file, and others):
+  each failed between 1 and 15 unit tests and was taken out again.
+- Not checked: speed with thousands of inserts, turned or not.
+
+## 2026-12-09: `insert` (not committed yet)
+
+![A plate with a nut on each of its four holes and one in the middle, each the block M6-NUT put there by insert](docs/insert.png)
+
+The second piece of the blocks and measuring round. A block is put into
+the drawing at a point, as one object. No scale and no rotation yet.
+
+### Added
+
+- `insert` (`i`): the name of a block and a point. `insert BOLT 120,40`
+  is the whole of it; `insert` alone asks for each in turn. The name is
+  taken whatever its capitals. The point takes snaps, snap words, `@`
+  and the grid, and the block is shown at the mouse, dashed, until the
+  point is given. It reports `Block BOLT inserted with its base point
+  0,0 on 120,40: it is object 6 of 6, one object of 2 parts, on layer 0.
+  The drawing has the block in it 2 times.`
+- The block lands exactly. Its base point is on the point given, to the
+  last bit, and every other point of the block is that point plus its
+  distance from the base point, rounded once. This is the arithmetic
+  `move` uses.
+- An inserted block is one object that refers to the block. It is not a
+  set of copies. A click on any part, or a box, selects all of it.
+  `move`, `copy`, `delete`, `stretch` (by its point), `array` in rows
+  and an array that carries its copies round act on it whole. `list`
+  gives each part the numbers it has where it lies.
+- Each part is drawn on its own layer, as that layer or the part itself
+  says, whatever layer the insert is on. A part whose layer is off or
+  frozen is not drawn, pointed at, boxed or snapped to. An insert whose
+  own layer is off or frozen is not seen at all.
+- What an insert is given of its own with `properties` (colour,
+  lineweight, line type, line type scale) is used for all its parts in
+  place of theirs.
+- Object snaps find the ends, middles, centres and crossings of the
+  parts of an inserted block.
+- `explode` makes objects of the parts of an inserted block, where it
+  had them, on their layers and looking as they did in the insert.
+- In the `.mcad` file an insert is one line under its `object` line:
+  `insert "BOLT" 120,40`. A file with an insert has a block, so it is
+  version 2. `open` refuses an insert of a block the file has not got.
+- `examples/insert.cmd` (a nut kept as a block and put on the holes of a
+  plate), `examples/insert-refused.cmd` (nine refusals, run after it)
+  and `tests/drive_insert.sh` (a block made and inserted with a real
+  mouse). `README.md` has "Putting a block into the drawing".
+
+### Refused, with nothing changed
+
+- A name no block has: `There is no block NUT. The drawing has the block
+  M6-NUT.` With no block in the drawing, `insert` says so and ends.
+- `rotate`, `scale` and an array that turns its copies, when an inserted
+  block is selected: it has a point and neither an angle nor a size.
+  `array` goes on asking, and `n` carries the copies round unturned.
+- `block` of a selection with an inserted block in it.
+- An inserted block trimmed, extended, offset, broken, filleted or
+  joined, and `dim`, `dimradius` or `dimangular` pointed at one.
+
+### Changed
+
+- A command that cannot start with what is selected now drops the rest
+  of its typed line. Before, `rotate 0,0 90` refused in this way would
+  have gone on to report `0,0` and `90` as unknown commands. Only the
+  new refusals above start this way.
+- `explode` with nothing to take apart now says `explode takes polylines
+  and inserted blocks apart`.
+- The list of kinds in the refusal of a misspelled object in a file ends
+  `..., hatch, leader, insert.`
+- The DXF report says `(dimensions, hatches, leaders and inserted blocks
+  are not written yet)`, and counts inserts among what it left out.
+- `help` names `insert`. To make room, `copy` and `offset` are listed
+  without their short names `co` and `o`, and `explode` moved up a line.
+- `examples/block.cmd` no longer says that nothing inserts a block.
+
+### Decided on the way, and easy to change
+
+- The insert goes on the current layer, and that layer only decides
+  whether it is seen and whether it can be selected. Its colour is not
+  used: parts keep the look of their own layers. Other programs let
+  parts on layer `0` take the insert's layer; that is not done.
+- An inserted block is left out of a DXF and counted in its report, as
+  dimensions are. Writing its parts as plain shapes would keep the
+  picture and is not done.
+- Nothing is attached to the parts of an inserted block. A dimension on
+  two of their corners does not follow when the insert moves.
+- Nested blocks are refused, not built.
+- `insert` does not offer the last block again; Enter repeats the
+  command and it asks for the name.
+- An insert of a block is still version 2 of the format: no committed
+  build reads version 2, so it is not yet fixed.
+
+### Not done, now listed in `FEATURES.md`
+
+- A scale and an angle for an inserted block, and `rotate`, `scale` and
+  a turning `array` of one.
+- Dimensions, hatch boundaries and leaders attached to its parts.
+- A block with an inserted block among its parts.
+- The layer of each part in `list`, and a snap onto the insertion point.
+- Still open from `block`: a list of the blocks, and a block made again,
+  renamed or deleted.
+
+### Inside
+
+- `Entity::Insert { block: Rc<Block>, at }`. The insert shares its block
+  with `Drawing`'s list. `Drawing::blocks` is now `Vec<Rc<Block>>`.
+- `Block::placed`, `Entity::placed`, `Entity::is_insert`. `annotates()`
+  is true of an insert.
+- `Drawing::insert`, `inserts_of`, `part_look`, `shown`, `shapes`,
+  `reblock`. `remove_layer`, `set_style` and `refile` change a block
+  through `Rc::make_mut` and call `reblock`. `Drawing::bounds` leaves
+  out parts on frozen layers.
+- Picking, boxes and snaps go by `Drawing::shown` and `shapes`.
+- `Cmd::Insert`, `Active::Insert { block }`; `Commands::insert_start`,
+  `insert_name`, `insert_at`, `insert_exploded`, `has_inserts`;
+  `Commands::balked`.
+- `drawing/file.rs`: `insert` among the kinds of object, read against
+  the blocks the file has.
+
+### Checked
+
+- 841 unit tests and 79 real-window tests pass, up from 827 and 77, and
+  the build gives no warning.
+- New unit tests: the command on one line and asked a thing at a time;
+  a block put on 205 points, with its base point on each to the bit and
+  every other point checked against the sum; the refusals of a name; an
+  insert selected, boxed, moved, copied, arrayed, stretched and deleted;
+  ten refusals of what cannot be done to one, the file unchanged after
+  each; `explode`; parts hidden with their layers; an insert following
+  a deleted layer, a changed style and a refused line; `list`, `save`,
+  `open` and the DXF report; the line of an insert in the file and
+  thirteen refusals of it; inserts among the 400 random drawings; both
+  examples.
+- The picture: a drawing with a block inserted is compared, pixel for
+  pixel over the drawing area, with the same objects copied to that
+  place, unselected, selected and with a layer off.
+- In the real window: `insert.cmd` saved at two sizes to the same bytes,
+  that file opened by another run and saved again as it was, the yellow
+  of the nuts' layer in the picture, and the nine refusals of
+  `insert-refused.cmd` with their lines.
+- With a real mouse and keys (`xdotool`): a block made from a box
+  dragged round two rings and a base point clicked near their centre;
+  the block shown at the mouse; inserted by a click near the centre of
+  a hole, which lands on the centre; inserted by a click on nothing; a
+  click on one ring selecting the whole insert and not the other one.
+  This also covers `block` with a real mouse, which was not checked
+  before.
+- Seven changes made to the code on purpose, each taken out again: parts
+  placed by a displacement worked out first, parts drawn as the insert's
+  layer has it, hidden parts still pointed at, inserts keeping a stale
+  block, an insert read as the first block of the file, exploded parts
+  losing what the insert had of its own, and a moved insert staying.
+  Between one and three tests fail for each.
+
+### Not checked
+
+- How drawing and picking behave with thousands of inserts. The parts
+  are worked out again each time; nothing was timed.
+- The window while `insert` runs was looked at once, in the picture the
+  mouse test takes; `docs/insert.png` was looked at by eye.
+
+## 2026-12-09: `block` (not committed yet)
+
+The first piece of the blocks and measuring round. What is selected can
+be kept under a name as a block. Nothing puts a block into the drawing
+yet.
+
+### Added
+
+- `block` (`b`): the selection, a name and a base point. `block BOLT cen
+  50,30` with something selected is the whole of it; `block` alone asks
+  for each in turn, and for the objects first when nothing is selected,
+  as `copy` does. It reports `Block BOLT: 3 objects (2 circles and 1
+  polyline), base point 50,30. They stay in the drawing as they are. The
+  drawing has 1 block.`
+- A block is a copy of its objects as they stood, in the order drawn,
+  each on its layer with what it has of its own. The objects stay in the
+  drawing and stay selected. Moved, changed or deleted afterwards, they
+  leave the block as it was made.
+- The base point takes snaps as the base point of a move does, and is
+  kept as given. The parts keep the coordinates they were drawn with;
+  nothing is moved to the origin.
+- Refused, with nothing made and the command still asking: a name a
+  block has already, whatever its capitals; a name with a character
+  other than letters, digits, `-`, `_` and `.`, or longer than 31; a
+  word that is no point where the base point is asked for.
+- Blocks are in the `.mcad` file, between the lines about the whole
+  drawing and the objects, a `block "NAME" X,Y` line and a `part` line
+  for each object. `open` brings them back to the last bit and refuses a
+  file whose blocks no drawing could hold, with the line and the reason.
+  `save` and `open` count them: `Saved plate.mcad (4 objects and 2
+  blocks)`.
+- The file format has a version 2, which is version 1 with blocks. A
+  file with blocks begins `minicad drawing 2`. A build from before the
+  blocks then refuses it by its first line (`this is a drawing in format
+  2, written by a later minicad; this one reads format 1.`) and not at
+  its first `block` line as a line it does not know. A file without
+  blocks is still `minicad drawing 1`, the same file as before byte for
+  byte, and that build still opens it.
+- `open` reads both versions. Every version 1 file opens as the drawing
+  it was. A `block` or `part` line in a file whose first line says 1 is
+  refused: `a "block" line belongs to format 2, and the first line says
+  this file is format 1.`
+- `tests/format-1`: 63 files written by the build before the blocks
+  (commit 96df278), one for the end of each of its examples, kept so
+  that a test reads them with every later build.
+- `examples/block.cmd` (a nut and a slot with its label, each kept as a
+  block) and `examples/block-refused.cmd` (seven refusals, run after
+  it). `README.md` has a section "Blocks".
+- `src/block.rs`, `src/commands/blocks.rs`.
+
+### Changed
+
+- A layer that a block has a part on, and a dimension style that a part
+  is drawn in, cannot be deleted, with or without a layer or a style
+  named to take what is on it: `Layer HOLES has 1 object of the block
+  HOLE-8 on it, and a block cannot be changed or deleted yet, so the
+  layer cannot be deleted.` This holds also when nothing in the drawing
+  is on the layer, and there is no way yet to free it.
+- The report after a DXF save names the blocks it left out: `Not in the
+  DXF: ...; the 2 blocks.`
+- Two sentences of `open` name both versions: `the file does not begin
+  with "minicad drawing 1" or "minicad drawing 2": it is not a minicad
+  drawing.` and `this is a drawing in format 3, written by a later
+  minicad; this one reads formats 1 and 2.`
+- `help` names `block`. To make room, `rotate` is listed without its
+  short name `ro`, and `join` has moved up a line.
+
+### Decided on the way, and easy to change
+
+- The objects stay in the drawing as they are. They are not taken out,
+  and nothing in the drawing stands for the block.
+- A name that is taken is refused. The block is not made again in its
+  place.
+- A dimension, a hatch or a leader is in a block as it stood, attached
+  to nothing: what it was attached to is not written down in the block.
+  The report says how many parts that is true of.
+- A version 2 file with no block in it is read, though nothing writes
+  one, and saved again it is version 1.
+- A file that says version 1 and has a block is refused, not read as if
+  it said 2. Only a build of this work from before the version changed
+  could have written one, and such a file opens once its first line is
+  made `minicad drawing 2`.
+- The name of a block may be 31 characters long, where a layer's may be
+  16: there is no panel it has to fit in, and 31 is what a name can be
+  in the kind of DXF `save` writes.
+- `block` is repeated by Enter at the empty prompt, as `move` and `copy`
+  are, and `@` is measured from its base point afterwards.
+- The parts of a block are not counted among the objects of a layer in
+  `layer list` and the layer panel, so a layer can show `0 objects` and
+  still be kept by a block.
+
+### Not done, now listed in `FEATURES.md`
+
+- A block put into the drawing.
+- A list of the blocks. They show in the report of `block` and in the
+  counts of `save` and `open`, and nowhere in the window.
+- A block made again, renamed or deleted, which is also what would let
+  a layer or a style it uses be deleted.
+- Dimensions, hatches and leaders kept attached inside a block.
+- Blocks in the DXF.
+
+### Inside
+
+- `block::Block` (name, base, parts), `block::Part` (entity, layer,
+  own), `block::name_fault`.
+- `Drawing::blocks`, `find_block`, `add_block`, `blocks_on`,
+  `blocks_in_style`, `is_tied`. `remove_layer` and `remove_style` refuse
+  a layer or a style a part uses; `remove_layer` moves the layers of the
+  parts up with those of the objects; `set_style` restyles the
+  dimensions in blocks; `Filing` holds the layer and the style of every
+  part, and `refile` puts them back.
+- `Cmd::Block`, `Edit::Block`, `Active::Block { name }`;
+  `Commands::block_name`, `block_make`, `of_blocks`; `holding` for the
+  counts of `save` and `open`.
+- `drawing/file.rs`: `block` and `part` lines; what an object has of its
+  own is written and read by one function each for objects and parts.
+  `dxf::Report::blocks`.
+
+### Checked
+
+- 827 unit tests and 77 real-window tests pass, up from 809 and 76,
+  and the build gives no warning.
+- New: the command typed on one line and asked a thing at a time, with
+  clicks and snaps for the base point; every refusal by its sentence;
+  the blocks unchanged by a move, a stretch and the deleting of every
+  object; a layer and a style a block uses refused to `layer delete`
+  and `dimstyle delete`; a layer deleted before a part's, renames and a
+  changed style reaching the parts, and a refused line putting them
+  back; the blocks of a file line for line, 29 refusals of block lines
+  by line and sentence, a file with blocks cut after each of its bytes;
+  blocks of any parts among the 400 drawings put together at random;
+  the block examples among the scripts written and read back after
+  every line and among the files damaged at random; `block.cmd` at
+  three zooms giving the same file.
+- In the real window: `block.cmd` saved at two sizes of window to the
+  same bytes, that file opened by another run and saved again as it
+  was, and the seven refusals of `block-refused.cmd` with their lines.
+- Five changes made to the code on purpose, each taken out again: the
+  layers of parts not moved up when a layer is deleted, a changed style
+  not given to parts, what a part has of its own not written to the
+  file, a part filed on layer `0`, and the layer of a part not put back
+  after a refused line. Between two and eight tests fail for each.
+
+- The version, against the build before the blocks (commit 96df278),
+  built beside this one. Both played all 63 of its examples and wrote
+  the drawing after every line: 715 files, the same from both, byte for
+  byte, all version 1. That build, run in a window, refused the version
+  2 file of `block.cmd` with the sentence above, and opened a version 1
+  file this build had saved and saved it again to the same bytes. This
+  build opened two of that build's files in a window and saved them to
+  the same bytes.
+- Three more changes made on purpose and taken out: a drawing with
+  blocks written as version 1, every drawing written as version 2, and
+  a block taken in a version 1 file. Seven, five and one tests fail.
+
+### Not checked
+
+- `block` with a real mouse and keys through `xdotool`. Its clicks are
+  checked through the events the window sends, in the unit tests, and
+  the real window only by scripts.
+- There is no picture of it: a block changes nothing that is drawn.
+
 ## 2026-12-09: files so far: `save`, `open` and DXF (not committed yet)
 
 The day's work on files is the four entries below this one: `save` and

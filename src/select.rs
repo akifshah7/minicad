@@ -84,6 +84,8 @@ fn side_touches(side: &Entity, area: Bounds) -> bool {
             hatch::inside(loops, area.min) || hatch::sides(loops).iter().any(|outline| side_touches(outline, area))
         }
         Entity::Hatch { loops, fill, origin } => hatch::strokes(loops, *fill, *origin).iter().any(|&(from, to)| segment_touches(from, to, area)),
+        // An inserted block where any of its parts is.
+        Entity::Insert { .. } => side.placed().iter().any(|part| side_touches(&part.entity, area)),
     }
 }
 
@@ -96,19 +98,20 @@ pub fn touches(entity: &Entity, area: Bounds) -> bool {
 /// The objects a selection box with opposite corners `a` and `b` takes, by
 /// their places in the drawing: a window takes those wholly inside it, a
 /// crossing box those any part of which is in it. Only what is seen and
-/// not on a locked layer is taken.
+/// not on a locked layer is taken, and an inserted block by the parts of
+/// it that are seen.
 pub fn in_box(drawing: &Drawing, a: Point, b: Point, crossing: bool) -> Vec<usize> {
     let area = Bounds::of(a, b);
-    let takes = |e: &Entity| if crossing { touches(e, area) } else { inside(e, area) };
-    drawing.entities.iter().enumerate().filter(|(i, e)| drawing.open(*i) && takes(e)).map(|(i, _)| i).collect()
+    let takes = |i: usize| drawing.shown(i).is_some_and(|e| if crossing { touches(&e, area) } else { inside(&e, area) });
+    (0..drawing.entities.len()).filter(|&i| drawing.open(i) && takes(i)).collect()
 }
 
 /// The objects the same box would take but for the lock on their layers.
 pub fn locked_in_box(drawing: &Drawing, a: Point, b: Point, crossing: bool) -> Vec<usize> {
     let area = Bounds::of(a, b);
-    let takes = |e: &Entity| if crossing { touches(e, area) } else { inside(e, area) };
+    let takes = |i: usize| drawing.shown(i).is_some_and(|e| if crossing { touches(&e, area) } else { inside(&e, area) });
     let locked = |i: usize| drawing.seen(i) && !drawing.open(i);
-    drawing.entities.iter().enumerate().filter(|(i, e)| locked(*i) && takes(e)).map(|(i, _)| i).collect()
+    (0..drawing.entities.len()).filter(|&i| locked(i) && takes(i)).collect()
 }
 
 /// The object nearest to `p` among those that are seen, however far, and
@@ -120,10 +123,8 @@ pub fn nearest(drawing: &Drawing, p: Point) -> Option<(usize, f64)> {
     // the hole), then the one drawn later.
     let mut best: Option<(usize, f64, (bool, bool))> = None;
     for (i, entity) in drawing.entities.iter().enumerate() {
-        if !drawing.seen(i) {
-            continue;
-        }
-        let (d, rank) = (entity.distance_to(p), (drawing.open(i), !entity.is_hatch()));
+        let Some(shown) = drawing.shown(i) else { continue };
+        let (d, rank) = (shown.distance_to(p), (drawing.open(i), !entity.is_hatch()));
         if d.is_finite() && best.is_none_or(|(_, least, over)| d < least || (d == least && rank >= over)) {
             best = Some((i, d, rank));
         }
@@ -174,6 +175,8 @@ pub fn moved(entity: &Entity, from: Point, to: Point) -> Entity {
             origin: at(*origin),
         },
         Entity::Leader { points, text, style } => Entity::Leader { points: points.iter().map(|p| at(*p)).collect(), text: text.clone(), style: *style },
+        // The point the block is put at goes; its parts follow from it.
+        Entity::Insert { block, at: point, angle } => Entity::Insert { block: block.clone(), at: at(*point), angle: *angle },
     }
 }
 
@@ -200,7 +203,8 @@ pub enum Stretched {
 /// dimension line goes along if the middle of that line is in the box; of
 /// an angle the two points of each line, and the middle of its arc; of a
 /// radius or a diameter the centre and the place of the text. A text has
-/// one point, the one it is written from, and moves whole with it.
+/// one point, the one it is written from, and moves whole with it; so has
+/// an inserted block, the point it is put at.
 pub fn stretched(entity: &Entity, area: Bounds, from: Point, to: Point) -> Stretched {
     let at = |p: Point| if holds(area, p) { moved_point(p, from, to) } else { p };
     let of = |inside: usize, all: usize, made: Entity| match inside {
@@ -251,6 +255,7 @@ pub fn stretched(entity: &Entity, area: Bounds, from: Point, to: Point) -> Stret
         Entity::Leader { points, text, style } => {
             of(count(points), points.len(), Entity::Leader { points: points.iter().map(|p| at(*p)).collect(), text: text.clone(), style: *style })
         }
+        Entity::Insert { at: point, .. } => of(count(&[*point]), 1, moved(entity, from, to)),
     }
 }
 
@@ -280,6 +285,7 @@ pub fn kind(entity: &Entity) -> &'static str {
         Entity::Text { .. } => "text",
         Entity::Hatch { .. } => "hatch",
         Entity::Leader { .. } => "leader",
+        Entity::Insert { .. } => "insert",
     }
 }
 

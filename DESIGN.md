@@ -24,11 +24,12 @@ script file        --script.rs-->  Event  --+-->  App  --render.rs-->  Canvas --
 |---|---|
 | `geom.rs` | points, bounding boxes, exact sine and cosine, circle and arc through three points, distance to a segment, number formatting |
 | `coords.rs` | reading a typed point: `10,20`, `@5,0`, `@50<30`, `50<30` |
-| `drawing.rs` | the drawing: a list of entities in world units (line, circle, arc, polyline, the three kinds of dimension: a distance, a radius or diameter, an angle; text; hatch; and leader), their length, area and distance from a point, the layers and which one each entity is on, picking; the number each entity keeps, what each dimension is attached to, each hatch tied to and the arrow of each leader on, and bringing all three up to date with it |
+| `drawing.rs` | the drawing: a list of entities in world units (line, circle, arc, polyline, the three kinds of dimension: a distance, a radius or diameter, an angle; text; hatch; and leader), their length, area and distance from a point, the layers and which one each entity is on, picking; the number each entity keeps, what each dimension is attached to, each hatch tied to and the arrow of each leader on, and bringing all three up to date with it; the blocks, with each of their parts kept on its layer and in its dimension style |
 | `drawing/file.rs` | minicad's own file format: the drawing written out as text with everything it holds and every number to the last bit, and read back from it as it was, or the line at which a text is no drawing and why; writing a file whole and reading one |
 | `drawing/dxf.rs` | DXF for other programs: the lines, circles, arcs, polylines and text of the drawing and its layers written as Release 12 text, every number in full, with what was left out counted |
 | `region.rs` | closed areas: the map of the plane that lines, arcs and circles make where they meet, the areas they shut in with the holes in each, which area a point is in, and the gaps that keep a point from being in one |
 | `hatch.rs` | a hatch: where a level line crosses its outlines, and from that whether a point is in it, the lines it is ruled with and its area |
+| `block.rs` | a block: its name, its base point and the objects it is made of, each as it was drawn, with its layer and what it has of its own; the parts where they are when the block is put at a point; what the name of a block may be |
 | `leader.rs` | where on the outline of a shape the arrow of a leader is, and where that place is once the shape has been moved, scaled, stretched, cut or made over |
 | `stroke.rs` | the font of the drawing: each character as runs of straight strokes, how wide a text is, and the strokes of one written from a point in a direction |
 | `text.rs` | a text: the strokes and the boxes of its lines from its point, height, angle and justification; the codes of the three signs; why a line or a height cannot be |
@@ -59,6 +60,7 @@ script file        --script.rs-->  Event  --+-->  App  --render.rs-->  Canvas --
 | `commands/texts.rs` | the `text`, `mtext` and `textedit` commands |
 | `commands/hatches.rs` | the `hatch` command, the gaps it rings, and what is said of a hatch that could not follow its boundary |
 | `commands/leaders.rs` | the `leader` command, and what is said of a leader that was moved off its shape or whose shape is gone |
+| `commands/blocks.rs` | the `block` and `insert` commands, an inserted block exploded into its parts, what is refused of one, and whose objects keep a layer or a dimension style from being deleted |
 | `commands/dims.rs` | the `dim`, `dimradius`, `dimdiameter` and `dimangular` commands, `stretch`, `rotate` and `scale`, and the call that brings dimensions up to date after every word and click |
 | `app.rs` | everything but the window: drawing, view, commands, typed text, mouse, the selection box being dragged, layout, the rows of the layer panel, of the dimension style panel and of the properties panel, history scrolling |
 | `history.rs` | wraps history lines to the width of the panel |
@@ -1864,8 +1866,10 @@ followed by a note. `textedit` pointed at a leader asks for new words
 and ends, the note being all of a leader that is written.
 
 **Saving.** `save NAME` writes the drawing to `NAME.mcad`, a text file in
-minicad's own format, version 1 (`drawing/file.rs`), and `open NAME`
-reads one back (see Opening below).
+minicad's own format (`drawing/file.rs`), and `open NAME` reads one
+back (see Opening below). The format has two versions, and the first
+line of a file says which: 1 for a drawing with no block, 2 for one with
+blocks (see *The version* below).
 
 *What is in a file* is everything `Drawing` holds, as it stands, with
 nothing worked out again on the way: the objects in the order drawn, each
@@ -1874,7 +1878,8 @@ dimension is attached to, each hatch tied to and each leader's arrow on,
 with the copies kept of how the dimension, the boundary and the shape were
 when they were last brought up to date; the layers and the dimension
 styles, which of each is current, and the number the next style and the
-next object get; the line type scale. The rule is that a drawing made
+next object get; the blocks, each with its name, its base point and its
+parts; the line type scale. The rule is that a drawing made
 again from its file is the one that was written, to the last bit of every
 number, so that it does not only look the same but goes on behaving the
 same: a hatch whose boundary was open when it was saved is still waiting
@@ -1896,7 +1901,7 @@ spaces between; the lines that belong to an object follow it, set in by
 two spaces.
 
 ```
-minicad drawing 1
+minicad drawing 1       or: minicad drawing 2
 ltscale S
 layer "NAME" color #RRGGBB weight W type T on|off thawed|frozen unlocked|locked
 current layer PLACE
@@ -1905,6 +1910,8 @@ current dimstyle PLACE
 next dimstyle N
 next object N
 followed N
+block "NAME" X,Y
+  part layer PLACE [color #RRGGBB] [weight W] [type T] [scale S] ENTITY
 object N layer PLACE [color #RRGGBB] [weight W] [type T] [scale S]
   ENTITY
   tie WHICH N ON
@@ -1921,7 +1928,13 @@ There is a `layer` line for each layer and a `dimstyle` line for each
 style, in the order they were made; PLACE counts them from 0. W is a
 lineweight as it is typed (`0.25`), T one of `continuous`, `hidden`,
 `center`. `followed` is the number from which on objects have been made
-since dimensions, hatches and leaders were last brought up to date. An
+since dimensions, hatches and leaders were last brought up to date. A
+`block` line has the name of a block and its base point, and a `part`
+line follows it for each object the block is made of: its layer, what it
+has of its own, and the object itself on the same line, since a part has
+nothing else kept beside it. The blocks stand between the lines about
+the drawing as a whole and the objects, in the order they were made, so
+that an object that one day stands for a block finds it read already. An
 `object` line has the number the object keeps, its layer, and what it has
 of its own; what is left out is its layer's. `tie` attaches point WHICH (0
 to 3) of a dimension to ON of object N. `settled` is the object as it was
@@ -1933,6 +1946,25 @@ outside, and each object of the boundary as it was. `grip` is the shape
 the arrow of a leader is on, the side of it and how far along, and the
 shape as it was. `end` counts the objects, and is the last line: a file
 that was cut short has none, or the wrong count.
+
+*The version.* Version 2 is version 1 with `block` and `part` lines, and
+`insert` among the objects, and nothing else changed. A drawing is written as version 2 only when it has
+a block; without one it is written as version 1, the file it was before
+there were blocks, byte for byte. The reason is the minicad from before
+the blocks, which reads version 1 alone. Had the blocks been added to
+version 1, it would have refused such a file at its first `block` line
+as a line the format has not got, which reads as a damaged file. As it
+is, it refuses the first line: `this is a drawing in format 2, written
+by a later minicad`. And since a drawing without blocks is still version
+1, the older program goes on opening everything it can hold, whichever
+of the two wrote it. `open` reads both versions and holds a file to the
+one it names: a `block` or a `part` line in a file whose first line says
+1 is refused as belonging to format 2, and so is an `insert`, where taking it would make
+`minicad drawing 1` mean two things. A version 2 file with no block in
+it is read (nothing writes one), and saved again it is version 1. The
+next version is for the next thing an older minicad could not hold, and
+the rule is the same: a file names the lowest version that has
+everything in it.
 
 ```
 STYLE    style ID arrow A text H gap G decimals D mm|inch decimal|fractional
@@ -1948,7 +1980,21 @@ ENTITY   line X,Y X,Y
          text left|centre|right X,Y HEIGHT ANGLE "LINE" ...
          hatch solid|lines ANGLE SPACING X,Y loop VERTEX ... loop VERTEX ...
          leader X,Y X,Y ... STYLE "NOTE"
+         insert "NAME" X,Y  or  insert "NAME" X,Y turned ANGLE
 ```
+
+`insert` is an inserted block: the name of a block the file has, spelled
+as its `block` line spells it, and the point it is put at. One that is
+turned has `turned` and its angle after the point, the number as it was
+given; one that is not has nothing there, so `turned` with an angle of
+0 or of whole turns is refused, and a drawing has one way to be written.
+The angle is a word with a name and not a third number so that a scale
+can come after it later without the two being told apart by their
+place. It stands only under an `object` line: a part of a block is no
+insert, and nothing is kept beside another object as one. Version 2 has
+not left this working copy, so the angle is part of it and not a
+version 3; a file with no turned insert in it is the file it was before
+there were angles.
 
 Each entity has what `Entity` has, in the order it has it: an arc its
 centre, radius, two angles and two ends; a dimension its two points and
@@ -2035,10 +2081,14 @@ opened and saved again at once is the same file, and one opened and
 worked on goes on as the one that was saved would have.
 
 *What is refused.* First, anything that is not the format: a first line
-that is not `minicad drawing 1` (with a number above 1, the file is said
-to be of a later minicad); a line that begins with no keyword of the
+that is not `minicad drawing 1` or `minicad drawing 2` (with a number
+above 2, the file is said to be of a later minicad); a `block`, a
+`part` or an `insert` line in a file of version 1; an `insert` of a
+block the file has not got, or where a part or a kept copy should be, or `turned` by nothing or by no number; a line that begins with no keyword of the
 format, or comes where it cannot (a `layer` among the objects, a `tie`
-before any object, an object with no entity or with two); a word that
+before any object, a `part` before any block, a `block` among the
+objects, a `layer` among the blocks, an object with no entity or with
+two); a word that
 is not what its place asks for, a word missing or one left over; a text
 with no closing quote; a second `ltscale`, `settled`, `bound` or `grip`;
 anything after `end`. A file with no `end` line, or with another number
@@ -2059,7 +2109,10 @@ of 0 or less; a polyline or an outline of a hatch with fewer than two
 corners; a hatch with no outline or a spacing of 0 or less; a text with
 no line, an empty line or a character the font has not got; a leader
 with fewer than two points or more than three; a style with a size it
-cannot have. The kept copies are held to the same rules as the objects.
+cannot have; a block with a name it could not have (`block::name_fault`)
+or the name of another, a block with no part, a part on a layer that is
+not in the file. The kept copies and the parts of blocks are held to the
+same rules as the objects.
 
 What is not looked into is whether the drawing makes sense beyond that:
 a tie to an object that is not there, an arc whose ends are not on its
@@ -2162,7 +2215,8 @@ stays ASCII and no text can switch underlining on by accident (`%%u`).
 *What is not.* Dimensions, hatches and leaders: they are left out
 whole. Lineweights and the line type scale
 of a single object, which this kind of DXF has no place for. The current
-layer. A colour is one of 255 numbers: a colour that has a name here is
+layer. The blocks: nothing in the drawing stands for one yet, and the
+file has no `BLOCKS` section. A colour is one of 255 numbers: a colour that has a name here is
 written as the colour of that name there (red is 1, though red there is
 255,0,0 and here 255,80,80; orange is 30 and gray 8), and any other as
 the nearest of the 255 by red, green and blue, the lower number of two
@@ -2171,8 +2225,9 @@ does, so dashes begin and end differently. `save` says each of these
 when it happens, in a second line after `Saved NAME.dxf as DXF (30 of 31
 objects)`: how many objects of which kinds are not in the file, that
 lineweights are not, how many objects have a scale of their own, how
-many texts of several lines are a text for each line there, and how many
-colours are only the nearest. Nothing is dropped without a word.
+many texts of several lines are a text for each line there, how many
+colours are only the nearest, and how many blocks the drawing has.
+Nothing is dropped without a word.
 
 *How it is known to be right, and what is not known.* It has not been
 opened in LibreCAD, AutoCAD or anything else: there is nothing here to
@@ -2243,6 +2298,204 @@ that memory is least to be leant on:
   half with white) and the six grays at the end are as remembered. The
   programs differ by a shade in the dark and gray ones themselves. This
   touches only which number is nearest to a colour that has no name.
+
+**Blocks.** `block` keeps a copy of what is selected under a name, with
+a base point (`block.rs`, `Drawing::add_block`, `commands/blocks.rs`),
+and `insert` puts a block into the drawing at a point. The blocks are
+kept in `Drawing` beside the layers and the styles and saved with them.
+
+*The command.* `block` acts on the selection, as `copy` does, and asks
+for it first, with the prompts and the mouse of `select`, when there is
+none. Then it asks for the name and then for the base point: `block BOLT
+cen 50,30` with something selected is the whole of it. The base point is
+a point of the drawing like the base point of a move: snap words, object
+snaps under the mouse and the grid apply, a typed point is taken as
+typed, and `@` is measured from it afterwards. The objects stay in the
+drawing as they are and stay selected, so the next command can go on
+with them. The report says what the block holds and how many blocks the
+drawing has, which until there is a list of them is the only place they
+show, with the reports of `save` and `open` (`4 objects and 2 blocks`).
+
+*The name* is one word of letters, digits, `-`, `_` and `.`, as a layer's
+is, of at most 31 characters, the longest a name can be in the kind of
+DXF `save` writes; two names that differ only by their capitals are one
+name. On the line of `block` the word after it is the name whatever
+else it could be (`block line 0,0` makes a block called `line`); typed
+by itself where the name is asked for, a word that names a command is
+that command, as where a file name is asked for, so that after a refusal
+`block BOLT 0,0` can be typed again in full. A name that a block has
+already is refused: there is no way yet to make a block again, to rename
+one or to delete one, and replacing it unasked would lose it.
+
+*What a block is.* Its parts are the selected objects as they stood at
+the word that gave the base point, in the order they are in the drawing,
+each with its layer and with the colour, lineweight, line type and line
+type scale it has of its own. They are copies: moving, changing or
+deleting the objects afterwards does nothing to the block. Nothing is
+moved to put the base point on the origin. The parts keep the
+coordinates they were drawn with and the block keeps its base point,
+because taking the base point away from every coordinate would round
+each of them once, and adding the point of insertion would round them
+again; kept as drawn, a part can be taken from the base point to that
+point the way `move` takes an object (`select::moved_point`), with the
+base point landing on it to the last bit.
+
+*What it does not keep.* A dimension, a hatch or a leader in the
+drawing follows what it is attached to, by the numbers objects keep. A
+part has no number, and its copy in a block is attached to nothing: it
+is as it stood when the block was made, and the report says how many
+parts that is true of. What it was attached to is not written down in
+the block. An inserted block draws such a part as it stands in the
+block, moved with the rest: a dimension among the parts reads what it
+read, since its two points go the same way. To attach it again to the
+other parts, its points could be looked up among them as `dim` looks
+them up (`Drawing::tie_at`); the boundary of a hatch and the shape of a
+leader would have to be found again, or kept in the block after all.
+
+*Layers and styles.* A part is on a layer by its place in the list, as
+an object is, and a dimension or a leader among the parts carries the
+settings of its style. So the parts are kept in step with both: when a
+layer is deleted the places of the layers after it change for the parts
+as for the objects (`Drawing::remove_layer`); a style that is changed is
+given to the dimensions in blocks as to those in the drawing
+(`Drawing::set_style`); and what a refused line of `layer`, `properties`
+or `dimstyle` puts back includes the layer and the style of every part
+(`Filing`). A layer that a part is on, and a style that a part is drawn
+in, cannot be deleted, also when nothing in the drawing uses them:
+`layer delete NAME OTHER` puts the objects of NAME on OTHER, but the
+parts of a block are not in the drawing to be put anywhere, and to
+change a block behind its name is what there is no command for yet. The
+refusal names the blocks and counts their objects. Parts are not counted
+among the objects of a layer by `layer list` or the panel.
+
+*A block in the drawing.* `insert NAME POINT` adds one object,
+`Entity::Insert { block, at }`: the block and the point its base point
+is put on. It is a reference and not a copy of the parts, because that
+is what a block is for (one definition, drawn in many places, in a file
+that says so) and what a scale and an angle can be added to later
+without changing what is stored for the parts. The parts are worked out
+where they are wanted: `Block::placed(at, angle)` gives each part moved by
+`select::moved` from the base point to `at`, so a point `p` of the block
+lies at `at + (p - base)`, rounded once, the base point lies on `at`
+itself, and a coordinate for which `at` and the base point agree is
+copied. Taking the difference `at - base` first and adding it to every
+point would round twice and can miss the point by a bit; the test that
+puts a block on 205 points shows it does.
+
+*A block put in turned.* `insert NAME POINT ANGLE` keeps the angle in the
+insert, `Entity::Insert { block, at, angle }`, and `Block::placed` then
+turns the parts it has moved about `at` with `array::turned`, the very
+function `rotate` calls. That is the whole of it, and it is chosen for
+what it promises: a block put in at an angle and exploded is, to the
+last bit of every number, the block put in as it is, exploded, and
+rotated about its point by that angle. A test holds it to that for the
+63 drawings of `tests/format-1`, each kept whole as a block, at twelve
+angles and four pairs of base point and point: 10,272 parts of all ten
+kinds. What comes with `rotate` comes with it: a quarter turn swaps
+the two distances of a point from the centre and a half turn changes
+their signs, with no sine or cosine rounded; a text reads turned, a
+level dimension measures upright after a quarter turn and along its
+points after any other, the lines of a hatch run turned, the note of a
+leader stays level. The base point is the centre of the turn, so it
+stays on `at`.
+
+The other way to do it was to turn each point's distance from the base
+point and add that to `at` in one working, rounded once. It gives
+cleaner numbers where `move` has rounded: put on 100.1,0.3, a point 0.1
+to the right of the base point is kept at 100.19999999999999 (the
+nearest number to the sum of the two numbers stored, which is not the
+nearest to 100.2), and turned half round about 100.1 that is
+100.00000000000001, where the one working gives 100. It was not taken
+because the turned block would then not be what `rotate` makes of the
+unturned one whenever the move rounds, which with corners such as
+6.928203230275509 is often, and "as `rotate` does" would have needed a
+footnote. An unturned insert has the same numbers either way, and where
+the point and the base point are round numbers so has a turned one. If
+the cleaner numbers are wanted, the change is in `Block::placed` alone,
+and it should then be made for the unturned insert too.
+
+The angle is kept as the number given and not brought into 0 to 360:
+-30.1 and 329.9 are the same turn, but 360 − 30.1 is not a number that
+is stored exactly, and the turn worked out from its neighbour can differ
+in a last bit from what `rotate -30.1` gives. Any number of whole turns
+is kept as 0 (`block::turn`), which is how an insert that is not turned
+is told: it is then moved and nothing more, and written without an
+angle.
+
+*What `insert` asks.* The name, the point, the angle; the angle is a
+number, or a point that way from the point of the block, and Enter for
+0. A typed line that has the name and the point on it and ends there, or
+goes on with another command, does not ask for the angle
+(`Commands::insert_line_ends`, by `named_here`, which is set by the word
+that names the block and cleared when its line has been handled):
+`insert BOLT 120,40` was the whole command before there were angles, and
+scripts and habit have it. Where the point is clicked, or typed on a
+line of its own, the command is being answered a thing at a time and
+asks for the angle next. While it does, `anchor` is the point of the
+block, so ortho and the polar guides hold the mouse to their angles and
+a click gives a quarter turn exactly, and the preview is the block
+turned towards the mouse with the line that says which way. `@` goes on
+being measured from the point of the block after a point has given the
+angle. Another command typed where the angle is asked for takes over
+and nothing is put in, as with `rotate` at its angle.
+
+Every other `Entity` has in itself all that is needed to draw it, bound
+it and point at it, and the code that does so is given an entity and
+nothing else. An insert keeps to that by holding the block itself, as an
+`Rc<Block>` shared with the list of blocks in `Drawing`, and not a name
+or a place in that list. The blocks change in two ways only (the place
+of a part's layer when a layer before it is deleted, and the settings of
+a dimension among the parts when its style changes), and a refused line
+puts both back; each of those makes a new copy of the block
+(`Rc::make_mut`), and `Drawing::reblock` then gives every insert the
+block of its name as it now is. So does reading a file, where an insert
+is a name. A block cannot be made again or deleted yet; when it can,
+`reblock` is where its inserts follow.
+
+To the rest of the program an insert is its parts, by recursion:
+`distance_to` is that of the nearest part, `bounds` the box round all of
+them, a crossing box touches it where it touches one, and `list` gives
+each part the lines it would have as an object there. Where the layers
+matter the drawing is asked: `Drawing::shown(index)` is an entity as far
+as it is on the screen, which for an insert means without the parts
+whose own layers are off or frozen, and nothing at all when its own
+layer is, or every part's. Picking, boxes and snaps go by that
+(`Drawing::shapes` is what a snap may find a point of, the shapes among
+the parts of inserts included), and so does the picture.
+`Drawing::part_look` says how a part is drawn: what the insert has of
+its own, then what the part has, then what the part's layer has, with
+the two line type scales multiplied. An insert with nothing of its own,
+which is how `insert` makes it, is therefore drawn exactly as the
+objects the block was made of, and a test compares the two pictures
+pixel for pixel. The layer of the insert decides whether it is seen at
+all and whether it can be selected; its colour is not used. This is
+simpler than the rule of other programs, where parts on layer `0` take
+the layer of the insert, and it can be changed in `part_look` alone.
+
+An insert `annotates`, as a dimension or a text does: it is not a shape
+that is cut, carried on, offset, rounded or joined, no hatch takes it
+for a boundary and no leader is tied to it. `dim` pointed at one is
+refused, and a dimension given points on its parts is attached to
+nothing, since what a dimension is attached to is an object and a point
+of it by name. It moves by its point (`select::moved`), and a stretch
+takes it when that point is in the box. It has no size, and its angle
+is given when it is put in and not changed afterwards, so `rotate`,
+`scale` and an array that turns its copies still refuse a selection
+that has one; `array::placed` moves its point and leaves its angle,
+which is what an array in rows and one that carries its copies needs.
+`rotate` of an insert would be its point turned and the angle added to;
+it is left for when that is asked for, since the sum of two angles is
+one more place where a number is rounded. `block` refuses a selection with an insert in it: a block made of
+inserts would have to be kept in step with the blocks under it, and
+that waits until blocks can be made again. `explode` makes objects of
+the parts, the first in the place of the insert and the rest at the end
+of the drawing, each on its part's layer and with the look `part_look`
+gave it.
+
+A command that cannot start with what is selected (`rotate` with an
+insert) says so and sets `Commands::balked`, and `submit` then drops the
+rest of the typed line as it does after any word that is refused; before
+this the words after such a command were taken for commands themselves.
 
 **Picking.** A click picks the entity whose outline is nearest among those
 that are seen, if that is
@@ -2688,8 +2941,55 @@ the pixel, with their panels, and seen whole in the area the panels
 leave; both commands through their prompts, the names they make and
 refuse, a save and an open on one line, the words after an open acting
 on the opened drawing, the drawing, the selection and the view untouched
-by every refusal, and the rest of a refused line dropped. Seventy-five
-tests are in `tests/window.rs`, and seventy of them open the real window under
+by every refusal, and the rest of a refused line dropped. For blocks:
+a block made of a selection typed on one line and asked for a thing at
+a time, with the objects chosen first when there are none; its parts
+compared with the objects, layer and properties and all, and the
+objects, the selection and the file but for its block lines as they
+were; a base point by a click near a centre, by a snap word and typed
+with every digit; the blocks unchanged by a move, a stretch and the
+deleting of everything; every refusal of a name, with the question left
+standing and the rest of the line dropped; a layer and a style that a
+block uses refused to `layer delete` and `dimstyle delete`, with and
+without a layer or a style to take the rest; a layer deleted before a
+part's, a rename and a changed style reaching the parts, and a refused
+line putting all of it back; the blocks of a file line for line, the
+refusals of block lines each by its line and sentence, a file with
+blocks cut after each of its bytes, and blocks of anything at all among
+the 400 drawings put together at random; the first line of a file, 1
+before a drawing's first block and 2 after it with nothing else in the
+file changed, a block refused in a file that says 1, and the 63 files of
+`tests/format-1`, which the minicad from before the blocks wrote at the
+end of each of its examples, each read and written again byte for byte; `examples/block.cmd` at three
+zooms with the same file, and `examples/block-refused.cmd` after it.
+For `insert`: the command on one line and asked a thing at a time, with a
+click that snaps and the block shown at the mouse; a block put on 205
+points, awkward ones and random ones, with its base point on each to the
+bit and every other point the point plus its distance from the base
+point; the refusals of a name; an insert selected, boxed, moved, copied,
+arrayed, stretched and deleted as one object; ten things refused of one,
+each by its sentence with the file unchanged; `explode` with the layers
+and the look of the parts; parts hidden with their layers, for a click,
+a box and a snap, and an insert following a deleted layer, a changed
+style and a refused line; the picture of an insert against the picture of
+the same objects copied there, pixel for pixel, unselected, selected and
+with a layer off; its line in the file, twenty-two refusals of it, and
+inserts among the 400 drawings put together at random, half of them
+turned;
+`examples/insert.cmd` at three zooms and `examples/insert-refused.cmd`.
+For the angle: the three things asked for one at a time, with Enter, a
+number, a click and a typed point for the angle, the block shown turned
+towards the mouse, and Escape and another command putting nothing in; a
+line that stops at the point, or goes on with a command, an angle, a
+point or a snap word; whole turns kept as none; the corners of a plate
+after a quarter, a half and three quarters of a turn, to the bit; the 63
+drawings of `tests/format-1` as blocks, turned and exploded against
+exploded and rotated; a turned insert listed, pointed at, boxed, snapped
+to, moved, copied, arrayed, stretched, saved, opened and exploded; and
+its picture against that of the same objects copied and rotated, pixel
+for pixel at five angles.
+Seventy-nine
+tests are in `tests/window.rs`, and seventy-four of them open the real window under
 `xvfb-run`: the example
 scripts end to end (for `examples/list.cmd`, every line it prints, and that
 the picture changes only where the slot is marked; `examples/snaps.cmd` at
@@ -2919,7 +3219,7 @@ snaps a click onto the corner of a rectangle, types a length with the mouse
 on a polar guide, lists a circle by a click and scrolls the history with
 PageUp and the wheel; the snapshot is compared with the X server's copy of
 the window, and the screen is checked for the rubber band, the snap marker,
-the polar guide, the marked circle and the scrolled history. Those seventy need
+the polar guide, the marked circle and the scrolled history. Those seventy-four need
 `xvfb-run`, `xdotool`, `xwd` and ImageMagick.
 
 ## Known limits
@@ -3096,6 +3396,31 @@ the polar guide, the marked circle and the scrolled history. Those seventy need
   there, only by `layer`. A layer is renamed there by a click on Rename
   and on its row, but the new name is typed at the command line; there is
   no box to type in beside the row.
+- A block can be made and inserted, and no more: no command lists the
+  blocks, or makes one again, renames it or deletes it. Until one of the
+  last three is there, a layer that a block has a part on and a
+  dimension style that a part is drawn in cannot be deleted. The blocks
+  of a drawing show in the reports of `block` and `insert` (which names
+  them when asked for one that is not there) and in the counts `save`
+  and `open` give, and nowhere in the window. A part that was a
+  dimension, a hatch or a leader is attached to nothing. Blocks and
+  inserted blocks are not in a DXF; its report counts them, so a
+  drawing with inserts loses what they show.
+- An inserted block has a point and an angle and no size: it is not
+  scaled, and `rotate` and an array that turns its copies do not turn
+  one that is in the drawing; it is turned by the angle `insert` is
+  given, or exploded first. Put on a point where `move` rounds, a turned
+  block carries that rounding round with it, as `rotate` would. A typed
+  point by itself is followed by the angle, so a script that gives
+  `insert` its name and its point on lines of their own needs an angle
+  or `!enter` after them. Nothing is attached to its parts: a
+  dimension on two of their corners does not follow when the insert
+  moves, a hatch does not take them for a boundary, and a leader is not
+  tied to them. A block cannot have an inserted block among its parts.
+  Its parts are worked out again each time it is drawn or pointed at;
+  what that costs with thousands of inserts of a large block has not
+  been measured. `list` does not say which layer a part
+  is on, and `insert` does not offer the last block again.
 - `save` and `open` want a name every time: the program does not know
   which file a drawing came from or went to, so `save` alone does not
   save it again, the window does not show its name, and no file can be
@@ -3259,6 +3584,9 @@ other arrowheads, one that points at nothing), then DXF and printing. Files
 have been taken up ahead of that order: `save` and `open` write and read
 minicad's own format, and `save NAME.dxf` writes the shapes and layers as a
 DXF, now with text. Next for DXF: the chart tried in LibreCAD and AutoCAD,
-then dimensions in it. Entities stay a plain enum in `drawing.rs`; undo will replace
+then dimensions in it. Blocks and measuring have been taken up next:
+`block` keeps a selection under a name with a base point, and `insert`
+puts a block into the drawing at a point and at an angle; a scale for
+it, `rotate` of one that is in the drawing, and measuring, come after. Entities stay a plain enum in `drawing.rs`; undo will replace
 the bookkeeping each command does for itself, and has to restore
 the selection along with the drawing.

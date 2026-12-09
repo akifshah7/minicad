@@ -1,0 +1,72 @@
+minicad drawing 1
+ltscale 1
+layer "0" color #f0f0f0 weight 0.25 type continuous on thawed unlocked
+layer "DIMS" color #4cd964 weight 0.18 type continuous on thawed unlocked
+layer "TEXT" color #ffe04a weight 0.18 type continuous on thawed unlocked
+layer "HATCH" color #6f8fa8 weight 0.13 type continuous on thawed unlocked
+current layer 0
+dimstyle "Standard" style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+current dimstyle 0
+next dimstyle 1
+next object 14
+followed 14
+object 0 layer 0
+  polyline closed -6,-6 56,-6,0.41421356237309503 60,-2 60,2,0.41421356237309503 56,6 -6,6
+object 1 layer 0
+  circle 46,0 4
+object 2 layer 0
+  circle 0,0 2
+object 3 layer 0
+  polyline closed 0,-8.48528137423857 50.91168824543142,42.42640687119285 42.42640687119285,50.91168824543142 -8.48528137423857,0
+object 7 layer 0
+  polyline closed 22.627416997969522,19.79898987322333 39.59797974644666,36.76955262170047,1 36.76955262170047,39.59797974644666 19.79898987322333,22.627416997969522,1
+object 8 layer 2
+  text centre 27.577164466275352,31.81980515339464 2.4 45 "SLOT 4 WIDE"
+object 9 layer 1
+  radial radius 56,-2 4.000000000000001 70,-14 sweep 270 0 style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+  tie 0 0 side 1 of 6
+  settled same
+object 10 layer 1
+  radial diameter 46,0 4 38,-18 whole style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+  tie 0 1 round
+  settled same
+object 11 layer 1
+  angular 56,6 -6,6 0,-8.48528137423857 50.91168824543142,42.42640687119285 back ahead 42.20166734957718,17.480502970952692 style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+  tie 0 0 corner 4 of 6
+  tie 1 0 corner 5 of 6
+  tie 2 3 corner 0 of 4
+  tie 3 3 corner 1 of 4
+  settled same
+object 12 layer 3
+  hatch solid 0,0 loop -2.4852813742385687,-6 2.4852813742385695,-6 14.485281374238575,6 -2.4852813742385678,6 -6,2.4852813742385624 -6,-2.4852813742385678 loop -2,0,-1 2,0,-1
+  settled same
+  bound 1,3.5 shut
+  piece 0 0 forward
+  piece 0 4 forward
+  piece 0 5 forward
+  piece 2 0 backward
+  piece 3 0 forward
+  piece 3 2 forward
+  piece 3 3 forward
+  outside 0 forward
+  outside 3 forward
+  was 0 polyline closed -6,-6 56,-6,0.41421356237309503 60,-2 60,2,0.41421356237309503 56,6 -6,6
+  was 2 circle 0,0 2
+  was 3 polyline closed 0,-8.48528137423857 50.91168824543142,42.42640687119285 42.42640687119285,50.91168824543142 -8.48528137423857,0
+object 13 layer 3
+  hatch lines 135 2 0,0 loop 2.4852813742385695,-6 56,-6,0.41421356237309503 60,-2 60,2,0.41421356237309503 56,6 14.485281374238575,6,-0 loop 42,0,-1 50,0,-1
+  settled same
+  bound 30,3 shut
+  piece 0 0 forward
+  piece 0 1 forward
+  piece 0 2 forward
+  piece 0 3 forward
+  piece 0 4 forward
+  piece 1 0 backward
+  piece 3 0 backward
+  outside 0 forward
+  outside 3 backward
+  was 0 polyline closed -6,-6 56,-6,0.41421356237309503 60,-2 60,2,0.41421356237309503 56,6 -6,6
+  was 1 circle 46,0 4
+  was 3 polyline closed 0,-8.48528137423857 50.91168824543142,42.42640687119285 42.42640687119285,50.91168824543142 -8.48528137423857,0
+end 11

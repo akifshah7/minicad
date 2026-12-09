@@ -146,6 +146,10 @@ fn placed(entity: &Entity, at: impl Fn(Point) -> Point, by: f64) -> Entity {
         },
         // A leader turns point by point; its note stays level.
         Entity::Leader { points, text, style } => Entity::Leader { points: points.iter().map(|p| at(*p)).collect(), text: text.clone(), style: *style },
+        // An inserted block goes where its point goes, turned as it was
+        // put in and no further. `rotate`, `scale` and an array that
+        // turns its copies refuse one.
+        Entity::Insert { block, at: point, angle } => Entity::Insert { block: block.clone(), at: at(*point), angle: *angle },
     }
 }
 

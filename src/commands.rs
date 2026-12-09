@@ -59,6 +59,9 @@
 //! and a note (`leader.rs`, `commands/leaders.rs`). The arrow is tied to
 //! the shape, and the leader goes along with it in the same way.
 //!
+//! `block` keeps a copy of the selection under a name, with a base point
+//! (`block.rs`, `commands/blocks.rs`).
+//!
 //! Every object is on a layer. New shapes land on the current one; what an
 //! edit makes goes on the layer of what it was made from. An object on a
 //! layer that is off or frozen cannot be pointed at, and one on a locked
@@ -67,6 +70,7 @@
 //! `layer` command).
 
 use crate::array;
+use crate::block::Block;
 use crate::coords::{number, parse_point};
 use crate::corner::{self, Cut};
 use crate::dimension::{self, Measure};
@@ -91,7 +95,9 @@ use crate::text::Justify;
 use crate::track::{self, Aim, By, Step};
 use crate::trim;
 use crate::view::View;
+use std::rc::Rc;
 
+mod blocks;
 mod dims;
 mod dimstyles;
 mod hatches;
@@ -169,6 +175,10 @@ enum Cmd {
     Join,
     Explode,
     Array,
+    /// Keeps a copy of the selection under a name, as a block.
+    Block,
+    /// Puts a block into the drawing at a point.
+    Insert,
     Layer,
     DimStyle,
     Properties,
@@ -263,6 +273,10 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("xp", Cmd::Explode),
     ("array", Cmd::Array),
     ("ar", Cmd::Array),
+    ("block", Cmd::Block),
+    ("b", Cmd::Block),
+    ("insert", Cmd::Insert),
+    ("i", Cmd::Insert),
     ("layer", Cmd::Layer),
     ("la", Cmd::Layer),
     ("dimstyle", Cmd::DimStyle),
@@ -321,6 +335,8 @@ enum Edit {
     Explode,
     /// Copies of the selection in rows and columns, or round a centre.
     Array,
+    /// A copy of the selection kept under a name, as a block.
+    Block,
     /// The layer of the selection, or a colour, a width or a line type of
     /// its own.
     Properties,
@@ -463,6 +479,13 @@ enum Active {
     Break { picked: Option<usize>, round: bool, first: Option<Point>, done: Vec<Fitted> },
     /// Array: copies of the selection, once enough has been said.
     Array(Arrayed),
+    /// Block: the name the selection is to be kept under, then its base
+    /// point.
+    Block { name: Option<String> },
+    /// Insert: the block to put into the drawing, then the point its
+    /// base point goes on, then the angle it is turned by about that
+    /// point.
+    Insert { block: Option<Rc<Block>>, at: Option<Point> },
     /// Layer: one option, and what it needs.
     Layer(layers::Ask),
     Style(dimstyles::Ask),
@@ -562,9 +585,17 @@ pub struct Commands {
     /// More words of the typed line follow the one being handled. A
     /// setting says how it stands only when it is left asking.
     more_words: bool,
+    /// The command just started could not go on with what is selected
+    /// and has said so: the rest of the typed line is dropped, as after
+    /// any word that is refused.
+    balked: bool,
     /// The word of the typed line after the one being handled, if there
     /// is one.
     next_word: Option<String>,
+    /// `insert` was given the name of its block by a word of the typed
+    /// line being handled. A point that ends such a line puts the block
+    /// in as it is: the line has said all it means to.
+    named_here: bool,
     /// The word being handled is the first of its typed line. A word
     /// further along answers what the words before it asked: after
     /// `layer delete`, `HATCH` is the name of a layer, not the command.
@@ -681,7 +712,7 @@ fn dxf_losses(report: &dxf::Report) -> Option<String> {
             Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
             _ => kinds.concat(),
         };
-        parts.push(format!("{list} (dimensions, hatches and leaders are not written yet)"));
+        parts.push(format!("{list} (dimensions, hatches, leaders and inserted blocks are not written yet)"));
     }
     if report.weights {
         parts.push("lineweights".to_string());
@@ -689,6 +720,11 @@ fn dxf_losses(report: &dxf::Report) -> Option<String> {
     if report.scales > 0 {
         let whose = if report.scales == 1 { "has of its own" } else { "have of their own" };
         parts.push(format!("the line type scale {} {whose}", objects(report.scales)));
+    }
+    match report.blocks {
+        0 => {}
+        1 => parts.push("the 1 block".to_string()),
+        blocks => parts.push(format!("the {blocks} blocks")),
     }
     let mut said = Vec::new();
     if !parts.is_empty() {
@@ -820,6 +856,17 @@ fn objects(n: usize) -> String {
     if n == 1 { "1 object".to_string() } else { format!("{n} objects") }
 }
 
+/// What a file of `drawing` holds: `5 objects`, and `5 objects and 2
+/// blocks` when it has blocks.
+fn holding(drawing: &Drawing) -> String {
+    let all = objects(drawing.entities.len());
+    match drawing.blocks().len() {
+        0 => all,
+        1 => format!("{all} and 1 block"),
+        blocks => format!("{all} and {blocks} blocks"),
+    }
+}
+
 impl Commands {
     pub fn new() -> Commands {
         Commands {
@@ -841,7 +888,9 @@ impl Commands {
             pointer: None,
             resume: None,
             more_words: false,
+            balked: false,
             next_word: None,
+            named_here: false,
             line_start: true,
             layer_panel: None,
             style_panel: None,
@@ -922,6 +971,8 @@ impl Commands {
                 (Some(Edit::Explode), true) => "explode - remove objects: click, drag, or type w, c, all, last, a (Enter explodes):",
                 (Some(Edit::Array), false) => "array - select objects: click, drag, or type w, c, all, last, r (Enter when done):",
                 (Some(Edit::Array), true) => "array - remove objects: click, drag, or type w, c, all, last, a (Enter when done):",
+                (Some(Edit::Block), false) => "block - select objects: click, drag, or type w, c, all, last, r (Enter when done):",
+                (Some(Edit::Block), true) => "block - remove objects: click, drag, or type w, c, all, last, a (Enter when done):",
                 (Some(Edit::Properties), false) => "properties - select objects: click, drag, or type w, c, all, last, r (Enter when done):",
                 (Some(Edit::Properties), true) => "properties - remove objects: click, drag, or type w, c, all, last, a (Enter when done):",
             },
@@ -1015,6 +1066,8 @@ impl Commands {
             Active::Array(Arrayed::Round { loose: true, .. }) => {
                 "array - point of the objects that is carried round (Enter for the middle of them):"
             }
+            Active::Block { name } => Commands::block_prompt(name.is_some()),
+            Active::Insert { block, at } => Commands::insert_prompt(block.is_some(), at.is_some()),
             Active::Layer(ask) => self.layer_prompt(*ask),
             Active::Style(ask) => self.style_prompt(*ask),
             Active::Props(ask) => self.props_prompt(*ask),
@@ -1057,6 +1110,7 @@ impl Commands {
             Active::DimAngle { by_points: true, points, .. } if points.len() < 3 => points.last().copied(),
             Active::DimAngle { .. } => None,
             Active::Text(ask) => Commands::text_anchor(*ask),
+            Active::Insert { at, .. } => *at,
             Active::Leader { points, note: false, .. } => points.last().copied(),
             Active::Idle
             | Active::Leader { .. }
@@ -1068,6 +1122,7 @@ impl Commands {
             | Active::Corner { .. }
             | Active::Break { .. }
             | Active::Array(_)
+            | Active::Block { .. }
             | Active::Layer(_)
             | Active::Style(_)
             | Active::Props(_)
@@ -1096,7 +1151,8 @@ impl Commands {
     /// base point and a point that gives its angle, `scale` for its base
     /// point. `text` does for the point it is written from and for a point
     /// that gives its height or its angle, `leader` for its arrow point
-    /// and the points after it.
+    /// and the points after it, `block` for its base point, `insert` for
+    /// the point the block is put at and a point that gives its angle.
     fn takes_snaps(&self) -> bool {
         matches!(
             self.active,
@@ -1120,6 +1176,7 @@ impl Commands {
             || matches!(&self.active, Active::DimAngle { by_points: true, points, .. } if points.len() < 3)
             || matches!(self.active, Active::Text(ask) if Commands::text_takes_point(ask))
             || matches!(self.active, Active::Leader { note: false, .. })
+            || matches!(self.active, Active::Block { name: Some(_) } | Active::Insert { block: Some(_), .. })
     }
 
     /// The snap a click with the mouse at `cursor` would use: the point it
@@ -1457,6 +1514,10 @@ impl Commands {
                 Active::Shift { copy: edit == Edit::Copy, base: None }
             }
             Edit::Rotate | Edit::Scale => {
+                if self.has_inserts(if edit == Edit::Rotate { "rotated" } else { "scaled" }, "Leave inserted blocks out of the selection, or explode them first.", drawing) {
+                    self.balked = true;
+                    return Active::Idle;
+                }
                 self.info(format!("{} selected.", objects(self.selection.len())));
                 if edit == Edit::Rotate { Active::Turn { base: None } } else { Active::Resize { base: None } }
             }
@@ -1479,6 +1540,14 @@ impl Commands {
             Edit::Array => {
                 self.info(format!("{} selected.", objects(self.selection.len())));
                 Active::Array(Arrayed::Kind)
+            }
+            Edit::Block => {
+                if self.has_inserts("made part of a block", "Leave inserted blocks out of the selection, or explode them first.", drawing) {
+                    self.balked = true;
+                    return Active::Idle;
+                }
+                self.info(format!("{} selected.", objects(self.selection.len())));
+                Active::Block { name: None }
             }
             Edit::Properties => self.props_start(drawing),
         }
@@ -1709,16 +1778,22 @@ impl Commands {
         self.info(format!("{who} joined into {what}: it is object {} of {}.", first + 1, drawing.entities.len()));
     }
 
-    /// Takes each polyline of the selection apart into its sides and says
-    /// which objects they are. The first side takes the place of the
-    /// polyline and the others go to the end of the drawing, so that every
-    /// other object keeps its place; the sides are what is selected.
+    /// Takes each polyline of the selection apart into its sides, and each
+    /// inserted block into its parts, and says which objects they are.
+    /// The first side takes the place of the polyline and the others go to
+    /// the end of the drawing, so that every other object keeps its
+    /// place; the sides are what is selected. So with the parts of a block.
     fn explode_selected(&mut self, drawing: &mut Drawing) {
         self.tidy(drawing);
         let places = std::mem::take(&mut self.selection);
         let (mut chosen, mut whole, mut reports) = (Vec::new(), Vec::new(), Vec::new());
         for &place in &places {
             chosen.push(place);
+            if let Some((report, made)) = self.insert_exploded(place, drawing) {
+                reports.push(report);
+                chosen.extend(made);
+                continue;
+            }
             let Some(sides) = join::explode(&drawing.entities[place]) else {
                 whole.push(place);
                 continue;
@@ -1760,8 +1835,8 @@ impl Commands {
         let kind_of = |place: usize| select::kind(&drawing.entities[place]);
         if reports.is_empty() {
             self.error(match whole[..] {
-                [only] => format!("Object {} ({}) is one piece already; explode takes polylines apart. Nothing changed.", only + 1, kind_of(only)),
-                _ => format!("None of the {} selected is a polyline; explode takes polylines apart. Nothing changed.", objects(whole.len())),
+                [only] => format!("Object {} ({}) is one piece already; explode takes polylines and inserted blocks apart. Nothing changed.", only + 1, kind_of(only)),
+                _ => format!("None of the {} selected is a polyline or an inserted block; explode takes those apart. Nothing changed.", objects(whole.len())),
             });
             return;
         }
@@ -2063,6 +2138,9 @@ impl Commands {
     /// are not turned, and that point of them is carried round.
     fn array_round(&mut self, center: Point, count: usize, fill: f64, loose: Option<Point>, drawing: &mut Drawing) -> bool {
         let chosen = self.array_of(drawing);
+        if loose.is_none() && self.has_inserts("turned as it goes round", "Type n to carry the copies round as they stand.", drawing) {
+            return false;
+        }
         let made = match array::round(&chosen, center, count, fill, loose) {
             Ok(made) => made,
             Err(why) => return self.array_refused(why, Some(center), drawing),
@@ -2267,6 +2345,14 @@ impl Commands {
             }
             // The leader with its next point where a click would put it.
             Active::Leader { .. } => self.leader_shown(mouse).into_iter().collect(),
+            // The block with its base point where a click would put it.
+            Active::Insert { block: Some(block), at: None } => vec![Entity::Insert { block: block.clone(), at: mouse, angle: 0.0 }],
+            // The block turned the way a click would turn it, and the
+            // line from its point that says which way that is.
+            Active::Insert { block: Some(block), at: Some(at) } if *at != mouse => {
+                vec![Entity::Insert { block: block.clone(), at: *at, angle: at.angle_to(mouse) }, line(*at, mouse)]
+            }
+            Active::Insert { block: Some(block), at: Some(at) } => vec![Entity::Insert { block: block.clone(), at: *at, angle: 0.0 }],
             Active::DimRound { across, curve: Some((_, curve)) } if curve.center != mouse => {
                 vec![Entity::Radial { center: curve.center, radius: curve.radius, at: mouse, across: *across, sweep: curve.sweep, style }]
             }
@@ -2373,7 +2459,9 @@ impl Commands {
             self.more_words = i + 1 < words.len();
             self.next_word = words.get(i + 1).cloned();
             self.line_start = i == 0;
-            let taken = self.word(word, drawing, view);
+            // A command that could not start with what is selected has said
+            // so: the words after it on the line were meant for it.
+            let taken = self.word(word, drawing, view) && !std::mem::take(&mut self.balked);
             // Whatever the word did to the drawing, the dimensions follow.
             // A drawing just opened is left as its file has it: what was
             // waiting to be brought up to date when it was saved waits for
@@ -2420,6 +2508,7 @@ impl Commands {
         }
         self.more_words = false;
         self.next_word = None;
+        self.named_here = false;
         self.kept = None;
         std::mem::take(&mut self.effects)
     }
@@ -2499,6 +2588,8 @@ impl Commands {
                 | Active::Offset { how: None, .. }
                 | Active::Corner { size: Size::Asked { .. }, .. }
                 | Active::Resize { base: Some(_) }
+                | Active::Block { name: None }
+                | Active::Insert { block: None, .. }
         ) && !matches!(self.active, Active::Array(asked) if !asked.wants_point())
             && !matches!(self.active, Active::Text(ask) if ask != texts::Ask::Pick && !Commands::text_takes_point(ask))
             && !matches!(self.active, Active::Hatch { ask: hatches::Ask::Angle | hatches::Ask::Spacing, .. })
@@ -2713,6 +2804,11 @@ impl Commands {
             Active::Break { picked: Some(index), first: Some(first), .. } => {
                 self.break_at(index, first, None, drawing);
             }
+            // No angle: the block is not turned.
+            Active::Insert { block: Some(ref block), at: Some(at) } => {
+                let block = block.clone();
+                self.insert_at(&block, at, 0.0, drawing);
+            }
             // No angle: all the way round. No answer: the copies are
             // turned. No point: the middle of the objects is carried.
             Active::Array(Arrayed::Round { center: Some(center), count: Some(count), fill, loose }) => match (fill, loose) {
@@ -2738,6 +2834,8 @@ impl Commands {
 
     fn start(&mut self, cmd: Cmd, drawing: &mut Drawing) {
         self.once = None;
+        self.balked = false;
+        self.named_here = false;
         self.style_now = drawing.style_now();
         // Another command taking over from osnap ends the choosing.
         if let Active::Osnap { named: true } = self.active {
@@ -2822,6 +2920,8 @@ impl Commands {
             Cmd::Join => self.edit(Edit::Join, drawing),
             Cmd::Explode => self.edit(Edit::Explode, drawing),
             Cmd::Array => self.edit(Edit::Array, drawing),
+            Cmd::Block => self.edit(Edit::Block, drawing),
+            Cmd::Insert => self.insert_start(drawing),
             Cmd::Properties => self.edit(Edit::Properties, drawing),
             Cmd::Break => Active::Break { picked: None, round: false, first: None, done: Vec::new() },
             Cmd::Offset => Active::Offset { how: None, picked: None, made: 0 },
@@ -2880,8 +2980,8 @@ impl Commands {
             Cmd::Help => {
                 // Each line fits the default window, and all of them the panel.
                 self.info("line (l) polyline rectangle circle arc text mtext hatch leader dim dra ddi dan See: list zoom pan shot");
-                self.info("textedit move (m) copy (co) rotate (ro) scale stretch delete trim extend offset (o) fillet chamfer break");
-                self.info("join explode array layer dimstyle properties match ltscale lwt osnap snap ortho polar save open quit");
+                self.info("textedit move (m) copy rotate scale stretch delete trim extend offset fillet chamfer break join explode");
+                self.info("array block insert layer dimstyle properties match ltscale lwt osnap snap ortho polar save open quit");
                 self.info("Points: 10,20   @5,0 from the last point   @50<30 length<angle   50 the way the mouse points   or click");
                 self.info("Before a point or click, end mid cen int per tan nea takes that exact point of an object; none, no snap.");
                 self.info("select (sel), click, drag right: inside, left: touched; Shift drops. Enter/right-click ends, Esc cancels");
@@ -2992,6 +3092,12 @@ impl Commands {
                 if let Some(degrees) = number(word) {
                     let base = *base;
                     return self.turn(base, degrees, drawing);
+                }
+            }
+            Active::Insert { block: Some(block), at: Some(at) } => {
+                if let Some(degrees) = number(word) {
+                    let (block, at) = (block.clone(), *at);
+                    return self.insert_at(&block, at, degrees, drawing);
                 }
             }
             Active::Text(ask) => {
@@ -3150,6 +3256,8 @@ impl Commands {
                 let asked = *asked;
                 return self.array_word(asked, word, drawing);
             }
+            Active::Block { name: None } => return self.block_name(word, drawing),
+            Active::Insert { block: None, .. } => return self.insert_name(word, drawing),
             Active::Layer(ask) => {
                 let ask = *ask;
                 return self.layer_word(ask, word, drawing);
@@ -3306,6 +3414,9 @@ impl Commands {
                         "is not an angle. Type a number of degrees such as 30 or -90, or a point in that direction from the base point."
                     }
                     Active::Resize { base: Some(_) } => "is not a scale factor. Type a number more than 0, such as 2 or 0.5.",
+                    Active::Insert { at: Some(_), .. } => {
+                        "is not an angle. Type a number of degrees such as 90 or -45, or a point in that direction from the point the block is put on, or press Enter for 0."
+                    }
                     Active::Text(ask) => Commands::text_complaint(ask),
                     Active::Hatch { ask, .. } => Commands::hatch_complaint(ask),
                     Active::Leader { ref points, .. } => Commands::leader_complaint(points.len()),
@@ -3708,6 +3819,30 @@ impl Commands {
                     true
                 }
             },
+            Active::Block { name } => {
+                let Some(name) = name.clone() else { return false };
+                self.block_make(&name, p, drawing)
+            }
+            Active::Insert { block, at } => {
+                let (Some(block), at) = (block.clone(), *at) else { return false };
+                match at {
+                    // A typed line that stops at the point has no angle
+                    // to give: the block goes in as it is.
+                    None if self.insert_line_ends() => self.insert_at(&block, p, 0.0, drawing),
+                    None => {
+                        self.active = Active::Insert { block: Some(block), at: Some(p) };
+                        true
+                    }
+                    Some(at) => {
+                        if at == p {
+                            return self.refuse("That is the point the block is put on itself, which gives no direction; give another point, or type the angle.");
+                        }
+                        // @ goes on being measured from the point the
+                        // block is on, however its angle was given.
+                        return self.insert_at(&block, at, at.angle_to(p), drawing);
+                    }
+                }
+            }
             Active::Idle
             | Active::Layer(_)
             | Active::Style(_)
@@ -3970,7 +4105,7 @@ impl Commands {
             Ok((replaced, report)) => {
                 let over = if replaced { ", in place of the file that was there" } else { "" };
                 match &report {
-                    None => self.info(format!("Saved {path} ({}){over}", objects(all))),
+                    None => self.info(format!("Saved {path} ({}){over}", holding(drawing))),
                     Some(report) if report.written == all => self.info(format!("Saved {path} as DXF ({}){over}", objects(all))),
                     Some(report) => self.info(format!("Saved {path} as DXF ({} of {}){over}", report.written, objects(all))),
                 }
@@ -4014,7 +4149,7 @@ impl Commands {
         self.fitted = Some((view.center, view.scale));
         self.opened = true;
         let over = if had > 0 { format!(", in place of the {} that {} drawn", objects(had), if had == 1 { "was" } else { "were" }) } else { String::new() };
-        self.info(format!("Opened {path} ({}){over}", objects(drawing.entities.len())));
+        self.info(format!("Opened {path} ({}){over}", holding(drawing)));
         true
     }
 
@@ -4627,7 +4762,7 @@ mod tests {
             said[said.len() - 2..],
             [
                 format!("Saved {dir}/plate.dxf as DXF (4 of 5 objects), in place of the file that was there"),
-                "Not in the DXF: 1 dimension (dimensions, hatches and leaders are not written yet); lineweights; the line type scale 1 object has of its own. 1 text of several lines is written as a text for each line. 1 colour is written as the nearest of the 255 a DXF of this kind has.".to_string(),
+                "Not in the DXF: 1 dimension (dimensions, hatches, leaders and inserted blocks are not written yet); lineweights; the line type scale 1 object has of its own. 1 text of several lines is written as a text for each line. 1 colour is written as the nearest of the 255 a DXF of this kind has.".to_string(),
             ]
         );
         // it was written at its word, before the line after it on the typed line was drawn,
@@ -4789,7 +4924,7 @@ mod tests {
         let mut b = Bench::new();
         b.run(&["line 500,500 510,500", "line 500,510 510,510", "select last", "zoom 3", "pan 7,-3"]);
         let before = (b.d.file_text(), b.c.selection().to_vec(), b.v.center, b.v.scale);
-        let kinds = "the kinds are line, circle, arc, polyline, dimension, radial, angular, text, hatch, leader.";
+        let kinds = "the kinds are line, circle, arc, polyline, dimension, radial, angular, text, hatch, leader, insert.";
         let cut_short = "the file stops here, before its last line, \"end\" and the number of its objects: it was cut short.";
         for (name, why) in [
             ("none", "No such file or directory (os error 2).".to_string()),
@@ -4797,7 +4932,7 @@ mod tests {
             ("short", format!("line 13: {cut_short}")),
             ("word", format!("line 13: \"circel\" is no kind of object: {kinds}")),
             ("flat", "line 13: a radius of 0 is none: it has to be more than 0.".to_string()),
-            ("script", "line 1: the file does not begin with \"minicad drawing 1\": it is not a minicad drawing.".to_string()),
+            ("script", "line 1: the file does not begin with \"minicad drawing 1\" or \"minicad drawing 2\": it is not a minicad drawing.".to_string()),
             ("picture", "it is not text: a drawing file is text from its first line to its last.".to_string()),
         ] {
             // the words after the name are not carried out, the quit among them
@@ -4836,7 +4971,7 @@ mod tests {
         assert!(b.c.log.iter().any(|l| l.kind == LogKind::Info && l.text.contains("line (l)")));
         for name in [
             "line", "polyline", "rectangle", "circle", "arc", "text", "mtext", "textedit", "hatch", "leader", "dim", "list", "select", "move", "copy", "stretch", "delete", "trim", "extend", "offset", "fillet",
-            "chamfer", "break", "join", "explode", "array", "layer", "dimstyle", "properties", "match", "ltscale", "lwt", "osnap", "snap", "ortho", "polar", "zoom", "pan", "shot", "save", "open", "help", "quit",
+            "chamfer", "break", "join", "explode", "array", "block", "insert", "layer", "dimstyle", "properties", "match", "ltscale", "lwt", "osnap", "snap", "ortho", "polar", "zoom", "pan", "shot", "save", "open", "help", "quit",
         ] {
             assert!(lookup(name).is_some());
             assert!(b.c.log.iter().any(|l| l.text.contains(name)), "help does not mention {name}");
@@ -8031,9 +8166,9 @@ mod tests {
         // nothing but single pieces: refused, and Enter does not explode again
         let before = b.d.entities.clone();
         b.run(&["select none 50,-50", "", "explode"]);
-        assert_eq!(b.errors(), ["Object 1 (line) is one piece already; explode takes polylines apart. Nothing changed."]);
+        assert_eq!(b.errors(), ["Object 1 (line) is one piece already; explode takes polylines and inserted blocks apart. Nothing changed."]);
         b.run(&["select all", "", "explode"]);
-        assert_eq!(b.errors()[1], "None of the 9 objects selected is a polyline; explode takes polylines apart. Nothing changed.");
+        assert_eq!(b.errors()[1], "None of the 9 objects selected is a polyline or an inserted block; explode takes those apart. Nothing changed.");
         b.run(&[""]);
         assert_ne!(b.c.prompt(), "Command:");
         assert_eq!(b.d.entities, before);

@@ -1,0 +1,33 @@
+minicad drawing 1
+ltscale 1
+layer "0" color #f0f0f0 weight 0.25 type continuous on thawed unlocked
+current layer 0
+dimstyle "Standard" style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+current dimstyle 0
+next dimstyle 1
+next object 7
+followed 7
+object 0 layer 0
+  arc -100,20 40 0 90 -60,20 -100,60
+object 1 layer 0
+  circle 80,-10 24
+object 2 layer 0
+  line -100,-60 20,-60
+object 3 layer 0
+  line -100,-60 -100,24.852813742385703
+object 4 layer 0
+  radial radius -100,20 40 -39.875,64.875 sweep 0 90 style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+  tie 0 0 round
+  settled same
+object 5 layer 0
+  radial diameter 80,-10 24 121.5116487318831,31.216192157278947 whole style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+  tie 0 1 round
+  settled same
+object 6 layer 0
+  angular -100,-60 20,-60 -100,-60 -100,24.852813742385703 ahead ahead -60.72997087201304,-23.04873395555903 style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+  tie 0 2 end first
+  tie 1 2 end second
+  tie 2 3 end first
+  tie 3 3 end second
+  settled same
+end 7

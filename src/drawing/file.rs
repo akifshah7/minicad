@@ -1,10 +1,13 @@
-//! The drawing written out as text: minicad's own file format, version 1.
+//! The drawing written out as text: minicad's own file format, versions 1
+//! and 2. Version 2 is version 1 with blocks, and only a drawing that has
+//! a block is written as it: one without is the version 1 file it always
+//! was, which a minicad from before the blocks reads.
 //!
 //! A file is UTF-8 text, one thing to a line, each line a keyword and what
 //! belongs to it, separated by single spaces:
 //!
 //! ```text
-//! minicad drawing 1
+//! minicad drawing 2
 //! ltscale 1
 //! layer "0" color #f0f0f0 weight 0.25 type continuous on thawed unlocked
 //! layer "CENTER" color #ffe04a weight 0.18 type center on thawed locked
@@ -14,6 +17,8 @@
 //! next dimstyle 1
 //! next object 3
 //! followed 3
+//! block "HOLE" 50,30
+//!   part layer 1 color #ff5050 scale 0.5 circle 50,30 12.5
 //! object 0 layer 0
 //!   line 0,0 100,0
 //! object 1 layer 1 color #ff5050 scale 0.5
@@ -31,7 +36,8 @@
 //! and leader is tied to, and the copy of each of those as it was last
 //! brought up to date are written as they stand. A layer and a dimension
 //! style are meant by their place in the file, counted from 0; an object
-//! by its number.
+//! by its number. The blocks come before the objects, each with its name,
+//! its base point and a line for each of its parts.
 //!
 //! A number is the shortest text that reads back as the very same value,
 //! a negative zero included, so a coordinate comes back to the last bit. A
@@ -47,6 +53,7 @@
 //! drawing could hold, ends the reading with the line and the reason.
 
 use super::{Bound, Drawing, Entity, Grip, Hold, On, Tie, Vertex};
+use crate::block::{self, Block, Part};
 use crate::dimension::Measure;
 use crate::dimstyle::{self, Form, Named, Style, Unit};
 use crate::geom::Point;
@@ -58,13 +65,19 @@ use crate::lineweight::Lineweight;
 use crate::props::Own;
 use crate::text::{self, Justify};
 use std::collections::{HashSet, VecDeque};
+use std::rc::Rc;
 
 /// What the name of a drawing file ends in.
 pub const EXTENSION: &str = ".mcad";
-/// The first line of a file: what it is, and the version of the format.
-pub const HEADER: &str = "minicad drawing 1";
-/// What the first line of a file of any version begins with.
+/// What the first line of a file begins with; the version of the format
+/// follows it.
 const HEADER_START: &str = "minicad drawing ";
+/// The latest version of the format, and the last this minicad reads.
+const VERSION: u32 = 2;
+/// The version `block` and `part` lines came with. A file says it is of
+/// this version only when it has one, so that a minicad from before it
+/// names the later format instead of a line it does not know.
+const BLOCKS_FROM: u32 = 2;
 
 /// A stored number as the shortest text that reads back as exactly the
 /// same value, to the sign of a zero. Very large and very small ones are
@@ -195,6 +208,12 @@ fn entity(entity: &Entity) -> String {
             }
             format!("{line} {} {}", style(settings), quoted(text))
         }
+        // The block by its name: it is written before the objects. One
+        // that is turned says by how much; one that is not, nothing more.
+        Entity::Insert { block, at, angle } => {
+            let turned = if *angle == 0.0 { String::new() } else { format!(" turned {}", num(*angle)) };
+            format!("insert {} {}{turned}", quoted(&block.name), point(*at))
+        }
     }
 }
 
@@ -212,6 +231,26 @@ fn on(on: On) -> String {
 
 fn way(forward: bool) -> &'static str {
     if forward { "forward" } else { "backward" }
+}
+
+/// What an object or a part of a block has of its own, each with a space
+/// before it; nothing for what it takes from its layer.
+fn own(own: Own) -> String {
+    let Own { color, weight, line_type, scale } = own;
+    let mut out = String::new();
+    if let Some(color) = color {
+        out += &format!(" color #{color:06x}");
+    }
+    if let Some(weight) = weight {
+        out += &format!(" weight {}", weight.word());
+    }
+    if let Some(line_type) = line_type {
+        out += &format!(" type {}", line_type.name());
+    }
+    if let Some(scale) = scale {
+        out += &format!(" scale {}", num(scale));
+    }
+    out
 }
 
 /// The lines that follow the entity of an object: what it is tied to and
@@ -252,7 +291,8 @@ impl Drawing {
     /// again as it is, to the last bit of every number: the objects in
     /// the order drawn, each with its number, its layer, what it has of
     /// its own and what it is tied to; the layers and the dimension
-    /// styles with which of each is current; and the line type scale.
+    /// styles with which of each is current; the blocks; and the line
+    /// type scale.
     ///
     /// What is not in it is not the drawing's: the view, the selection and
     /// the drafting aids are the window's, and what was to be said of
@@ -275,13 +315,15 @@ impl Drawing {
             next_style,
             hatch_notes: _,
             leader_notes: _,
+            blocks,
         } = self;
         // An entity pushed straight onto `entities` has no number yet: it
         // is written with the one it gets the moment anything is asked of
         // the drawing, the next in turn.
         let numbered = ids.len().min(entities.len());
         let id = |place: usize| if place < numbered { ids[place] } else { next_id + (place - numbered) as u64 };
-        let mut out = format!("{HEADER}\nltscale {}\n", num(*ltscale));
+        let version = if blocks.is_empty() { 1 } else { BLOCKS_FROM };
+        let mut out = format!("{HEADER_START}{version}\nltscale {}\n", num(*ltscale));
         for layer in layers {
             let Layer { name, color, weight, line_type, on, frozen, locked } = layer;
             out += &format!(
@@ -300,22 +342,16 @@ impl Drawing {
         }
         out += &format!("current dimstyle {dim_current}\nnext dimstyle {next_style}\n");
         out += &format!("next object {}\nfollowed {followed}\n", id(entities.len()));
+        for block in blocks {
+            let Block { name, base, parts } = &**block;
+            out += &format!("block {} {}\n", quoted(name), point(*base));
+            for Part { entity: shape, layer, own: has } in parts {
+                out += &format!("  part layer {layer}{} {}\n", own(*has), entity(shape));
+            }
+        }
         let free = Hold::default();
         for (place, shape) in entities.iter().enumerate() {
-            out += &format!("object {} layer {}", id(place), self.layer_of(place));
-            let Own { color, weight, line_type, scale } = self.own(place);
-            if let Some(color) = color {
-                out += &format!(" color #{color:06x}");
-            }
-            if let Some(weight) = weight {
-                out += &format!(" weight {}", weight.word());
-            }
-            if let Some(line_type) = line_type {
-                out += &format!(" type {}", line_type.name());
-            }
-            if let Some(scale) = scale {
-                out += &format!(" scale {}", num(scale));
-            }
+            out += &format!("object {} layer {}{}", id(place), self.layer_of(place), own(self.own(place)));
             out += &format!("\n  {}\n", entity(shape));
             hold(holds.get(place).unwrap_or(&free), shape, &mut out);
         }
@@ -411,7 +447,7 @@ fn numbers(word: &str) -> Option<Vec<f64>> {
 }
 
 /// The words an entity begins with.
-const KINDS: [&str; 10] = ["line", "circle", "arc", "polyline", "dimension", "radial", "angular", "text", "hatch", "leader"];
+const KINDS: [&str; 11] = ["line", "circle", "arc", "polyline", "dimension", "radial", "angular", "text", "hatch", "leader", "insert"];
 
 /// What is left of a line, taken a word at a time from the front. Each
 /// taking says what should have been there if it is not.
@@ -640,11 +676,45 @@ impl Rest {
                 }
                 Entity::Leader { points, style: self.style()?, text: self.quoted("the note")? }
             }
+            // The reading of the objects takes an insert before it comes here.
+            "insert" => return Err("an inserted block is an object of the drawing by itself: it is no part of a block, and nothing is kept beside another object as one.".to_string()),
             other => return Err(format!("\"{other}\" is no kind of object: the kinds are {}.", KINDS.join(", "))),
         };
         match flaw(&made).filter(|_| self.sound) {
             Some(why) => Err(why),
             None => Ok(made),
+        }
+    }
+
+    /// What `whose` has of its own: any of `color`, `weight`, `type` and
+    /// `scale`, each with its value. They run to the end of the line, or
+    /// with `then_more` to the first word that is none of the four.
+    fn own(&mut self, whose: &str, then_more: bool) -> Result<Own, String> {
+        let what = "color, weight, type or scale";
+        let mut own = Own::default();
+        loop {
+            match self.tokens.front() {
+                None => return Ok(own),
+                Some(Token::Word(word)) if then_more && !matches!(word.as_str(), "color" | "weight" | "type" | "scale") => return Ok(own),
+                Some(Token::Quoted(_)) if then_more => return Ok(own),
+                Some(_) => {}
+            }
+            let given = match self.word(what)?.as_str() {
+                "color" => own.color.replace(self.color()?).is_some(),
+                "weight" => own.weight.replace(self.weight()?).is_some(),
+                "type" => own.line_type.replace(self.line_type()?).is_some(),
+                "scale" => {
+                    let scale = self.number("a line type scale")?;
+                    if self.sound && !linetype::scale_allowed(scale) {
+                        return Err(format!("{} cannot be the line type scale of an object: {}", num(scale), linetype::scale_rule(scale)));
+                    }
+                    own.scale.replace(scale).is_some()
+                }
+                other => return Err(format!("\"{other}\" is where {what} should be.")),
+            };
+            if given {
+                return Err(format!("{whose} is given one of {what} twice."));
+            }
         }
     }
 
@@ -667,7 +737,7 @@ impl Rest {
 fn flaw(entity: &Entity) -> Option<String> {
     let lines_flaw = |verts: &[Vertex], what: &str| (verts.len() < 2).then(|| format!("{what} has {} of its corners: it takes two at least.", verts.len()));
     match entity {
-        Entity::Line { .. } | Entity::Dimension { .. } | Entity::Angular { .. } => None,
+        Entity::Line { .. } | Entity::Dimension { .. } | Entity::Angular { .. } | Entity::Insert { .. } => None,
         Entity::Circle { radius, .. } | Entity::Arc { radius, .. } | Entity::Radial { radius, .. } => {
             (*radius <= 0.0).then(|| format!("a radius of {} is none: it has to be more than 0.", num(*radius)))
         }
@@ -769,23 +839,30 @@ fn read(text: &str, sound: bool) -> Result<Drawing, Fault> {
     let mut top = Top::default();
     let mut d = Drawing::of(Vec::new());
     let mut numbers = HashSet::new();
-    // Before the first object, in the objects, or past the last line.
-    let (mut in_objects, mut ended) = (false, false);
+    let mut blocks: Vec<Block> = Vec::new();
+    // Before the first block or object (the blocks come first), in the
+    // objects, or past the last line.
+    let (mut past_top, mut in_objects, mut ended) = (false, false, false);
     // An object line has been read and its entity has not.
     let mut bare = false;
     let mut last = 0;
+    // The version the first line says the file is of.
+    let mut version = 1;
     for (at, line) in text.lines().enumerate() {
         last = at + 1;
         let fault = |why: String| Fault { line: at + 1, why };
         if at == 0 {
-            if line.trim_end() == HEADER {
+            let said = line.strip_prefix(HEADER_START).map(str::trim_end);
+            // Written as `file_text` writes it: `01` is no version.
+            if let Some(known) = (1..=VERSION).find(|known| said == Some(known.to_string().as_str())) {
+                version = known;
                 continue;
             }
-            return Err(fault(match line.strip_prefix(HEADER_START).map(str::trim) {
-                Some(version) if version.parse::<u32>().is_ok_and(|version| version > 1) => {
-                    format!("this is a drawing in format {version}, written by a later minicad; this one reads format 1.")
+            return Err(fault(match said.map(str::trim) {
+                Some(later) if later.parse::<u32>().is_ok_and(|later| later > VERSION) => {
+                    format!("this is a drawing in format {later}, written by a later minicad; this one reads formats 1 and {VERSION}.")
                 }
-                _ => format!("the file does not begin with \"{HEADER}\": it is not a minicad drawing."),
+                _ => format!("the file does not begin with \"{HEADER_START}1\" or \"{HEADER_START}{VERSION}\": it is not a minicad drawing."),
             }));
         }
         let mut rest = Rest { tokens: tokens(line).map_err(fault)?, sound };
@@ -795,15 +872,32 @@ fn read(text: &str, sound: bool) -> Result<Drawing, Fault> {
             return Err(fault(format!("\"{keyword}\" comes after the last line of the drawing, \"end\".")));
         }
         let heading = matches!(keyword.as_str(), "ltscale" | "layer" | "current" | "dimstyle" | "next" | "followed");
-        if heading && in_objects {
+        let of_block = matches!(keyword.as_str(), "block" | "part");
+        if (of_block || keyword == "insert") && version < BLOCKS_FROM {
+            return Err(fault(format!(
+                "a \"{keyword}\" line belongs to format {BLOCKS_FROM}, and the first line says this file is format {version}."
+            )));
+        }
+        if (heading || of_block) && in_objects {
             return Err(fault(format!("a \"{keyword}\" line comes before the objects, and this one is among them.")));
         }
+        if heading && past_top {
+            return Err(fault(format!("a \"{keyword}\" line comes before the blocks, and this one is among them.")));
+        }
         let of_object = matches!(keyword.as_str(), "tie" | "settled" | "bound" | "piece" | "outside" | "was" | "grip");
-        if !in_objects && (of_object || matches!(keyword.as_str(), "object" | "end") || KINDS.contains(&keyword.as_str())) {
+        let object_begins = !in_objects && (of_object || matches!(keyword.as_str(), "object" | "end") || KINDS.contains(&keyword.as_str()));
+        if !past_top && (of_block || object_begins) {
             // The first line that is not about the drawing as a whole.
             top.whole(sound).map_err(fault)?;
-            in_objects = true;
+            past_top = true;
         }
+        // A block is whole when the next one begins, or the objects do.
+        if sound && (object_begins || keyword == "block") {
+            if let Some(empty) = blocks.last().filter(|block| block.parts.is_empty()) {
+                return Err(fault(format!("the block \"{}\" has no part: a block is made of one object at least, each on a \"part\" line after it.", empty.name)));
+            }
+        }
+        in_objects |= object_begins;
         if bare && matches!(keyword.as_str(), "object" | "end" | "tie" | "settled" | "bound" | "piece" | "outside" | "was" | "grip") {
             return Err(fault(format!("\"{keyword}\" is where the object of the line before should be: a line, a circle or another.")));
         }
@@ -864,6 +958,30 @@ fn read(text: &str, sound: bool) -> Result<Drawing, Fault> {
                 }
             })(),
             "followed" => rest.count("the number of an object").and_then(|from| Top::once(&mut top.followed, from, "followed")),
+            "block" => (|| {
+                let (name, base) = (rest.quoted("the name of the block")?, rest.point("the base point")?);
+                if sound {
+                    if let Some(why) = block::name_fault(&name) {
+                        return Err(why);
+                    }
+                    if blocks.iter().any(|other| other.name.eq_ignore_ascii_case(&name)) {
+                        return Err(format!("the file has a block \"{name}\" already."));
+                    }
+                }
+                blocks.push(Block { name, base, parts: Vec::new() });
+                Ok(())
+            })(),
+            "part" => (|| {
+                let Some(of) = blocks.last_mut() else { return Err("a \"part\" line belongs to a block, and none comes before this one.".to_string()) };
+                rest.expect("layer")?;
+                let layer: usize = rest.count("the place of its layer")?;
+                if layer >= top.layers.len() {
+                    return Err(format!("a part of the block \"{}\" is on layer {layer}, and the file has {}, counted from 0.", of.name, top.layers.len()));
+                }
+                let own = rest.own("a part", true)?;
+                of.parts.push(Part { entity: rest.whole_entity()?, layer, own });
+                Ok(())
+            })(),
             "object" => (|| {
                 let id: u64 = rest.count("the number of the object")?;
                 rest.expect("layer")?;
@@ -877,26 +995,7 @@ fn read(text: &str, sound: bool) -> Result<Drawing, Fault> {
                 if sound && top.next_id.is_some_and(|next| id >= next) {
                     return Err(format!("object {id} has a number the next object is still to get: \"next object\" is {}.", top.next_id.unwrap_or(0)));
                 }
-                let mut own = Own::default();
-                while !rest.tokens.is_empty() {
-                    let what = "color, weight, type or scale";
-                    let given = match rest.word(what)?.as_str() {
-                        "color" => own.color.replace(rest.color()?).is_some(),
-                        "weight" => own.weight.replace(rest.weight()?).is_some(),
-                        "type" => own.line_type.replace(rest.line_type()?).is_some(),
-                        "scale" => {
-                            let scale = rest.number("a line type scale")?;
-                            if sound && !linetype::scale_allowed(scale) {
-                                return Err(format!("{} cannot be the line type scale of an object: {}", num(scale), linetype::scale_rule(scale)));
-                            }
-                            own.scale.replace(scale).is_some()
-                        }
-                        other => return Err(format!("\"{other}\" is where {what} should be.")),
-                    };
-                    if given {
-                        return Err(format!("object {id} is given one of {what} twice."));
-                    }
-                }
+                let own = rest.own(&format!("object {id}"), false)?;
                 d.ids.push(id);
                 d.places.push(on_layer);
                 d.owns.push(own);
@@ -954,6 +1053,29 @@ fn read(text: &str, sound: bool) -> Result<Drawing, Fault> {
                 ended = true;
                 Ok(())
             })(),
+            // An inserted block is the block of its name, which the file has before its objects.
+            "insert" if bare => (|| {
+                let (name, at) = (rest.quoted("the name of the block")?, rest.point("the point the block is put at")?);
+                let Some(block) = blocks.iter().find(|block| block.name == name) else {
+                    return Err(format!("the file has no block \"{name}\": a block comes before the objects, on a \"block\" line."));
+                };
+                // A block that is not turned has nothing after its point,
+                // so "turned" is followed by an angle that turns it.
+                let angle = if rest.next_is("turned") {
+                    rest.expect("turned")?;
+                    let angle = rest.number("the angle the block is turned by")?;
+                    if crate::block::turn(angle) == 0.0 {
+                        return Err(format!("a block turned by {} is not turned: a block that is as it was made has nothing after its point.", num(angle)));
+                    }
+                    angle
+                } else {
+                    0.0
+                };
+                // Shared with the list of the blocks once that is whole.
+                d.entities.push(Entity::Insert { block: Rc::new(block.clone()), at, angle });
+                bare = false;
+                Ok(())
+            })(),
             // Anything else is the entity of the object line before it, or nothing a file has.
             kind if bare => rest.entity(kind).map(|made| {
                 d.entities.push(made);
@@ -971,7 +1093,10 @@ fn read(text: &str, sound: bool) -> Result<Drawing, Fault> {
     let Top { ltscale, layers, current, dim_styles, dim_current, next_style, next_id, followed } = top;
     d.layers = layers;
     d.dim_styles = dim_styles;
-    // Every one of these was there when the first object or `end` was read.
+    d.blocks = blocks.into_iter().map(Rc::new).collect();
+    d.reblock();
+    // Every one of these was there when the first block, the first object
+    // or `end` was read.
     d.ltscale = ltscale.unwrap_or(1.0);
     d.current = current.unwrap_or(0);
     d.dim_current = dim_current.unwrap_or(0);
@@ -1035,7 +1160,7 @@ mod tests {
     fn whole(d: &Drawing) -> String {
         assert!(d.in_step_now());
         let filed = (&d.entities, &d.layers, d.current, &d.places, &d.owns, &d.ids, d.next_id);
-        format!("{:?}", (filed, &d.holds, d.followed, d.ltscale, &d.dim_styles, d.dim_current, d.next_style))
+        format!("{:?}", (filed, &d.holds, d.followed, d.ltscale, &d.dim_styles, d.dim_current, d.next_style, &d.blocks))
     }
 
     /// Checks that the file of `d` reads back as `d` and is written the
@@ -1270,8 +1395,8 @@ end 5
         std::fs::remove_dir_all(&dir).unwrap();
         // between them the examples leave every kind of line a file can have
         let all = [
-            "angular", "arc", "bound", "circle", "current", "dimension", "dimstyle", "end", "followed", "grip", "hatch", "layer", "leader", "line", "ltscale",
-            "minicad", "next", "object", "outside", "piece", "polyline", "radial", "settled", "text", "tie", "was",
+            "angular", "arc", "block", "bound", "circle", "current", "dimension", "dimstyle", "end", "followed", "grip", "hatch", "insert", "layer", "leader", "line",
+            "ltscale", "minicad", "next", "object", "outside", "part", "piece", "polyline", "radial", "settled", "text", "tie", "was",
         ];
         assert_eq!(kinds.iter().map(String::as_str).collect::<Vec<_>>(), all);
     }
@@ -1381,12 +1506,22 @@ end 5
         }
     }
 
+    fn any_own(seed: &mut u64, weights: &[Lineweight]) -> Own {
+        Own {
+            color: (random(seed) % 2 == 0).then(|| (random(seed) % 0x1000000) as u32),
+            weight: (random(seed) % 2 == 0).then(|| weights[(random(seed) % weights.len() as u64) as usize]),
+            line_type: (random(seed) % 2 == 0).then(|| TYPES[(random(seed) % 3) as usize].1),
+            scale: (random(seed) % 2 == 0).then(|| any_number(seed)),
+        }
+    }
+
     /// Drawings such as no command makes, put together bit by bit, to
     /// show that the file takes whatever a drawing holds and not only
     /// what is usual: every kind of entity with any numbers in it, names
     /// and texts with quotes, backslashes and line ends in them, objects
-    /// numbered out of order, every tie there is, and copies of how a
-    /// dimension, a boundary or a shape was that differ from how it is.
+    /// numbered out of order, every tie there is, copies of how a
+    /// dimension, a boundary or a shape was that differ from how it is,
+    /// blocks of any parts, of none among them, and blocks put anywhere.
     #[test]
     fn a_drawing_of_anything_at_all_is_written_and_read_back_as_it_was() {
         let mut seed = 0x243f6a8885a308d3u64;
@@ -1412,17 +1547,33 @@ end 5
             d.ltscale = any_number(&mut seed);
             d.next_id = random(&mut seed);
             d.followed = random(&mut seed);
+            for _ in 0..random(&mut seed) % 4 {
+                let parts = (0..random(&mut seed) % 4)
+                    .map(|_| Part { entity: any_entity(&mut seed), layer: (random(&mut seed) % d.layers.len() as u64) as usize, own: any_own(&mut seed, &weights) })
+                    .collect();
+                d.blocks.push(Rc::new(Block { name: any_text(&mut seed), base: any_point(&mut seed), parts }));
+            }
             for _ in 0..random(&mut seed) % 12 {
-                let made = any_entity(&mut seed);
+                // One object in six is a block put somewhere, where there
+                // is a block that can be told from the others by its name.
+                let named = |block: &Rc<Block>| d.blocks.iter().filter(|other| other.name == block.name).count() == 1;
+                let block = d.blocks.get((random(&mut seed) % 6) as usize).filter(|block| named(block)).cloned();
+                let inserted = block.is_some();
+                let made = match block {
+                    // Half of them are turned, by any angle that turns one.
+                    Some(block) => Entity::Insert { block, at: any_point(&mut seed), angle: if random(&mut seed) % 2 == 0 { crate::block::turn(any_number(&mut seed)) } else { 0.0 } },
+                    None => any_entity(&mut seed),
+                };
                 let mut hold = Hold::default();
                 for tie in &mut hold.ties {
                     if random(&mut seed) % 3 == 0 {
                         *tie = Some(Tie { id: random(&mut seed), on: any_on(&mut seed) });
                     }
                 }
+                // The copy of how it was is no inserted block: nothing follows one.
                 hold.settled = match random(&mut seed) % 3 {
                     0 => None,
-                    1 => Some(made.clone()),
+                    1 if !inserted => Some(made.clone()),
                     _ => Some(any_entity(&mut seed)),
                 };
                 if random(&mut seed) % 3 == 0 {
@@ -1440,12 +1591,7 @@ end 5
                 }
                 d.entities.push(made);
                 d.places.push((random(&mut seed) % d.layers.len() as u64) as usize);
-                d.owns.push(Own {
-                    color: (random(&mut seed) % 2 == 0).then(|| (random(&mut seed) % 0x1000000) as u32),
-                    weight: (random(&mut seed) % 2 == 0).then(|| weights[(random(&mut seed) % weights.len() as u64) as usize]),
-                    line_type: (random(&mut seed) % 2 == 0).then(|| TYPES[(random(&mut seed) % 3) as usize].1),
-                    scale: (random(&mut seed) % 2 == 0).then(|| any_number(&mut seed)),
-                });
+                d.owns.push(any_own(&mut seed, &weights));
                 d.ids.push(random(&mut seed));
                 d.holds.push(hold);
             }
@@ -1459,7 +1605,316 @@ end 5
                 kinds.insert(line.split_whitespace().next().unwrap().to_string());
             }
         }
-        assert_eq!(kinds.len(), 26, "{kinds:?}");
+        assert_eq!(kinds.len(), 29, "{kinds:?}");
+    }
+
+    /// A drawing with two blocks: a plate with its hole, its width and
+    /// its label, on their layers and with what the hole has of its own,
+    /// and the hole by itself.
+    fn with_blocks() -> App {
+        let mut app = App::new(1280, 800, 2);
+        play(
+            &mut app,
+            "rectangle 0,0 100,60\n\
+             layer new HOLES red 0.35 center\n\
+             layer set HOLES\n\
+             circle 50,30 12.5\n\
+             select last\n\
+             properties color yellow\n\
+             properties scale 0.5\n\
+             layer set 0\n\
+             dim 0,0 100,0 50,-12\n\
+             text centre 50,48 3.5 0 \"A\" PLATE\n\
+             select all\n\
+             block PLATE-100 0,0\n\
+             select none\n\
+             select 50,42.5\n\
+             block Hole.25 cen 50,30\n\
+             select none\n",
+        );
+        assert_eq!(app.commands.log.iter().filter(|line| line.kind == crate::commands::LogKind::Error).count(), 0);
+        app
+    }
+
+    /// The blocks of a file, line for line: between what is said of the
+    /// drawing as a whole and its objects, each with its name and its
+    /// base point, and a line for each part with its layer, what it has
+    /// of its own and the object it is.
+    #[test]
+    fn the_blocks_of_a_drawing_line_for_line() {
+        let app = with_blocks();
+        let style = "style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal";
+        let expected = format!(
+            "\
+minicad drawing 2
+ltscale 1
+layer \"0\" color #f0f0f0 weight 0.25 type continuous on thawed unlocked
+layer \"HOLES\" color #ff5050 weight 0.35 type center on thawed unlocked
+current layer 0
+dimstyle \"Standard\" {style}
+current dimstyle 0
+next dimstyle 1
+next object 4
+followed 4
+block \"PLATE-100\" 0,0
+  part layer 0 polyline closed 0,0 100,0 100,60 0,60
+  part layer 1 color #ffe04a scale 0.5 circle 50,30 12.5
+  part layer 0 dimension level 0,0 100,0 50,-12 {style}
+  part layer 0 text centre 50,48 3.5 0 \"\\\"A\\\" PLATE\"
+block \"Hole.25\" 50,30
+  part layer 1 color #ffe04a scale 0.5 circle 50,30 12.5
+object 0 layer 0
+  polyline closed 0,0 100,0 100,60 0,60
+object 1 layer 1 color #ffe04a scale 0.5
+  circle 50,30 12.5
+object 2 layer 0
+  dimension level 0,0 100,0 50,-12 {style}
+  tie 0 0 corner 0 of 4
+  tie 1 0 corner 1 of 4
+  settled same
+object 3 layer 0
+  text centre 50,48 3.5 0 \"\\\"A\\\" PLATE\"
+end 4
+"
+        );
+        assert_eq!(app.drawing.file_text(), expected);
+        assert_eq!(there_and_back(&app.drawing, "the blocks"), expected);
+        // a drawing with nothing drawn and a block left is a file too
+        let mut left = Drawing::from_file_text(&expected).unwrap();
+        left.remove_all(&[0, 1, 2, 3]);
+        assert!(there_and_back(&left, "only blocks").ends_with("  part layer 1 color #ffe04a scale 0.5 circle 50,30 12.5\nend 0\n"));
+    }
+
+    /// Every way the blocks of a file can fail to be blocks, each with
+    /// the line it is told of and what is said.
+    #[test]
+    fn blocks_that_no_drawing_could_hold_are_refused_with_their_line_and_the_reason() {
+        let good = with_blocks().drawing.file_text();
+        assert!(Drawing::from_file_text(&good).is_ok());
+        let fault = |text: &str| Drawing::from_file_text(text).err().map(|fault| (fault.line, fault.why));
+        let said = |line: usize, why: &str| Some((line, why.to_string()));
+        let kinds = "the kinds are line, circle, arc, polyline, dimension, radial, angular, text, hatch, leader, insert.";
+        let hole = "part layer 1 color #ffe04a scale 0.5 circle 50,30 12.5";
+        let mut wrong: Vec<String> = Vec::new();
+        for (from, to, why) in [
+            ("block \"Hole.25\"", "block Hole.25 50,30", "\"Hole.25\" is where the name of the block, between quotes, should be.".to_string()),
+            ("block \"Hole.25\"", "block \"Hole.25\"", "the line ends where the base point should be.".to_string()),
+            ("block \"Hole.25\"", "block \"Hole.25\" 50", "\"50\" is where the base point should be, and is not a point: two numbers with a comma between them.".to_string()),
+            ("block \"Hole.25\"", "block \"Hole.25\" 50,inf", "\"50,inf\" is where the base point should be, and is not a point: two numbers with a comma between them.".to_string()),
+            ("block \"Hole.25\"", "block \"Hole.25\" 50,30 2", "\"2\" is left over at the end of the line.".to_string()),
+            ("block \"Hole.25\"", "block \"plate-100\" 50,30", "the file has a block \"plate-100\" already.".to_string()),
+            ("block \"Hole.25\"", "block \"Hole 25\" 50,30", "The name of a block is made of letters, digits, - _ and . only; \"Hole 25\" has \" \" in it.".to_string()),
+            ("block \"Hole.25\"", "block \"\" 50,30", "A block needs a name.".to_string()),
+            ("block \"Hole.25\"", "block \"Hole.25\" 50,30\nblock \"Other\" 0,0", "the block \"Hole.25\" has no part: a block is made of one object at least, each on a \"part\" line after it.".to_string()),
+            (hole, "part 1 circle 50,30 12.5", "\"1\" is where \"layer\" should be.".to_string()),
+            (hole, "part layer 2 circle 50,30 12.5", "a part of the block \"PLATE-100\" is on layer 2, and the file has 2, counted from 0.".to_string()),
+            (hole, "part layer one circle 50,30 12.5", "\"one\" is where the place of its layer should be, and is not a whole number it could be.".to_string()),
+            (hole, "part layer 1 color #ffe04a color #ffe04a circle 50,30 12.5", "a part is given one of color, weight, type or scale twice.".to_string()),
+            (hole, "part layer 1 color yellow circle 50,30 12.5", "\"yellow\" is where a colour should be, and is not one: a colour is written #rrggbb.".to_string()),
+            (hole, "part layer 1 scale 0 circle 50,30 12.5", "0 cannot be the line type scale of an object: it has to be more than 0. Type a number such as 0.5 or 2.".to_string()),
+            (hole, "part layer 1 colour #ffe04a circle 50,30 12.5", format!("\"colour\" is no kind of object: {kinds}")),
+            (hole, "part layer 1", "the line ends where the kind of an object should be.".to_string()),
+            (hole, "part layer 1 circle 50,30 0", "a radius of 0 is none: it has to be more than 0.".to_string()),
+            (hole, "part layer 1 circle 50,30 12.5 5", "\"5\" is left over at the end of the line.".to_string()),
+            (hole, "part layer 1 polyline closed 50,30", "the polyline has 1 of its corners: it takes two at least.".to_string()),
+            (hole, "part layer 1 \"circle\" 50,30 12.5", "the text \"circle\" is where the kind of an object should be.".to_string()),
+            (hole, "circle 50,30 12.5", "a \"circle\" line follows the \"object\" line it belongs to, and the object before this one has its own already.".to_string()),
+        ] {
+            let (text, at) = with_line(&good, from, to);
+            // a block with no part is told of where the next block begins
+            let at = at + to.matches('\n').count();
+            if fault(&text) != said(at, &why) {
+                wrong.push(format!("{from} -> {to}\n   got {:?}\n   not {:?}", fault(&text), said(at, &why)));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // the last block with no part is told of where the objects begin, or the file ends
+        let no_part = "the block \"Hole.25\" has no part: a block is made of one object at least, each on a \"part\" line after it.";
+        let text = good.replacen(&format!("50,30\n  {hole}\nobject 0 "), "50,30\nobject 0 ", 1);
+        assert_eq!(fault(&text), said(text.lines().position(|line| line.starts_with("object 0 ")).unwrap() + 1, no_part));
+        let text = format!("{}block \"Hole.25\" 50,30\nend 0\n", &good[..good.find("block \"Hole.25\"").unwrap()]);
+        assert_eq!(fault(&text), said(text.lines().count(), no_part));
+        // out of place: a part before any block, blocks among the objects or before what
+        // comes first, and what comes first among the blocks
+        let (text, at) = with_line(&good, "block \"PLATE-100\"", "");
+        assert_eq!(fault(&text), said(at, "a \"part\" line belongs to a block, and none comes before this one."));
+        let (text, at) = with_line(&good, "object 1 ", "block \"LATE\" 0,0");
+        assert_eq!(fault(&text), said(at, "a \"block\" line comes before the objects, and this one is among them."));
+        let (text, at) = with_line(&good, "object 1 ", hole);
+        assert_eq!(fault(&text), said(at, "a \"part\" line comes before the objects, and this one is among them."));
+        let (text, at) = with_line(&good, "block \"Hole.25\"", "ltscale 2");
+        assert_eq!(fault(&text), said(at, "a \"ltscale\" line comes before the blocks, and this one is among them."));
+        let (text, at) = with_line(&good, "followed", "");
+        assert_eq!(fault(&text), said(at, "the file has no \"followed\" line, which comes before the objects."));
+        // every place it could be cut is told of, in the blocks as anywhere
+        for (cut, _) in good.char_indices().filter(|(cut, _)| *cut < good.len() - 1) {
+            assert!(Drawing::from_file_text(&good[..cut]).is_err(), "cut after {cut} bytes:\n{}", &good[..cut]);
+        }
+        // and the blocks read the same with other line ends and spaces
+        let d = Drawing::from_file_text(&good).unwrap();
+        for text in [good.replace('\n', "\r\n"), good.replace("\n  ", "\n"), good.replace(" layer ", "   layer  "), good.replace("\nblock ", "\n\nblock ")] {
+            assert_ne!(text, good);
+            assert_eq!(whole(&Drawing::from_file_text(&text).unwrap()), whole(&d), "{text}");
+        }
+    }
+
+    /// The first line of a file says format 2 when the drawing has a
+    /// block and format 1 when it has none, and what a file may hold goes
+    /// by what its first line says.
+    #[test]
+    fn a_file_is_format_2_when_it_has_a_block_and_format_1_when_it_has_none() {
+        let fault = |text: &str| Drawing::from_file_text(text).err().map(|fault| (fault.line, fault.why));
+        let said = |line: usize, why: &str| Some((line, why.to_string()));
+
+        // one drawing before its first block and after: the first line and
+        // the lines of the block are all that the block changes
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, &example("leader.cmd"));
+        let plain = app.drawing.file_text();
+        play(&mut app, "select all\nblock BRACKET 0,0\n");
+        let blocked = app.drawing.file_text();
+        assert_eq!(app.drawing.blocks().len(), 1);
+        assert!(plain.starts_with("minicad drawing 1\nltscale "), "{plain}");
+        assert!(blocked.starts_with("minicad drawing 2\nltscale "), "{blocked}");
+        let of_block = |line: &&str| line.starts_with("block ") || line.starts_with("  part ");
+        assert_eq!(blocked.lines().filter(of_block).count(), 1 + app.drawing.entities.len());
+        let rest: Vec<&str> = blocked.lines().skip(1).filter(|line| !of_block(line)).collect();
+        assert_eq!(rest, plain.lines().skip(1).collect::<Vec<_>>());
+        assert_eq!(there_and_back(&app.drawing, "format 2"), blocked);
+
+        // format 1 has no blocks: one in a file that says it is format 1 is refused
+        let first_block = blocked.lines().position(|line| line.starts_with("block ")).unwrap() + 1;
+        let as_1 = blocked.replacen("minicad drawing 2", "minicad drawing 1", 1);
+        assert_eq!(fault(&as_1), said(first_block, "a \"block\" line belongs to format 2, and the first line says this file is format 1."));
+        let (part_first, at) = with_line(&as_1, "block ", "");
+        assert_eq!((at, fault(&part_first)), (first_block, said(first_block, "a \"part\" line belongs to format 2, and the first line says this file is format 1.")));
+
+        // format 2 may have none: it is the same drawing, which is written as format 1
+        let as_2 = plain.replacen("minicad drawing 1", "minicad drawing 2", 1);
+        assert_ne!(as_2, plain);
+        assert_eq!(Drawing::from_file_text(&as_2).unwrap().file_text(), plain);
+
+        // the version is 1 or 2 written as a file has it, with nothing but spaces after
+        let after_first = &blocked[blocked.find('\n').unwrap()..];
+        for first in ["minicad drawing 2  ", "minicad drawing 2\r", "\u{feff}minicad drawing 2"] {
+            assert_eq!(fault(&format!("{first}{after_first}")), None, "{first:?}");
+        }
+        let not_one = "the file does not begin with \"minicad drawing 1\" or \"minicad drawing 2\": it is not a minicad drawing.";
+        for first in ["minicad drawing", "minicad drawing ", "minicad drawing 0", "minicad drawing 02", "minicad drawing  2", "minicad drawing 2.0", "minicad drawing 1 2", "minicad drawing two", "minicad drawing -3", "minicad  drawing 2", "Minicad drawing 2"] {
+            assert_eq!(fault(&format!("{first}{after_first}")), said(1, not_one), "{first:?}");
+        }
+        for later in ["3", "10", "4294967295"] {
+            let why = format!("this is a drawing in format {later}, written by a later minicad; this one reads formats 1 and 2.");
+            assert_eq!(fault(&format!("minicad drawing {later}{after_first}")), said(1, &why));
+        }
+    }
+
+    /// An inserted block in a file: a line with the name of its block and
+    /// the point it is put at, under the line of its object, and after
+    /// the point, if it is turned, `turned` and the angle. Read, it is
+    /// the block the file has under that name, and a file that has none,
+    /// or has the insert where none can be, is refused.
+    #[test]
+    fn an_inserted_block_is_a_line_with_the_name_of_its_block_its_point_and_its_angle_if_it_is_turned() {
+        let mut app = with_blocks();
+        play(&mut app, "insert Hole.25 0.1,-7.5\nlayer set HOLES\ninsert plate-100 200,0\nselect last\nproperties color green\nselect none\ninsert Hole.25 5,5 -22.5\ninsert Hole.25 5,5 360\n");
+        assert_eq!(app.commands.log.iter().filter(|line| line.kind == crate::commands::LogKind::Error).count(), 0);
+        let text = app.drawing.file_text();
+        assert!(
+            text.ends_with(
+                "object 4 layer 0\n  insert \"Hole.25\" 0.1,-7.5\nobject 5 layer 1 color #4cd964\n  insert \"PLATE-100\" 200,0\n\
+                 object 6 layer 1\n  insert \"Hole.25\" 5,5 turned -22.5\nobject 7 layer 1\n  insert \"Hole.25\" 5,5\nend 8\n"
+            ),
+            "{text}"
+        );
+        assert_eq!(there_and_back(&app.drawing, "inserts"), text);
+        // read, each is the block of the file itself, not a copy of it
+        let back = Drawing::from_file_text(&text).unwrap();
+        assert!(matches!(&back.entities[4], Entity::Insert { block, at, angle } if Rc::ptr_eq(block, &back.blocks[1]) && *at == Point::new(0.1, -7.5) && *angle == 0.0));
+        assert!(matches!(&back.entities[5], Entity::Insert { block, .. } if Rc::ptr_eq(block, &back.blocks[0])));
+        assert!(matches!(&back.entities[6], Entity::Insert { block, at, angle } if Rc::ptr_eq(block, &back.blocks[1]) && *at == Point::new(5.0, 5.0) && *angle == -22.5));
+        assert!(matches!(&back.entities[7], Entity::Insert { angle, .. } if angle.to_bits() == 0));
+        assert_eq!(back.entities, app.drawing.entities);
+        // an angle is kept as the number it is, however long and however large
+        for angle in ["0.30000000000000004", "-7.333333333333333", "450", "359.99999999999994", "-100000.5", "5e-324"] {
+            let (turned, _) = with_line(&text, "insert \"Hole.25\" 5,5 turned", &format!("  insert \"Hole.25\" 5,5 turned {angle}"));
+            let read = Drawing::from_file_text(&turned).unwrap();
+            assert!(matches!(&read.entities[6], Entity::Insert { angle: kept, .. } if kept.to_bits() == angle.parse::<f64>().unwrap().to_bits()), "{angle}");
+            assert_eq!(read.file_text(), turned, "{angle}");
+        }
+
+        let fault = |text: &str| Drawing::from_file_text(text).err().map(|fault| (fault.line, fault.why));
+        let said = |line: usize, why: &str| Some((line, why.to_string()));
+        let mut wrong: Vec<String> = Vec::new();
+        let no_point = "is where the point the block is put at should be, and is not a point: two numbers with a comma between them.";
+        for (from, to, why) in [
+            ("insert \"Hole.25\"", "insert \"Hole.26\" 0.1,-7.5", "the file has no block \"Hole.26\": a block comes before the objects, on a \"block\" line.".to_string()),
+            ("insert \"Hole.25\"", "insert \"hole.25\" 0.1,-7.5", "the file has no block \"hole.25\": a block comes before the objects, on a \"block\" line.".to_string()),
+            ("insert \"Hole.25\"", "insert Hole.25 0.1,-7.5", "\"Hole.25\" is where the name of the block, between quotes, should be.".to_string()),
+            ("insert \"Hole.25\"", "insert \"Hole.25\"", "the line ends where the point the block is put at should be.".to_string()),
+            ("insert \"Hole.25\"", "insert \"Hole.25\" 0.1", format!("\"0.1\" {no_point}")),
+            ("insert \"Hole.25\"", "insert \"Hole.25\" 0.1,NaN", format!("\"0.1,NaN\" {no_point}")),
+            ("insert \"Hole.25\"", "insert \"Hole.25\" 0.1,-7.5 2", "\"2\" is left over at the end of the line.".to_string()),
+            ("insert \"Hole.25\"", "insert \"Hole.25\" 0.1,-7.5 turned", "the line ends where the angle the block is turned by should be.".to_string()),
+            ("insert \"Hole.25\"", "insert \"Hole.25\" 0.1,-7.5 turned left", "\"left\" is where the angle the block is turned by should be, and is not a number.".to_string()),
+            ("insert \"Hole.25\"", "insert \"Hole.25\" 0.1,-7.5 turned inf", "\"inf\" is where the angle the block is turned by should be, and is not a number.".to_string()),
+            ("insert \"Hole.25\"", "insert \"Hole.25\" 0.1,-7.5 turned 90 90", "\"90\" is left over at the end of the line.".to_string()),
+            ("insert \"Hole.25\"", "insert \"Hole.25\" 0.1,-7.5 Turned 90", "\"Turned\" is left over at the end of the line.".to_string()),
+            ("insert \"Hole.25\"", "insert \"Hole.25\" turned 90 0.1,-7.5", "\"turned\" is where the point the block is put at should be, and is not a point: two numbers with a comma between them.".to_string()),
+            // a block that is not turned has nothing after its point
+            ("insert \"Hole.25\"", "insert \"Hole.25\" 0.1,-7.5 turned 0", "a block turned by 0 is not turned: a block that is as it was made has nothing after its point.".to_string()),
+            ("insert \"Hole.25\"", "insert \"Hole.25\" 0.1,-7.5 turned -0", "a block turned by -0 is not turned: a block that is as it was made has nothing after its point.".to_string()),
+            ("insert \"Hole.25\"", "insert \"Hole.25\" 0.1,-7.5 turned 720", "a block turned by 720 is not turned: a block that is as it was made has nothing after its point.".to_string()),
+            ("insert \"Hole.25\"", "", "\"object\" is where the object of the line before should be: a line, a circle or another.".to_string()),
+            ("object 4 ", "", "a \"insert\" line follows the \"object\" line it belongs to, and the object before this one has its own already.".to_string()),
+            // a block is not made of inserted blocks, and nothing is kept beside an object as one
+            ("part layer 0 text", "part layer 0 insert \"Hole.25\" 0,0", "an inserted block is an object of the drawing by itself: it is no part of a block, and nothing is kept beside another object as one.".to_string()),
+            ("settled same", "settled insert \"Hole.25\" 0,0", "an inserted block is an object of the drawing by itself: it is no part of a block, and nothing is kept beside another object as one.".to_string()),
+        ] {
+            let (text, at) = with_line(&text, from, to);
+            if fault(&text) != said(at, &why) {
+                wrong.push(format!("{from} -> {to}\n   got {:?}\n   not {:?}", fault(&text), said(at, &why)));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // the block of an insert has to be there before it: the blocks come before the objects
+        let hole = text.find("block \"Hole.25\"").unwrap();
+        let without = format!("{}{}", &text[..hole], &text[text.find("object 0 ").unwrap()..]);
+        let at = without.lines().position(|line| line.trim_start().starts_with("insert \"Hole.25\"")).unwrap() + 1;
+        assert_eq!(fault(&without), said(at, "the file has no block \"Hole.25\": a block comes before the objects, on a \"block\" line."));
+        // format 1 has no inserted block either
+        let (with_insert, at) = with_line(&bracket(), "circle ", "insert \"B\" 0,0");
+        assert_eq!(fault(&with_insert), said(at, "a \"insert\" line belongs to format 2, and the first line says this file is format 1."));
+        // cut anywhere, a file with inserts is no drawing
+        for (cut, _) in text.char_indices().filter(|(cut, _)| *cut > hole && *cut < text.len() - 1) {
+            assert!(Drawing::from_file_text(&text[..cut]).is_err(), "cut after {cut} bytes");
+        }
+    }
+
+    /// The files in `tests/format-1` are what the minicad from before the
+    /// blocks wrote at the end of each of its examples, kept as that
+    /// program left them. Each is read, has no block, and is written again
+    /// byte for byte: a file of format 1 is opened as the drawing it was,
+    /// and a drawing without blocks is still the file it was.
+    #[test]
+    fn the_files_of_format_1_are_read_and_written_as_before_the_blocks() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/format-1");
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect();
+        files.sort();
+        assert_eq!(files.len(), 63, "the files in {dir}");
+        let (mut objects, mut kinds) = (0, std::collections::BTreeSet::new());
+        for path in files {
+            let name = path.display();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.starts_with("minicad drawing 1\n"), "{name}");
+            let d = Drawing::from_file_text(&text).unwrap_or_else(|fault| panic!("{name}: {fault}"));
+            assert!(d.blocks().is_empty(), "{name}");
+            assert!(d.file_text() == text, "{name} is not written as it was:\n{}", d.file_text());
+            objects += d.entities.len();
+            kinds.extend(text.lines().map(|line| line.split_whitespace().next().unwrap().to_string()));
+        }
+        // every kind of line format 1 has is in one of them or another
+        assert_eq!((objects, kinds.len()), (990, 26), "{kinds:?}");
     }
 
     /// A settled copy that is equal to the entity and not the same, a zero
@@ -1538,10 +1993,10 @@ end 5
 
         // not a drawing at all, or not one this minicad reads
         assert_eq!(fault(""), said(1, "the file is empty."));
-        assert_eq!(fault("line 0,0 100,0\n"), said(1, "the file does not begin with \"minicad drawing 1\": it is not a minicad drawing."));
-        assert_eq!(fault("\u{89}PNG\r\n"), said(1, "the file does not begin with \"minicad drawing 1\": it is not a minicad drawing."));
-        assert_eq!(fault(&good.replacen("drawing 1", "drawing 2", 1)), said(1, "this is a drawing in format 2, written by a later minicad; this one reads format 1."));
-        assert_eq!(fault(&good.replacen("minicad", "Minicad", 1)), said(1, "the file does not begin with \"minicad drawing 1\": it is not a minicad drawing."));
+        assert_eq!(fault("line 0,0 100,0\n"), said(1, "the file does not begin with \"minicad drawing 1\" or \"minicad drawing 2\": it is not a minicad drawing."));
+        assert_eq!(fault("\u{89}PNG\r\n"), said(1, "the file does not begin with \"minicad drawing 1\" or \"minicad drawing 2\": it is not a minicad drawing."));
+        assert_eq!(fault(&good.replacen("drawing 1", "drawing 3", 1)), said(1, "this is a drawing in format 3, written by a later minicad; this one reads formats 1 and 2."));
+        assert_eq!(fault(&good.replacen("minicad", "Minicad", 1)), said(1, "the file does not begin with \"minicad drawing 1\" or \"minicad drawing 2\": it is not a minicad drawing."));
 
         // cut short: at the end of a line, in the middle of one, and in the middle of a text
         let cut_short = "the file stops here, before its last line, \"end\" and the number of its objects: it was cut short.";
@@ -1634,7 +2089,7 @@ end 5
         assert_eq!(fault(&text), said(at, "a \"ltscale\" line comes before the objects, and this one is among them."));
 
         // the objects
-        let kinds = "the kinds are line, circle, arc, polyline, dimension, radial, angular, text, hatch, leader.";
+        let kinds = "the kinds are line, circle, arc, polyline, dimension, radial, angular, text, hatch, leader, insert.";
         let lineweights = "0.13 0.15 0.18 0.20 0.25 0.30 0.35 0.40 0.50 0.53 0.60 0.70 0.80 0.90 1.00 1.06 1.20 1.40 1.58 2.00 2.11";
         let style = "style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal";
         let no_font = "cannot be written: the font of the drawing has the letters A to Z and a to z, the digits, the signs of a keyboard, and \u{b0} \u{d8} \u{b1} (also typed %%d %%c %%p).";
@@ -1750,7 +2205,7 @@ end 5
     #[test]
     fn a_damaged_file_is_refused_or_is_a_drawing_that_can_be_drawn() {
         let mut bases = vec![bracket()];
-        for name in ["dimstyle.cmd", "text.cmd", "properties.cmd", "dims-bracket.cmd", "hatch-scaled.cmd"] {
+        for name in ["dimstyle.cmd", "text.cmd", "properties.cmd", "dims-bracket.cmd", "hatch-scaled.cmd", "block-refused.cmd", "insert-refused.cmd"] {
             let script = example(name);
             let mut app = app_before(name, &script);
             play(&mut app, &script);
@@ -2005,7 +2460,7 @@ end 5
         std::fs::write(format!("{dir}/script.mcad"), "line 0,0 100,0\n").unwrap();
         assert_eq!(
             open(&format!("{dir}/script.mcad")).err(),
-            Some("line 1: the file does not begin with \"minicad drawing 1\": it is not a minicad drawing.".to_string())
+            Some("line 1: the file does not begin with \"minicad drawing 1\" or \"minicad drawing 2\": it is not a minicad drawing.".to_string())
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

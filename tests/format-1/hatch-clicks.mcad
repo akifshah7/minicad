@@ -1,0 +1,54 @@
+minicad drawing 1
+ltscale 1
+layer "0" color #f0f0f0 weight 0.25 type continuous on thawed unlocked
+current layer 0
+dimstyle "Standard" style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+current dimstyle 0
+next dimstyle 1
+next object 8
+followed 8
+object 0 layer 0
+  polyline closed -140,-60 -20,-60 -20,40 -140,40
+object 1 layer 0
+  circle -100,-10 10
+object 2 layer 0
+  circle -50,10 12
+object 3 layer 0
+  circle 60,0 40
+object 4 layer 0
+  circle 110,0 40
+object 5 layer 0
+  hatch lines 45 3 0,0 loop -140,-60 -20,-60 -20,40 -140,40 loop -110,-10,-1 -90,-10,-1 loop -62,10,-1 -38,10,-1
+  settled same
+  bound -79.875,24.875 shut
+  piece 0 0 forward
+  piece 0 1 forward
+  piece 0 2 forward
+  piece 0 3 forward
+  piece 1 0 backward
+  piece 2 0 backward
+  outside 0 forward
+  was 0 polyline closed -140,-60 -20,-60 -20,40 -140,40
+  was 1 circle -100,-10 10
+  was 2 circle -50,10 12
+object 6 layer 0
+  hatch solid 0,0 loop 85,31.22498999199199,0.4803844614152614 85,-31.22498999199199,0.4803844614152612
+  settled same
+  bound 85.125,-0.125 shut
+  piece 3 0 forward
+  piece 4 0 forward
+  outside 3 forward
+  outside 4 forward
+  was 3 circle 60,0 40
+  was 4 circle 110,0 40
+object 7 layer 0
+  hatch lines 0 6 0,0 loop 85,31.22498999199199,0.6290159310351968 20,0,0.629015931035197 85,-31.22498999199199,-0.4803844614152614
+  settled same
+  bound 30.125,-0.125 shut
+  piece 3 0 forward
+  piece 4 0 backward
+  outside 3 forward
+  outside 4 backward
+  was 3 circle 60,0 40
+  was 4 circle 110,0 40
+end 8
