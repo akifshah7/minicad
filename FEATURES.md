@@ -33,6 +33,7 @@ The sections after the first are the plan, in the order intended.
 - [ ] Pan without a middle button (keys or a held key with drag)
 - [ ] Keep the drawn drawing between frames so large drawings stay smooth on large screens
 - [ ] Take the screen's pixel density into account
+- [ ] `help` with room for every command and its short name: it has six lines, and short names were left out of them to make room for the dimension commands, `text`, `hatch` and `leader`
 
 ## 2. More to draw
 
@@ -86,9 +87,17 @@ The sections after the first are the plan, in the order intended.
 - [ ] Typed polar points (`50<30`, `@40<60`) by the same arithmetic: `50<30` is 50 times the cosine as the machine has it, 43.30127018922194, a step above the stored number nearest the true 43.3012701892219323...
 - [x] `delete` (`del`, `erase`) and the Delete key
 - [x] `move`, `copy` and `delete` with nothing selected ask what to act on first
+- [x] `stretch`: the two corners of a box, a base point and a second point; every end of a line, corner of a polyline and centre of a circle in the box goes from the one to the other, with snaps and a typed distance as for `move`, and what would move shown dashed
+- [x] An arc moves whole with both ends in the box and is left, and named, with one; an arc side of a polyline keeps its bulge; what is locked is left and counted; a box with nothing in it and a stretch that leaves a line no length are refused
+- [ ] `stretch` of an arc by one end; acting on the selection, or with objects taken out of the box; a typed length along ortho or a guide added as a displacement of its own
 - [ ] Undo and redo for everything; until then a `delete`, `move` or `copy` cannot be taken back, nor a `trim`, `extend`, `offset`, `fillet`, `chamfer` or `break` once its command has ended
 - [ ] Undo for `array`, `join` and `explode`, which have none of their own: the copies of an array have to be selected and deleted (the report names them), and `join` and `explode` are taken back only by each other
-- [ ] `rotate`, `mirror` and `scale` of the selection
+- [ ] Undo for `rotate`, `scale` and `stretch`, for a dimension, a text and a `textedit`, and for a change to a dimension style, which have none either; a hatch is taken back by `undo` only until `hatch` ends, and a leader not at all once its note is typed
+- [x] `rotate`: the selection turned about a base point by a typed angle, or by a point in that direction from the base point, with the selection shown dashed where a click would turn it; every coordinate the stored number nearest where the turn takes it, as in `array`
+- [x] `scale`: the selection made so many times the size about a base point; distances and radii multiplied in decimal and rounded once (12.7 by 3 is 38.1); arcs keep their angles and arc sides their bulge
+- [x] Refused with the reason, changing nothing: a turn of 0 or of whole turns, a factor of 0 or less, a factor of 1, a point where the factor is asked for
+- [ ] `mirror`
+- [ ] `rotate` and `scale` by reference (an angle or a length taken from the drawing); leaving a copy behind
 - [ ] Several copies in one run of `copy`; move or copy by a typed displacement with no base point
 - [ ] A selection box that stays put on the drawing when the view is zoomed or panned while it is dragged
 - [x] `trim`: the selection is the boundaries (asked for first if there is none); each click or typed point cuts the piece under it off a line, an arc or a circle, back to the nearest boundary on each side
@@ -191,13 +200,108 @@ The sections after the first are the plan, in the order intended.
 - [ ] Locked layers drawn fainter, so that what cannot be picked shows in the drawing and not only in the panel
 - [ ] The layer panel on the screen from the start, with only layer `0` (it would shift the drawing area of every picture and click script made so far)
 
-## 6. Dimensions and text
+## 6. Dimensions, text, hatching and leaders
 
-- [ ] Stroke font for text inside the drawing
-- [ ] `text`
-- [ ] Linear and aligned dimensions
-- [ ] Radius, diameter and angle dimensions
-- [ ] Dimension style (text height, arrow size, decimals)
+- [x] `dim`: two points and the place of the dimension line; above or below them it measures across, beside them up, and `h`, `v`, `a` say level, upright or aligned instead; `dal` starts aligned
+- [x] After Enter (or `o`) a line, an arc or a side of a polyline is pointed at, by a click or a typed point, and its two ends are measured
+- [x] The number is worked out from the two points whenever it is drawn or listed, never stored: to 9 decimals with no zeros at the end, across and up as a difference in decimal (0.1 to 0.3 reads 0.2)
+- [x] Drawn from strokes in drawing units: extension lines, dimension line, arrowheads (outside on a short dimension) and digits over the middle, read from the left or from below; the dimension a click would place is shown dashed
+- [x] Each point is attached to the end, corner or centre it is exactly on, however it was given, and is free if it is on none; the report and `list` say which
+- [x] Attached to the object itself, by a number the object keeps through every delete, and looked up again after every word and click: moved, stretched, trimmed, extended, the point goes where that end, corner or centre now is
+- [x] Broken, trimmed through the middle, exploded or joined, the point stays and is attached to the piece that has it; `undo` inside those commands gives it back
+- [x] A corner of a polyline rounded or cut off: the nearer new corner, and of two equally near the one that leaves the number as it was, so the width of a plate with a rounded corner reads what it read
+- [x] What it was on deleted: attached to another object with an end, corner or centre on the spot, else that point is free from then on, the dimension stays and the report says which point came loose
+- [x] The dimension line goes along where both points go the same way (a moved plate takes its dimensions with it, selected or not); an aligned line stays as far beside its points as it was; a dimension moved alone moves its line and stays on its points
+- [x] Copied or arrayed with what it measures, a dimension is attached to the copies; copied alone it is free; turned a quarter in an array, across becomes up
+- [x] A dimension is selected (a click anywhere on its lines or number), moved, copied, deleted, listed, put on a layer and given properties like any object; it follows from a locked, hidden or frozen layer; it gives no snap points
+- [x] Refused with the reason, changing nothing: trim, extend, offset, break, fillet, chamfer and join of a dimension; a level dimension of points straight above each other and an upright one of points that are level; two points on one spot; a circle or a dimension as the object to measure
+- [ ] A dimension point attached to the middle of a side or to a crossing (free now); a free point attached again without making the dimension anew; free points marked in the drawing
+- [ ] Deleting a dimension together with what it measures, by choice (it is left, with free points, now)
+- [ ] Dimensions that follow in the dashed outline of a move or stretch before the click
+- [ ] A dimension that measures along any direction (one turned by other than quarters becomes aligned)
+- [ ] The number moved off the middle, or put outside when it does not fit; dimensions in a row or from one base line
+- [ ] A dimension on a corner that two objects share, told which of them to follow (it follows the one drawn first); a width that reads what it read after `fillet` rounds the corner of two separate lines (the point goes to the new end of its line and the number is less; in a polyline it is kept)
+- [ ] Dimensions laid out once and kept until something changes: each is laid out again whenever it is drawn or pointed at, 5 ms a mouse move with 2000 of them
+- [x] Stroke font for text inside the drawing: capitals and small letters, digits, the signs of a keyboard, and `°`, `Ø`, `±`; each character as wide as it is, small letters two thirds as high with tails below the baseline
+- [x] `text` (`dt`): the point, the height, the angle, then the rest of the typed line as the text, spaces and all, with no word of it an option or a command; `left`, `centre` or `right` before the point; all of it on one line or asked for a thing at a time
+- [x] The height and the angle typed or pointed out: a point as far off as the text is high, a point the way it reads (two clicks on the ends of a line lay a label along it); Enter for the height of the last text and for no angle
+- [x] `mtext` (`mt`): a note of several lines, one for each line typed until Enter on an empty line, in the drawing from its first line on; 1.6 heights from line to line, each justified about the point
+- [x] `°`, `Ø`, `±` typed as they are or as `%%d`, `%%c`, `%%p`; `ø`, `⌀` and `º` taken for the signs; the window's own font has them, so the prompt and the history show them
+- [x] What is typed is shown dashed where it will be written, before Enter
+- [x] `textedit` (`ted`, `ed`): a text pointed at, typed at or selected, then `text` or `line N` and new words, `add` and a line, `remove N`, `height`, `angle` (a number or a point), `left`, `centre`, `right`, one after another until Enter; the point of the text stays
+- [x] A text is selected (a click on any line of it, a window round what is written, a crossing box that touches a stroke), moved, copied, deleted, arrayed, stretched whole by its point, listed, put on a layer and given properties like any object; `rotate` turns it with what it labels and `scale` multiplies its height
+- [x] Like a dimension it is drawn whole whatever its line type, gives no snap, and is refused by trim, extend, offset, break, fillet, chamfer and the dimension commands, each with the reason
+- [x] Refused with the reason, changing nothing: a height of 0 or less, Enter with no text, a note with no line, a character the font has not got; for `textedit`, what the text has already, a line number it has not, its only line taken out, an object that is not a text, a text on a locked layer
+- [ ] The old words put in the command line by `textedit`, to correct; the caret moved inside them
+- [ ] An empty line inside a note; a note wrapped to a width; top and middle justification; the distance between lines as a setting
+- [ ] Other fonts, bold and underline, letters with accents; text styles with a name, as dimensions have
+- [ ] An object snap onto the point of a text; the height, angle and justification of a text in the properties panel and in `match`
+- [ ] A note taken apart into single lines by `explode`; a text found and replaced by what it says
+- [ ] In a script, a text that begins with `#` or `!` given on a line of its own: it is taken for a comment or a mouse stand-in, and has to be on the line of its command
+- [x] `hatch` (`h`, `bh`): a point, clicked or typed, and the area it is in is hatched, then the next until Enter; `solid`, or `lines` with `angle` and `spacing` (measured square to the lines), set before the point and kept for the next; `undo` takes the last one back
+- [x] The area is found from the point: as far as the lines, arcs, circles and sides of polylines that can be seen shut it in, crossing, touching or meeting end to end, and running on past where they meet; an end that sticks in and a line from a hole to the outline bound nothing
+- [x] Whatever is closed inside the area is left clear, with all that is inside it; a point inside a hole hatches the hole up to what is inside that
+- [x] Text, dimensions, other hatches and layers that are off or frozen bound nothing; a locked layer does
+- [x] The outline of the area the mouse is in is shown dashed before the click, holes and all; nothing where a click would be refused; a click is taken with no snap
+- [x] Tied to the objects its outline runs along, by the numbers they keep, and worked out again from them after every word and click: a hole scaled, moved or stretched, an outline stretched, moved, trimmed or extended, and the hatch is the area they shut in now
+- [x] Which area it is: the one whose outside runs along the same objects the same way round, so the hatch of one part of two overlapping outlines stays in that part however they are moved
+- [x] A boundary exploded, joined, broken or filleted keeps its hatch, tied to the pieces and the arc that go round the same area; a hole deleted is filled; a hole moved out is no hole and is one again moved back
+- [x] A boundary that is opened leaves the hatch as drawn and tied, and it follows again once the same objects shut an area in (`undo` inside `trim` gives it back); an object of the outline deleted leaves it as drawn and tied to nothing; each is said once
+- [x] Moved, rotated or scaled with its boundary a hatch goes along, its lines turned or spread; alone it stays in the boundary and says so; copied or arrayed with its boundary the copy is tied to the copies, alone it is free
+- [x] An area that is not closed is refused with its gaps: how wide each is and from the end of which object to which end or object; each is ringed in red in the drawing, never smaller than can be seen, until the next point or the end of the command
+- [x] Refused with the reason, changing nothing: a point round which nothing closes, a point on an object, an area with a hatch of the same fill already, a spacing of 0 or less or too fine (more than 5000 lines), an angle or spacing that is no number; trim, extend, offset, break, fillet, chamfer, explode and the dimension commands on a hatch
+- [x] A hatch is selected (a ruled one on a line of it, a solid one anywhere in it, and after any other object within reach), moved, copied, deleted, listed, put on a layer and given properties like any object; drawn under everything else, a selected solid one tinted
+- [x] `list`: the fill, the area, the sides and holes of the outline, how many lines it is drawn as, and what it is tied to
+- [x] A word after `layer` and its option on one line is the name of a layer whatever else it could be (`layer delete HATCH` with no such layer says so, and does not start `hatch`)
+- [ ] The fill, angle or spacing of a hatch changed afterwards (now: delete and hatch again, or rotate or scale the hatch alone)
+- [ ] Named patterns, crossed lines, dashed lines; an origin for the lines other than 0,0; lines kept clear of text and dimensions
+- [ ] An area given by selecting its outline; a hatch that takes in an object drawn inside it later; a hatch tied again after an object of its outline was deleted
+- [ ] The gap of an open outline zoomed to; a gap closed for the hatch within a distance that is set
+- [ ] Finding areas in very large drawings without cutting every object against every other near it
+- [ ] A ruling drawn in full when its boundary has grown until it needs more than 5000 lines (every second or third line is drawn now)
+- [x] `leader` (`le`): a shape is pointed at for the arrow, then the next point of the line, then one more or Enter (or `note`), then the note, which is the rest of the typed line, spaces and all, with no word of it an option or a command; all of it on one line or asked for a thing at a time; `undo` takes a point back
+- [x] The arrow lands on the point of the outline nearest a click on a line, an arc, a circle or a polyline, or on a snap in reach that is on a shape (not the centre of a circle); a typed point means the nearest shape however far, past text, dimensions and hatching, and one that is on the shape is kept to the bit
+- [x] Drawn from strokes in the current dimension style: the line, an arrowhead of the style's length on the arrow point, the note at the style's height a gap past the last point, level, to the right of that point or ending at it when the line comes from the right; it stays in the style, changes with it, is put in another by `dimstyle put` and is counted with the dimensions of a style
+- [x] The shape under the mouse is marked while the arrow is asked for; the leader is shown dashed to where a click would put its next point, and with its note while that is typed
+- [x] Tied to the shape by a place on its outline (which side, how far along it or round it), looked up after every word and click: the shape moved, and the leader moves by as much to the digit; scaled, rotated or stretched, and the arrow is as far along or round as it was, with every other point and the note gone along by as much
+- [x] A shape trimmed or extended leaves the leader where it is while the spot is still there, and takes the arrow to the new end when it is cut away; broken, exploded, joined or with a corner rounded, the leader stays on the piece that has the spot, and lands on the arc where its corner was rounded away
+- [x] Moved, rotated or scaled with its shape a leader goes along; alone it keeps its arrow on the shape, has the rest where it was put and says so; copied or arrayed with its shape the copy is tied to the copy, alone it is free; its shape deleted, it stays as drawn, tied to nothing, and says so once
+- [x] A leader is selected (a click on its line or its note), moved, copied, deleted, arrayed, listed, put on a layer and given properties like any object; `rotate` and `scale` move its points and leave the note level and the sizes its style's; `stretch` moves its points that are in the box; `textedit` changes its note; `list` gives the note, the points, the sizes and the object the arrow is on
+- [x] Refused with the reason, changing nothing: Enter or `note` before a second point, Enter with no note, a point that is the one before again, an arrow on a text, a dimension, a hatch or a leader, a snap point on no shape, a character the font has not got, the note it has already for `textedit`; trim, extend, offset, break, fillet, chamfer, join, explode and the dimension commands on a leader
+- [ ] A note of several lines; a level stretch before the note added by itself; the note above the line; arrowheads of other shapes, a dot or none
+- [ ] A leader that points at nothing, at a text or a dimension, or into an area; a leader tied again after its shape was deleted; several arrows to one note
+- [ ] An arrow that goes back when the trim that cut its spot away is undone; leaders that follow in the dashed outline of a move or stretch before the click
+- [ ] An arrow on a circle that goes round when the circle is turned about its own centre
+- [ ] An arrowhead made to fit a first stretch of the line that is shorter than it (it is drawn its full length now)
+- [x] `dimradius` and `dimdiameter`: a circle, an arc or an arc side of a polyline is pointed at, then the text is placed; the line lies along the way from the centre to the text, with `R` or `Ø` before the number; arrowheads outside where they do not fit; an arc carried on to an arrowhead past its end
+- [x] `dimangular`: two lines or straight sides are pointed at, then the arc is placed, and the place says which of the four angles between them is measured; after Enter (or `c`) a corner and a point on each side; the number in degrees to 9 decimals with `°`, outside the middle of the arc; extension lines to the arc where a line does not reach it
+- [x] A radius or a diameter is attached to the circle or arc itself and reads its radius as it now is: scaled, moved, stretched, trimmed or broken it is the same object; joined, exploded, or with another corner of its polyline rounded, the arc with the same centre and radius takes over; deleted, another on the spot does, else the dimension stays, reads what it read and the report says so
+- [x] An angle is attached by four points, two on each line, looked up as the points of `dim` are: trimmed, extended, broken or with its corner rounded the angle is as it was, and a rotated line changes it; which of the four angles is kept as the way along each line from the corner, so it holds however the lines turn
+- [x] Lines made parallel by a later edit: the angle dimension stays, shows its number alone (0° or 180°) and has its arc again when they are not
+- [x] The text of a radius or a diameter goes along with the centre and keeps its side when the radius changes (outside: as far from the circle as it was put); the arc of an angle stays as far from the corner and as far round in proportion; either moved by itself is where it is put
+- [x] Copied or arrayed with what they measure, both are attached to the copies; rotated or scaled with it, they read what they read
+- [x] When a dimension command asks for an object, a click or a typed point on a spot where a dimension lies on what it measures means the object
+- [x] Refused with the reason, changing nothing: parallel lines, two opposite sides of one polyline, the first line again, a circle, an arc or an arc side as a line of an angle, a corner and two points in one line, a place for the arc on one of the lines or on the corner, a line or a straight side for a radius, text on the centre, a dimension as the thing to measure
+- [x] `Ø` in the window's own font, so that the history and `list` show it
+- [ ] The angle an arc spans; angles of more than 180 degrees
+- [ ] A centre mark; the text of a radius level at the end of a bent line; the number of an angle moved along its arc
+- [ ] A dimension put on the arc that `fillet` adds between two lines, by itself
+- [ ] Two arcs of one circle told apart when a radius or a diameter looks for its arc after a join or an explode (the first drawn is taken)
+- [ ] An angle let go of at both ends of a line that is deleted: where the two lines share a corner, that end stays attached to the line that is left and moves with it
+- [x] Dimension styles: named, each with the size of the arrowheads, the height of the text, the gap between the dimension line and the text, a number of decimals, and units (millimetres or inches, decimal or fractional); `Standard` is always there and draws as dimensions were drawn before
+- [x] `dimstyle` (`dst`): `new` (a copy of the current style), `set` the style new dimensions are drawn in, `arrow`, `text`, `gap`, `decimals`, `units`, `rename`, `delete` (with the style its dimensions take), `put` the selected dimensions in a style, `panel`, `list`
+- [x] A style changed is given to every dimension drawn in it at once; a copy, an array or a turn of a dimension is in the style of the original
+- [x] Rounding is in the writing only: what a dimension measures is worked out from its points each time, a half goes up, the rounding is done in decimal (2.675 to two places is 2.68), and `list` gives `reads 56.9 (measures 56.911688245)` when the two differ
+- [x] Inches are the length divided by 25.4 with `"` after it; fractions are in lowest terms to the nearest 1/2 to 1/512, as many halvings as the style has decimals; an angle is in decimal degrees in every style
+- [x] The dimension style panel, under the layer panel once there is a style besides `Standard`: a row for each style (a click makes it current, the wheel moves a list of more than four), the five settings of the current style with arrowheads that step them and values that are asked for when clicked, and New, Rename and Delete
+- [x] Refused with the reason, changing nothing: an arrow or a text height of 0 or less, a gap below 0, a size above 1000, decimals that are not a whole number from 0 to 9, a unit that is none of the four words, a name that is taken or cannot be, `Standard` renamed or deleted, the current style deleted, a style deleted from under its dimensions, `put` without a dimension selected; a line with a mistake is taken back whole
+- [ ] A dimension with a setting of its own apart from its style; `match` and the properties panel for the style of a dimension or a leader
+- [ ] Zeros kept at the end (`5.00`); a number of decimals for angles of their own; feet and inches; a tolerance after the number
+- [ ] The offsets of the extension lines as settings; a scale for all the sizes of a style at once; arrowheads of other shapes
+- [ ] The settings of a style that is not the current one in the panel; a style made by typing its settings on one line
+- [ ] A unit for the drawing, so that one made in inches can be dimensioned: a style in inches takes the drawing to be in millimetres and divides by 25.4
+- [ ] A number rounded from the whole measurement: it is rounded from the 9 decimals `list` shows, so a length that falls short of a half step only past its ninth decimal is rounded up
+- [ ] Room for the layers when the dimension style panel is shown: at 1280 by 800 with three styles the layer panel has rows for eight layers where it had nineteen
 
 ## 7. Measuring
 

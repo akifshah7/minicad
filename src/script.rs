@@ -81,6 +81,7 @@ pub fn parse_line(line: &str) -> Result<Vec<Event>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dimstyle::Style;
     use crate::lineweight::lw;
     use crate::app::App;
     use crate::drawing::{Entity, Vertex};
@@ -121,7 +122,8 @@ mod tests {
 
     /// Every script in `examples/`, played line by line: each object has
     /// its layer written down after every line, and a script that makes no
-    /// layers leaves a window with no layer panel and everything on `0`.
+    /// layers and no dimension styles leaves a window with no panels
+    /// beside the drawing and everything on `0`.
     #[test]
     fn every_example_keeps_each_object_on_a_layer() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/examples");
@@ -137,14 +139,26 @@ mod tests {
                 }
                 assert!(app.drawing.in_step_now(), "{name}:{}", number + 1);
             }
-            // Only this one makes layers; the scripts that follow it have none when played
-            // alone, and the layers they try to make are refused.
-            let layered = name == "layers.cmd";
+            // Only these make layers: the layers example, the dimensions examples, which put
+            // their dimensions on one, the text example, which puts its text on another, and
+            // the hatch example, which has one for its hatching, and the leader example,
+            // which draws the same bracket.
+            // The scripts that follow the first have none when played alone, and the layers
+            // they try to make are refused.
+            let layered = ["layers.cmd", "dims.cmd", "dims-bracket.cmd", "dimstyle.cmd", "text.cmd", "hatch.cmd", "leader.cmd"].contains(&name.as_str());
             assert_eq!(app.drawing.layered(), layered, "{name}");
-            assert_eq!(app.layout.layers.w() > 0, layered, "{name}");
+            // And only the three dimension style examples make styles, which bring the
+            // dimension style panel and the layer panel above it.
+            let styled = name.starts_with("dimstyle");
+            assert_eq!(app.drawing.styled(), styled, "{name}");
+            assert_eq!((app.layout.layers.w() > 0, app.layout.styles.h() > 0), (layered || styled, styled), "{name}");
             if !layered {
-                assert_eq!(app.layout, crate::app::Layout::new(1280, 800, 2), "{name}");
                 assert!((0..app.drawing.entities.len()).all(|i| app.drawing.layer_of(i) == 0), "{name}");
+            }
+            if !layered && !styled {
+                assert_eq!(app.layout, crate::app::Layout::new(1280, 800, 2), "{name}");
+                // every dimension is drawn as dimensions were before there were styles
+                assert!(app.drawing.entities.iter().filter_map(Entity::style).all(|style| style == Style::STANDARD), "{name}");
             }
             // And none gives an object anything of its own: the two that do are played after
             // the plate, not alone.
@@ -892,6 +906,8 @@ mod tests {
             Entity::Polyline { verts, closed } => {
                 Entity::Polyline { verts: verts.iter().map(|v| Vertex { p: at(v.p), bulge: v.bulge }).collect(), closed: *closed }
             }
+            Entity::Dimension { a, b, at: line, kind, .. } => Entity::Dimension { a: at(*a), b: at(*b), at: at(*line), kind: *kind, style: Style::STANDARD },
+            Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Hatch { .. } | Entity::Leader { .. } => entity.clone(),
         }
     }
 
@@ -1708,5 +1724,519 @@ mod tests {
         assert_eq!(aim.point, Point::new(20.0, -4.0));
         let key = |x: f64, y: f64| outline(&[(x, y, 0.0), (x + 10.0, y, 0.0), (x + 10.0, y + 8.0, 0.0), (x, y + 8.0, 0.0)], true);
         assert_eq!(app.commands.carried(aim.point, &app.drawing), [key(4.0, 20.0), key(-20.0, 4.0), key(-4.0, -20.0)]);
+    }
+
+    /// `examples/dims.cmd`: a plate with four dimensions, and a copy of it
+    /// moved and stretched. The dimensions of the copy read the copy as it
+    /// now is, and their lines are beside it as they were beside the
+    /// original; those of the original have not changed.
+    #[test]
+    fn the_dims_example_moves_and_stretches_a_plate_and_its_dimensions_follow_at_any_zoom() {
+        use crate::dimension::Measure;
+        let runs: Vec<App> = ["", "zoom 0.01", "zoom 250"]
+            .iter()
+            .map(|view| {
+                let mut app = App::new(1280, 800, 2);
+                play(&mut app, view);
+                play(&mut app, include_str!("../examples/dims.cmd"));
+                assert_eq!(errors(&app), [""; 0], "after {view:?}");
+                app
+            })
+            .collect();
+        let app = &runs[0];
+        let e = &app.drawing.entities;
+        assert_eq!(e.len(), 14);
+        let p = Point::new;
+        let dim = |a: Point, b: Point, at: Point, kind: Measure| Entity::Dimension { a, b, at, kind, style: Style::STANDARD };
+        let reads = |i: usize| e[i].reads().unwrap_or_else(|| panic!("object {} is {:?}", i + 1, e[i]));
+        // the original and its four dimensions, as typed
+        assert_eq!(e[0], Entity::straight(vec![p(0.0, 0.0), p(100.0, 0.0), p(100.0, 36.0), p(93.0, 60.0), p(0.0, 60.0)], true));
+        assert_eq!(e[3], dim(p(0.0, 0.0), p(100.0, 0.0), p(50.0, -12.0), Measure::Level));
+        assert_eq!(e[4], dim(p(0.0, 60.0), p(0.0, 0.0), p(-12.0, 30.0), Measure::Upright));
+        assert_eq!(e[5], dim(p(20.0, 30.0), p(80.0, 30.0), p(50.0, 14.0), Measure::Level));
+        assert_eq!(e[6], dim(p(100.0, 36.0), p(93.0, 60.0), p(105.0, 66.0), Measure::Aligned));
+        assert_eq!([3, 4, 5, 6].map(reads), ["100", "60", "60", "25"]);
+        // the copy: 110 lower, moved 150 to the right, its right-hand end 25 longer
+        assert_eq!(e[7], Entity::straight(vec![p(150.0, -110.0), p(275.0, -110.0), p(275.0, -74.0), p(243.0, -50.0), p(150.0, -50.0)], true));
+        assert_eq!(e[8], Entity::Circle { center: p(170.0, -80.0), radius: 6.0 });
+        assert_eq!(e[9], Entity::Circle { center: p(230.0, -80.0), radius: 6.0 });
+        // its width reads 125, on a line 12 below it still, which was not stretched
+        assert_eq!(e[10], dim(p(150.0, -110.0), p(275.0, -110.0), p(200.0, -122.0), Measure::Level));
+        // its height and the distance between its holes are what they were, 150 further right
+        assert_eq!(e[11], dim(p(150.0, -50.0), p(150.0, -110.0), p(138.0, -80.0), Measure::Upright));
+        assert_eq!(e[12], dim(p(170.0, -80.0), p(230.0, -80.0), p(200.0, -96.0), Measure::Level));
+        // the cut corner reads 40 where it read 25, on a line as far outside it as before
+        assert_eq!([10, 11, 12, 13].map(reads), ["125", "60", "60", "40"]);
+        let Entity::Dimension { a, b, at, kind: Measure::Aligned, .. } = e[13] else { panic!("{:?}", e[13]) };
+        assert_eq!((a, b), (p(275.0, -74.0), p(243.0, -50.0)));
+        let off = |a: Point, b: Point, at: Point| ((at.y - a.y) * (b.x - a.x) - (at.x - a.x) * (b.y - a.y)) / a.dist(b);
+        assert_eq!(off(p(100.0, 36.0), p(93.0, 60.0), p(105.0, 66.0)), -13.2);
+        assert!((off(a, b, at) + 13.2).abs() < 1e-12, "{}", off(a, b, at));
+        // each dimension of the copy is attached to the copy
+        for (i, on) in [(10, [7, 7]), (11, [7, 7]), (12, [8, 9]), (13, [7, 7])] {
+            let held = [0, 1].map(|nth| app.drawing.place_of(app.drawing.ties(i)[nth].unwrap()).unwrap());
+            assert_eq!(held, on, "object {}", i + 1);
+        }
+        assert_eq!([0, 1].map(|nth| app.drawing.place_of(app.drawing.ties(3)[nth].unwrap()).unwrap()), [0, 0]);
+        // list read the width and the cut corner of the copy, then the width of the original
+        let heads: Vec<String> = listed(app).iter().map(|l| l.split("   ").next().unwrap().to_string()).collect();
+        assert_eq!(
+            heads,
+            [
+                "object 11 of 14, on layer DIMS: dimension, level, reads 125",
+                "object 14 of 14, on layer DIMS: dimension, aligned, reads 40",
+                "object 4 of 14, on layer DIMS: dimension, level, reads 100",
+            ]
+        );
+        // and all of it is the same whatever the zoom was
+        for other in &runs[1..] {
+            assert_eq!(other.drawing.entities, app.drawing.entities);
+            assert_eq!(listed(other), listed(app));
+        }
+    }
+
+    /// `examples/dims-bracket.cmd`: a bracket with a radius, a diameter
+    /// and an angle on it, and a copy of it whose hole is scaled and whose
+    /// slotted leg is rotated. The dimensions of the copy read the copy as
+    /// it now is; those of the original have not changed.
+    #[test]
+    fn the_bracket_example_scales_a_hole_and_rotates_a_leg_and_its_dimensions_follow_at_any_zoom() {
+        let runs: Vec<App> = ["", "zoom 0.01", "zoom 250"]
+            .iter()
+            .map(|view| {
+                let mut app = App::new(1280, 800, 2);
+                play(&mut app, view);
+                play(&mut app, include_str!("../examples/dims-bracket.cmd"));
+                assert_eq!(errors(&app), [""; 0], "after {view:?}");
+                app
+            })
+            .collect();
+        let app = &runs[0];
+        let e = &app.drawing.entities;
+        assert_eq!(e.len(), 16);
+        let p = Point::new;
+        let reads: Vec<String> = e.iter().filter_map(Entity::reads).collect();
+        assert_eq!(reads, ["R4", "\u{d8}5", "30\u{b0}", "R4", "\u{d8}8", "45\u{b0}"]);
+        // the original: the radius is that of the arc side that rounds the lower right
+        // corner of the fixed leg, the diameter that of the hole, as typed
+        let Entity::Radial { center, radius, at, across: false, sweep: Some((start, end)), .. } = e[5] else { panic!("{:?}", e[5]) };
+        assert!(center.dist(p(56.0, -2.0)) < 1e-12 && (radius - 4.0).abs() < 1e-12, "{center:?} {radius}");
+        assert!((start - 270.0).abs() < 1e-9 && end.rem_euclid(360.0) < 1e-9, "{start} {end}");
+        assert_eq!(at, p(70.0, -14.0));
+        assert_eq!(e[6], Entity::Radial { center: p(46.0, 0.0), radius: 2.5, at: p(38.0, -16.0), across: true, sweep: None, style: Style::STANDARD });
+        // the angle: between the top of the fixed leg, from the corner to the right, and
+        // the lower side of the slotted one, on an arc 30 from where they meet
+        let Entity::Angular { legs, back, at, .. } = e[7] else { panic!("{:?}", e[7]) };
+        assert_eq!((legs[0], back), ([p(56.0, 6.0), p(-6.0, 6.0)], [true, false]));
+        let corner = crate::dimension::corner(legs).unwrap();
+        assert!((corner.x - (12.0 + 6.0 * 3f64.sqrt())).abs() < 1e-12 && corner.y == 6.0, "{corner:?}");
+        assert!((corner.dist(at) - 30.0).abs() < 1e-12);
+        // the copy, 95 to the right: its hole is 1.6 times the size about its own centre,
+        // and the text of its diameter is as far outside the hole as it was put
+        assert_eq!(e[9], Entity::Circle { center: p(141.0, 0.0), radius: 4.0 });
+        let Entity::Radial { center, radius, at, across: true, sweep: None, .. } = e[14] else { panic!("{:?}", e[14]) };
+        assert_eq!((center, radius), (p(141.0, 0.0), 4.0));
+        let outside = p(46.0, 0.0).dist(p(38.0, -16.0)) - 2.5;
+        assert!((center.dist(at) - 4.0 - outside).abs() < 1e-12, "{at:?}");
+        // its slotted leg is at 45 degrees now, and so is the angle, on an arc 30 from the
+        // new corner and half way round, as it was put
+        let Entity::Angular { legs, back, at, .. } = e[15] else { panic!("{:?}", e[15]) };
+        assert_eq!((legs[0], back), ([p(151.0, 6.0), p(89.0, 6.0)], [true, false]));
+        assert_eq!(legs[1][0].x, 95.0);
+        let corner = crate::dimension::corner(legs).unwrap();
+        assert!((corner.dist(at) - 30.0).abs() < 1e-9 && at.dist(corner.polar(30.0, 22.5)) < 1e-9, "{corner:?} {at:?}");
+        // its radius is what it was, 95 further right
+        assert!(matches!(e[13], Entity::Radial { at, .. } if at == p(165.0, -14.0)));
+        // each dimension is attached to its own bracket
+        let held = |i: usize| app.drawing.ties(i).map(|tie| tie.and_then(|tie| app.drawing.place_of(tie)));
+        assert_eq!([held(5), held(6), held(7)], [[Some(0), None, None, None], [Some(1), None, None, None], [Some(0), Some(0), Some(3), Some(3)]]);
+        assert_eq!([held(13), held(14), held(15)], [[Some(8), None, None, None], [Some(9), None, None, None], [Some(8), Some(8), Some(11), Some(11)]]);
+        // list read the three of the copy and then the three of the original
+        let heads: Vec<String> = listed(app).iter().map(|l| l.split("   ").next().unwrap().to_string()).collect();
+        assert_eq!(
+            heads,
+            [
+                "object 14 of 16, on layer DIMS: dimension, radius, reads R4",
+                "object 15 of 16, on layer DIMS: dimension, diameter, reads \u{d8}8",
+                "object 16 of 16, on layer DIMS: dimension, angle, reads 45\u{b0}",
+                "object 6 of 16, on layer DIMS: dimension, radius, reads R4",
+                "object 7 of 16, on layer DIMS: dimension, diameter, reads \u{d8}5",
+                "object 8 of 16, on layer DIMS: dimension, angle, reads 30\u{b0}",
+            ]
+        );
+        // and all of it is the same whatever the zoom was
+        for other in &runs[1..] {
+            assert_eq!(other.drawing.entities, app.drawing.entities);
+            assert_eq!(listed(other), listed(app));
+        }
+    }
+
+    /// `examples/dimstyle.cmd`: a bracket dimensioned in a style of
+    /// millimetres to one decimal, and a copy of it in a style of inches
+    /// as fractions with larger text and arrowheads. The hole of each is
+    /// then scaled and the slotted leg of each rotated, and the dimensions
+    /// of both styles follow: what each measures is the same in both, to
+    /// the last digit.
+    #[test]
+    fn the_dimension_style_example_writes_a_bracket_in_millimetres_and_its_copy_in_inches_at_any_zoom() {
+        use crate::dimstyle::{Form, Unit};
+        let runs: Vec<App> = ["", "zoom 0.01", "zoom 250"]
+            .iter()
+            .map(|view| {
+                let mut app = App::new(1280, 800, 2);
+                play(&mut app, view);
+                play(&mut app, include_str!("../examples/dimstyle.cmd"));
+                assert_eq!(errors(&app), [""; 0], "after {view:?}");
+                app
+            })
+            .collect();
+        let app = &runs[0];
+        let (d, e) = (&app.drawing, &app.drawing.entities);
+        assert_eq!(e.len(), 20);
+        let names: Vec<&str> = d.dim_styles().iter().map(|named| named.name.as_str()).collect();
+        assert_eq!((names, d.dim_current()), (vec!["Standard", "MM", "INCH"], 1));
+        let (mm, inch) = (d.dim_styles()[1].style, d.dim_styles()[2].style);
+        assert_eq!(mm, Style { id: 1, arrow: 2.5, height: 2.5, gap: 0.6, decimals: 1, unit: Unit::Mm, form: Form::Decimal });
+        assert_eq!(inch, Style { id: 2, arrow: 3.5, height: 4.0, gap: 1.0, decimals: 4, unit: Unit::Inch, form: Form::Fractional });
+        // the five dimensions of the original are in MM, those of the copy in INCH, and each
+        // carries the settings of its style as they are now
+        assert_eq!((d.drawn_in(0), d.drawn_in(1), d.drawn_in(2)), (vec![], vec![5, 6, 7, 8, 9], vec![15, 16, 17, 18, 19]));
+        assert!((5..10).all(|i| e[i].style() == Some(mm)) && (15..20).all(|i| e[i].style() == Some(inch)));
+        let reads: Vec<String> = e.iter().filter_map(Entity::reads).collect();
+        // after the hole is scaled by 1.6 and the leg turned 15 degrees further: the hole of 8
+        // and the legs 45 degrees apart, in millimetres and in sixteenths of an inch
+        assert_eq!(reads, ["R4", "\u{d8}8", "45\u{b0}", "66", "56.9", "R3/16\"", "\u{d8}5/16\"", "45\u{b0}", "2 5/8\"", "2 1/4\""]);
+        // what they measure: the radius, the diameter, the angle, the length and the height,
+        // the same for the copy 110 further right, and none of it rounded
+        let measured: Vec<f64> = e.iter().filter_map(Entity::measures).collect();
+        let height = 72.0 * 0.5f64.sqrt() + 6.0;
+        for (i, want) in [4.0, 8.0, 45.0, 66.0, height].into_iter().enumerate() {
+            assert!((measured[i] - want).abs() < 1e-12 && (measured[i + 5] - want).abs() < 1e-12, "{i}: {} {}", measured[i], measured[i + 5]);
+        }
+        assert_eq!(measured[4].to_bits(), measured[9].to_bits());
+        assert!((measured[4] - 56.911688245431421).abs() < 1e-12);
+        // the same example stopped before the two edits: the hole of 5 and the legs 30 degrees
+        // apart, so it is the edits the dimensions followed, in the style each was already in
+        let script = include_str!("../examples/dimstyle.cmd");
+        let (drawn, edits) = script.split_at(script.find("# the two edits").unwrap());
+        let mut early = App::new(1280, 800, 2);
+        play(&mut early, drawn);
+        let reads: Vec<String> = early.drawing.entities.iter().filter_map(Entity::reads).collect();
+        assert_eq!(reads, ["R4", "\u{d8}5", "30\u{b0}", "66", "44.2", "R3/16\"", "\u{d8}3/16\"", "30\u{b0}", "2 5/8\"", "1 3/4\""]);
+        assert!((15..20).all(|i| early.drawing.entities[i].style() == Some(inch)));
+        play(&mut early, edits);
+        assert_eq!(errors(&early), [""; 0]);
+        assert_eq!(&early.drawing.entities, e);
+        // the text of each is as high as its style says
+        let high = |i: usize| {
+            let [low, _, _, up] = e[i].drawn().unwrap().text_box;
+            (low.dist(up) * 1e9).round() / 1e9
+        };
+        assert!((5..10).all(|i| high(i) == 2.5) && (15..20).all(|i| high(i) == 4.0));
+        // the panel lists the three styles and shows the settings of MM
+        assert_eq!(app.style_rows().len(), 3);
+        assert_eq!(app.settings_heading(), "Settings of MM");
+        assert_eq!(app.layout, crate::app::Layout::with_panels(1280, 800, 2, true, 3));
+        // and the view it is drawn in makes no difference to any of it
+        for other in &runs[1..] {
+            assert_eq!(&other.drawing.entities, e);
+            assert_eq!(other.drawing.dim_styles(), d.dim_styles());
+        }
+    }
+
+    /// `examples/text.cmd`: the bracket with a label that was written level
+    /// and turned with its leg, and a note that was moved, scaled and
+    /// changed. What is kept of both is the same at any zoom.
+    #[test]
+    fn the_text_example_writes_a_label_along_the_leg_and_a_note_beside_the_bracket_at_any_zoom() {
+        use crate::text::Justify;
+        let runs: Vec<App> = ["", "zoom 0.01", "zoom 250"]
+            .iter()
+            .map(|view| {
+                let mut app = App::new(1280, 800, 2);
+                play(&mut app, view);
+                play(&mut app, include_str!("../examples/text.cmd"));
+                assert_eq!(errors(&app), [""; 0], "after {view:?}");
+                app
+            })
+            .collect();
+        let app = &runs[0];
+        let (d, e) = (&app.drawing, &app.drawing.entities);
+        assert_eq!(e.len(), 10);
+        // the label: written at 42,3 reading level, then turned 30 and 15 degrees about the
+        // pivot with the leg and its slot. It reads at 45 degrees, from where 42,3 has gone.
+        let Entity::Text { at, height, angle, justify, lines } = &e[5] else { panic!("{:?}", e[5]) };
+        assert_eq!((*height, *angle, *justify, lines.as_slice()), (2.4, 45.0, Justify::Centre, &["SLOT 4 WIDE".to_string()][..]));
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        assert!((at.x - 39.0 * h).abs() < 1e-12 && (at.y - 45.0 * h).abs() < 1e-12, "{at:?}");
+        // its baseline runs along the slot: both ends are as far from the long side of it
+        let Entity::Polyline { verts, .. } = &e[4] else { panic!() };
+        let off_slot = |p: Point| {
+            let (a, b) = (verts[2].p, verts[3].p);
+            ((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)) / a.dist(b)
+        };
+        let written = e[5].written().unwrap();
+        let [low_left, low_right, ..] = written.boxes[0];
+        assert!((off_slot(low_left) - off_slot(low_right)).abs() < 1e-12);
+        // 1 clear of the slot, less the room under the baseline; and inside the leg, whose edge is 4 from the slot
+        assert!((off_slot(low_left).abs() - (1.0 - 2.4 / 3.0)).abs() < 1e-9, "{}", off_slot(low_left));
+        // the note: written 3 high at 62,40, moved 4 down, made 0.8 times the size about its
+        // own point, its fourth line given new words and a fifth added
+        assert_eq!(
+            e[9],
+            Entity::Text {
+                at: Point::new(62.0, 36.0),
+                height: 2.4,
+                angle: 0.0,
+                justify: Justify::Left,
+                lines: ["NOTES", "1. Hole \u{d8}8 \u{b1}0.1 through", "2. Leg set at 45\u{b0} to the strap", "3. Break all edges 0.5 max", "4. Finish: zinc plated"]
+                    .map(str::to_string)
+                    .to_vec(),
+            }
+        );
+        // both are on the layer TEXT, the dimensions on DIMS, and they read what the bracket was passed with
+        let layer = |i: usize| d.layer(i).name.as_str();
+        assert_eq!([layer(5), layer(9), layer(6), layer(0)], ["TEXT", "TEXT", "DIMS", "0"]);
+        let reads: Vec<String> = e.iter().filter_map(Entity::reads).collect();
+        assert_eq!(reads, ["R4", "\u{d8}8", "45\u{b0}"]);
+        // and the view it is drawn in makes no difference to any of it
+        for other in &runs[1..] {
+            assert_eq!(&other.drawing.entities, e);
+        }
+    }
+
+    /// `examples/hatch.cmd` and the two scripts played after it: the
+    /// bracket with its strap ruled and the overlap round the pivot filled
+    /// in, then its hole scaled, then its strap stretched. Each hatch is
+    /// the area between the objects it is tied to, as they are at the
+    /// time, and the same at any zoom.
+    #[test]
+    fn the_hatch_example_rules_the_strap_round_its_hole_and_follows_the_hole_and_the_strap_at_any_zoom() {
+        use crate::hatch::{self, Fill};
+        const PI: f64 = std::f64::consts::PI;
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9 * (1.0 + b.abs());
+        let mut runs: Vec<App> = ["", "zoom 0.01", "zoom 250"]
+            .iter()
+            .map(|view| {
+                let mut app = App::new(1280, 800, 2);
+                play(&mut app, view);
+                play(&mut app, include_str!("../examples/hatch.cmd"));
+                assert_eq!(errors(&app), [""; 0], "after {view:?}");
+                app
+            })
+            .collect();
+        // The strap is 12 high, from the edge of the leg, where x - y is 6 times the root of
+        // 2, to x = 60, less what the two rounded corners leave off and less the hole.
+        let strap = |length: f64, hole: f64| 12.0 * (length - 6.0 * std::f64::consts::SQRT_2) - 2.0 * (16.0 - PI * 4.0) - PI * hole * hole;
+        {
+            let (d, e) = (&runs[0].drawing, &runs[0].drawing.entities);
+            assert_eq!(e.len(), 11);
+            // the solid one first, where the leg lies over the strap, clear of the pivot hole
+            let Entity::Hatch { loops, fill, origin } = &e[9] else { panic!("{:?}", e[9]) };
+            assert_eq!((*fill, *origin, hatch::holes(loops)), (Fill::Solid, Point::ORIGIN, 1));
+            assert_eq!(d.boundary_of(9), Some(vec![0, 2, 3]));
+            assert!(hatch::inside(loops, Point::new(1.0, 3.5)) && !hatch::inside(loops, Point::new(0.5, 0.5)) && !hatch::inside(loops, Point::new(20.0, 0.0)));
+            // then the ruled one: the strap to the right of the leg, clear of the hole
+            let Entity::Hatch { loops, fill, .. } = &e[10] else { panic!("{:?}", e[10]) };
+            assert_eq!((*fill, hatch::holes(loops)), (Fill::Lines { angle: 135.0, spacing: 2.0 }, 1));
+            assert_eq!(d.boundary_of(10), Some(vec![0, 1, 3]));
+            assert!(near(e[10].area().unwrap(), strap(60.0, 4.0)), "{:?}", e[10].area());
+            assert!(hatch::inside(loops, Point::new(30.0, 3.0)) && !hatch::inside(loops, Point::new(46.0, 3.0)) && !hatch::inside(loops, Point::new(4.0, 2.0)));
+            // its lines stop at the hole: none of them has a point inside it
+            let lines = e[10].strokes().unwrap();
+            assert_eq!(lines.len(), 28);
+            assert!(lines.iter().all(|&(from, to)| crate::geom::dist_to_segment(Point::new(46.0, 0.0), from, to) >= 4.0 - 1e-9));
+            // both on the layer HATCH; the dimensions read what the bracket was passed with
+            assert_eq!([9, 10, 6, 0].map(|i| d.layer(i).name.as_str()), ["HATCH", "HATCH", "DIMS", "0"]);
+            assert_eq!(e.iter().filter_map(Entity::reads).collect::<Vec<_>>(), ["R4", "\u{d8}8", "45\u{b0}"]);
+        }
+        // the hole scaled: the hatch has the larger hole in it, and nothing else is different
+        let solid = runs[0].drawing.entities[9].clone();
+        for app in &mut runs {
+            play(app, include_str!("../examples/hatch-scaled.cmd"));
+            assert_eq!(errors(app), [""; 0]);
+        }
+        {
+            let (d, e) = (&runs[0].drawing, &runs[0].drawing.entities);
+            assert_eq!(e[1], Entity::Circle { center: Point::new(46.0, 0.0), radius: 5.0 });
+            assert!(near(e[10].area().unwrap(), strap(60.0, 5.0)));
+            let lines = e[10].strokes().unwrap();
+            assert!(lines.iter().all(|&(from, to)| crate::geom::dist_to_segment(Point::new(46.0, 0.0), from, to) >= 5.0 - 1e-9));
+            assert_eq!((d.boundary_of(10), &e[9]), (Some(vec![0, 1, 3]), &solid));
+            assert_eq!(e.iter().filter_map(Entity::reads).collect::<Vec<_>>(), ["R4", "\u{d8}10", "45\u{b0}"]);
+        }
+        // the strap stretched by 12: the hatch is as much longer
+        for app in &mut runs {
+            play(app, include_str!("../examples/hatch-stretched.cmd"));
+            assert_eq!(errors(app), [""; 0]);
+        }
+        let e = &runs[0].drawing.entities;
+        assert!(near(e[10].area().unwrap(), strap(72.0, 5.0)));
+        assert!(e[10].bounds().max.dist(Point::new(72.0, 6.0)) < 1e-12);
+        // the solid one is tied to the strap too, and was worked out again from the longer
+        // side: the same area, to a rounding
+        assert!(near(e[9].area().unwrap(), solid.area().unwrap()) && near(solid.area().unwrap(), 148.903758858));
+        // and the view it was all done in makes no difference to any of it
+        for other in &runs[1..] {
+            assert_eq!(&other.drawing.entities, e);
+        }
+    }
+
+    /// `examples/hatch-clicks.cmd`: three areas hatched by clicks, a hole
+    /// made smaller, and at the end the mouse in a fourth area with `hatch`
+    /// asking, which shows that area's outline.
+    #[test]
+    fn the_hatch_clicks_example_hatches_what_is_clicked_in_and_shows_what_a_click_would_hatch() {
+        use crate::hatch::{self, Fill};
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, include_str!("../examples/hatch-clicks.cmd"));
+        assert_eq!(errors(&app), [""; 0]);
+        let (d, e) = (&app.drawing, &app.drawing.entities);
+        assert_eq!(e.len(), 8);
+        let fills: Vec<Fill> = e[5..].iter().map(|hatch| match hatch { Entity::Hatch { fill, .. } => *fill, other => panic!("{other:?}") }).collect();
+        assert_eq!(fills, [Fill::Lines { angle: 45.0, spacing: 3.0 }, Fill::Solid, Fill::Lines { angle: 0.0, spacing: 6.0 }]);
+        assert_eq!([5, 6, 7].map(|i| d.boundary_of(i)), [Some(vec![0, 1, 2]), Some(vec![3, 4]), Some(vec![3, 4])]);
+        // the plate less its two holes, the larger of which is half the size it was hatched round
+        assert_eq!(e[1], Entity::Circle { center: Point::new(-100.0, -10.0), radius: 10.0 });
+        let pi = std::f64::consts::PI;
+        assert!((e[5].area().unwrap() - (12000.0 - pi * 100.0 - pi * 144.0)).abs() < 1e-6);
+        // the part of both circles and the part of the left one alone make up the left circle
+        assert!((e[6].area().unwrap() + e[7].area().unwrap() - pi * 1600.0).abs() < 1e-6);
+        // hatch is asking, with the mouse in the right circle outside the left one: the
+        // outline a click would hatch is that of the rest of the right circle
+        assert_eq!(app.commands.prompt(), "hatch - a point inside the area to rule with lines (or angle, spacing, solid, undo):");
+        let aim = app.aim().expect("the mouse is over the drawing");
+        let shown = app.commands.carried(aim.point, d);
+        let [Entity::Hatch { loops, .. }] = &shown[..] else { panic!("{shown:?}") };
+        assert!((hatch::area(loops) - e[7].area().unwrap()).abs() < 1e-6);
+        assert!(hatch::inside(loops, Point::new(130.0, 0.0)) && !hatch::inside(loops, Point::new(85.0, 0.0)));
+    }
+
+    /// `examples/hatch-refused.cmd`: every refusal leaves the drawing as it
+    /// was, and the last leaves the gap it found to be ringed.
+    #[test]
+    fn the_hatch_refused_example_says_why_eighteen_times_and_rings_the_gap() {
+        let mut app = App::new(1280, 800, 2);
+        let script = include_str!("../examples/hatch-refused.cmd");
+        let made = script.find("\nhatch\n").expect("the script draws a hatched plate first");
+        play(&mut app, &script[..made]);
+        assert_eq!((errors(&app).len(), app.drawing.entities.len()), (0, 3));
+        let before = app.drawing.entities.clone();
+        play(&mut app, &script[made..]);
+        let refused = errors(&app);
+        assert_eq!(refused.len(), 18, "{refused:#?}");
+        // the plate, its hole and its hatch are as they were; the line across them and the
+        // second outline were added by lines that were not refused
+        assert_eq!(app.drawing.entities[..3], before[..]);
+        assert_eq!(app.drawing.entities.len(), 9);
+        assert!(refused[17].starts_with("The area round 130,20 is not closed. There is a gap 1.5 wide, from the end of object 5 (line) at 90,0 to the end of object 8 (line) at 90,1.5."));
+        assert_eq!(app.commands.hatch_gaps(), [(Point::new(90.0, 0.0), Point::new(90.0, 1.5))]);
+    }
+
+    /// `examples/leader.cmd` and `examples/leader-moved.cmd` after it: the
+    /// bracket with a leader to the hole in its strap, and the hole moved.
+    /// The leader is tied to the hole by its arrow and goes along whole,
+    /// the same at any zoom.
+    #[test]
+    fn the_leader_example_points_at_the_hole_and_goes_along_when_the_hole_is_moved_at_any_zoom() {
+        let leader = |points: &[(f64, f64)]| Entity::Leader {
+            points: points.iter().map(|&(x, y)| Point::new(x, y)).collect(),
+            text: "\u{d8}8 THRU 2 PLACES".to_string(),
+            style: Style::STANDARD,
+        };
+        let mut runs: Vec<App> = ["", "zoom 0.01", "zoom 250"]
+            .iter()
+            .map(|view| {
+                let mut app = App::new(1280, 800, 2);
+                play(&mut app, view);
+                play(&mut app, include_str!("../examples/leader.cmd"));
+                assert_eq!(errors(&app), [""; 0], "after {view:?}");
+                app
+            })
+            .collect();
+        // The arrow is on the hole, 4 from its centre at 46,0 and 45 degrees below level:
+        // the point of it nearest the 49,-3 that was typed.
+        let out = 8f64.sqrt();
+        {
+            let (d, e) = (&runs[0].drawing, &runs[0].drawing.entities);
+            assert_eq!(e.len(), 11);
+            assert_eq!(e[1], Entity::Circle { center: Point::new(46.0, 0.0), radius: 4.0 });
+            assert_eq!(e[10], leader(&[(46.0 + out, -out), (58.0, -12.0), (62.0, -12.0)]));
+            assert_eq!((d.leader_on(10), d.layer(10).name.as_str()), (Some(1), "DIMS"));
+            let said: Vec<&str> = runs[0].commands.log.iter().map(|line| line.text.as_str()).collect();
+            let listed = said.iter().position(|line| line.starts_with("object 11 of 11")).expect("the script lists the leader");
+            assert_eq!(
+                said[listed..listed + 2],
+                [
+                    "object 11 of 11, on layer DIMS: leader \"\u{d8}8 THRU 2 PLACES\"   arrow at 48.82842712474619,-2.8284271247461903   then to 58,-12 and 62,-12   length 16.970562748   arrowhead 3   text height 3.5",
+                    "  its arrow is on object 2 (circle): moved or changed, that takes the leader and its note along",
+                ]
+            );
+        }
+        // The hole moved 12 to the left: every point of the leader 12 to the left, to the bit.
+        for app in &mut runs {
+            play(app, include_str!("../examples/leader-moved.cmd"));
+            assert_eq!(errors(app), [""; 0]);
+        }
+        let (d, e) = (&runs[0].drawing, &runs[0].drawing.entities);
+        assert_eq!(e[1], Entity::Circle { center: Point::new(34.0, 0.0), radius: 4.0 });
+        assert_eq!(e[10], leader(&[(46.0 + out - 12.0, -out), (46.0, -12.0), (50.0, -12.0)]));
+        assert_eq!(d.leader_on(10), Some(1));
+        // nothing was said of the leader: it simply went along, and so did the hatch round the hole
+        assert!(runs[0].commands.log.iter().all(|line| !line.text.starts_with("Leader 11") && !line.text.starts_with("Hatch 1")));
+        assert!(!crate::hatch::inside(match &e[9] { Entity::Hatch { loops, .. } => loops, other => panic!("{other:?}") }, Point::new(34.0, 0.0)));
+        // and the view it was all done in makes no difference to any of it
+        for other in &runs[1..] {
+            assert_eq!(&other.drawing.entities, e);
+        }
+    }
+
+    /// `examples/leader-clicks.cmd`: two leaders drawn with clicks, the
+    /// bore moved, and at the end a third leader begun, with the mouse
+    /// where its next point would go.
+    #[test]
+    fn the_leader_clicks_example_puts_arrows_on_what_is_clicked_and_shows_the_leader_to_come() {
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, include_str!("../examples/leader-clicks.cmd"));
+        assert_eq!(errors(&app), [""; 0]);
+        let (d, e) = (&app.drawing, &app.drawing.entities);
+        assert_eq!(e.len(), 4);
+        // the bore was moved by 15,10, and the first leader with it: its arrow is on the
+        // bore, 15 from the centre, and its other points are where they were clicked, moved
+        assert_eq!(e[1], Entity::Circle { center: Point::new(-65.0, 0.0), radius: 15.0 });
+        let Entity::Leader { points, text, .. } = &e[2] else { panic!("{:?}", e[2]) };
+        assert_eq!((text.as_str(), points.len()), ("BORE 30", 3));
+        assert!((points[0].dist(Point::new(-65.0, 0.0)) - 15.0).abs() < 1e-9 && points[0].x > -65.0 && points[0].y > 0.0, "{points:?}");
+        assert_eq!(points[1..], [Point::new(-39.875, 49.875), Point::new(-29.875, 49.875)]);
+        // the second has its arrow on the corner of the plate itself, and stayed
+        let Entity::Leader { points, text, .. } = &e[3] else { panic!("{:?}", e[3]) };
+        assert_eq!((text.as_str(), &points[..]), ("CORNER", &[Point::new(0.0, 30.0), Point::new(15.125, 13.875)][..]));
+        assert_eq!((d.leader_on(2), d.leader_on(3)), (Some(1), Some(0)));
+        // leader is asking for the next point of a third, whose arrow is on the right side
+        // of the plate: it is shown as a click at the mouse would make it
+        assert_eq!(app.commands.prompt(), "leader - the next point of the line (or undo):");
+        let aim = app.aim().expect("the mouse is over the drawing");
+        let shown = app.commands.preview(aim.point);
+        let [Entity::Leader { points, text, .. }] = &shown[..] else { panic!("{shown:?}") };
+        assert_eq!((text.as_str(), &points[..]), ("", &[Point::new(0.0, -20.125), Point::new(30.125, -33.625)][..]));
+        assert_eq!(app.marked(), [0]);
+    }
+
+    /// `examples/leader-refused.cmd`: every refusal leaves the drawing as
+    /// it was.
+    #[test]
+    fn the_leader_refused_example_says_why_nineteen_times_and_leaves_the_drawing_alone() {
+        let mut app = App::new(1280, 800, 2);
+        let script = include_str!("../examples/leader-refused.cmd");
+        let made = script.find("\n# a leader with no second point").expect("the script draws a plate and a leader first");
+        play(&mut app, &script[..made]);
+        assert_eq!((errors(&app).len(), app.drawing.entities.len()), (0, 4));
+        let before = app.drawing.entities.clone();
+        play(&mut app, &script[made..]);
+        let refused = errors(&app);
+        assert_eq!(refused.len(), 19, "{refused:#?}");
+        assert_eq!(app.drawing.entities, before);
+        assert!(refused[0].starts_with("A leader needs a second point:") && refused[3].starts_with("A leader needs a note:"), "{refused:#?}");
+        assert_eq!(app.drawing.leader_on(3), Some(1));
     }
 }

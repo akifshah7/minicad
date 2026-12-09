@@ -289,6 +289,28 @@ fn tints(picture: &std::path::Path, part: &str) -> [u32; 4] {
     found
 }
 
+/// How many pixels of a part of a picture are green, by the proportions of
+/// their red, green and blue, for lines on a slope as `tints` is: the
+/// colour the dimension scripts give the layer of their dimensions, and
+/// the Y axis.
+fn greens(picture: &std::path::Path, part: &str) -> u32 {
+    let pixels = Command::new("convert")
+        .arg(picture)
+        .args(["-crop", part, "+repage", "-depth", "8", "txt:-"])
+        .output()
+        .expect("this test needs ImageMagick's convert");
+    let mut found = 0;
+    for line in text(&pixels.stdout).lines().skip(1) {
+        let Some(rgb) = line.split('(').nth(1).and_then(|rest| rest.split(')').next()) else { continue };
+        let channel: Vec<f64> = rgb.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+        let [r, g, b] = channel[..] else { continue };
+        if g > 100.0 && g > 1.5 * r && g > 1.5 * b {
+            found += 1;
+        }
+    }
+    found
+}
+
 /// The lengths, in pixels, of the stretches of exactly `colour` along a
 /// part of a picture one pixel high or wide, in order.
 fn runs_of(picture: &std::path::Path, part: &str, colour: &str) -> Vec<u32> {
@@ -3079,3 +3101,1590 @@ fn the_mouse_works_the_layer_panel_in_the_window() {
     assert_eq!(pixels_of(&frozen, panel, "#FFD84A"), 3 * 117, "the lamp of A is lit again");
 }
 
+
+/// What `examples/dims.cmd` says of its dimensions: the four it makes, then the width and the cut
+/// corner of the copy that was moved and stretched, and the width of the original.
+const DIMS_SAID: [&str; 7] = [
+    "Dimension, level, reads 100: object 4.",
+    "Dimension, upright, reads 60: object 5.",
+    "Dimension, level, reads 60: object 6.",
+    "Dimension, aligned, reads 25: object 7.",
+    "object 11 of 14, on layer DIMS: dimension, level, reads 125   from 150,-110 to 275,-110   dimension line from 150,-122 to 275,-122",
+    "object 14 of 14, on layer DIMS: dimension, aligned, reads 40   from 275,-74 to 243,-50   dimension line from 282.92,-63.44 to 250.92,-39.44",
+    "object 4 of 14, on layer DIMS: dimension, level, reads 100   from 0,0 to 100,0   dimension line from 0,-12 to 100,-12",
+];
+
+#[test]
+fn a_dimensioned_plate_is_moved_and_stretched_and_its_dimensions_follow_at_any_zoom() {
+    let dir = out_dir("dims");
+    let lines = printed_at_two_zooms(&dir, "examples/dims.cmd");
+    let said: Vec<&str> = lines.iter().map(String::as_str).filter(|l| l.starts_with("Dimension") || l.starts_with("object ")).collect();
+    assert_eq!(said, DIMS_SAID);
+    for line in [
+        "  first point 0,60 is attached to vertex 5 of object 1 (polyline)",
+        "  first point 20,30 is attached to the center of object 2 (circle)",
+        "Copied 7 objects by 0,-110: the copies are objects 8 to 14.",
+        "Moved 3 objects by 150,0.",
+        "Box 245,-115 to 270,-70: 3 objects with an end, a corner or a center in it.",
+        "Stretched 3 objects by 25,0.",
+        // the dimensions of the copy are attached to the copy
+        "  first point 150,-110 is attached to vertex 1 of object 8 (polyline)",
+        "  second point 275,-110 is attached to vertex 2 of object 8 (polyline)",
+        "  first point 275,-74 is attached to vertex 3 of object 8 (polyline)",
+        "  second point 243,-50 is attached to vertex 4 of object 8 (polyline)",
+    ] {
+        assert!(lines.iter().any(|l| l == line), "{line} is not in:\n{}", lines.join("\n"));
+    }
+
+    // The picture: the original at the upper left and the copy at the lower right, each with
+    // its four dimensions in the green of their layer, and about as much green in each half.
+    let shot = dir.join("dims.png");
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/dims.cmd", "--shot", shot.to_str().unwrap()]);
+    assert!(run.status.success(), "{}", text(&run.stdout));
+    assert_eq!(png_size(&shot), (1280, 800));
+    let upper_left = pixels_of(&shot, "465x306+0+0", "#4CD964");
+    let lower_right = pixels_of(&shot, "465x306+465+306", "#4CD964");
+    assert!((800..=1200).contains(&upper_left), "{upper_left} green pixels round the original");
+    assert!((800..=1300).contains(&lower_right), "{lower_right} green pixels round the copy");
+    assert_eq!(pixels_of(&shot, "930x612+0+0", "#4CD964"), upper_left + lower_right, "and none anywhere else");
+}
+
+#[test]
+fn clicks_in_a_script_dimension_and_stretch_and_the_dimension_under_the_mouse_is_in_the_picture() {
+    let dir = out_dir("dims-clicks");
+    let shot = dir.join("dims-clicks.png");
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/dims-clicks.cmd", "--shot", shot.to_str().unwrap()]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    let said: Vec<&str> = history
+        .lines()
+        .filter(|l| ["Dimension", "object ", "Object ", "Box ", "Stretched"].iter().any(|start| l.starts_with(start)) || l.contains(": end ") || l.contains(": cen "))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            // a click near a corner is the corner
+            "dim - first point (Enter to point at a line or a side instead; a for aligned): end -100,-40",
+            "dim - second point: end 20,-40",
+            "Dimension, level, reads 120: object 3.",
+            // a click on the right-hand side
+            "Object 1 (polyline): from 20,-40 to 20,20.",
+            "Dimension, upright, reads 60: object 4.",
+            "dim, aligned - first point (Enter to point at a line or a side instead): end 20,20",
+            "dim - second point: cen 80,-10",
+            "Dimension, aligned, reads 67.082039325: object 5.",
+            "Box 15.125,-43.625 to 25.125,26.375: 4 objects with an end, a corner or a center in it.",
+            "stretch - base point: end 20,-40",
+            "Stretched 4 objects by 20,0.",
+            // the plate is 20 wider and its corner 20 nearer the hole, and the third dimension
+            // line is as far beside the two points as it was put, 16.938
+            "object 3 of 5: dimension, level, reads 140   from -100,-40 to 40,-40   dimension line from -100,-53.625 to 40,-53.625",
+            "object 4 of 5: dimension, upright, reads 60   from 40,-40 to 40,20   dimension line from 55.125,-40 to 55.125,20",
+            "object 5 of 5: dimension, aligned, reads 50   from 40,20 to 80,-10   dimension line from 50.162928958,33.550571944 to 90.162928958,3.550571944",
+            "dim - first point (Enter to point at a line or a side instead; a for aligned): end -100,20",
+            "dim - second point: end 40,20",
+        ]
+    );
+    // The picture, at 4 pixels a unit with 0,0 at pixel 640,306. The width is written on row
+    // 520 from column 240 to column 800, and the height on column 860, which went 20 units to
+    // the right with the side it measures, from row 226 to row 466.
+    assert_eq!(png_size(&shot), (1280, 800));
+    let width = pixels_of(&shot, "561x1+240+520", "#F0F0F0");
+    assert!((550..=561).contains(&width), "{width} pixels of the width's dimension line");
+    let height = pixels_of(&shot, "1x241+860+226", "#F0F0F0");
+    assert!((230..=241).contains(&height), "{height} pixels of the height's dimension line");
+    assert_eq!(pixels_of(&shot, "1x241+780+226", "#F0F0F0"), 2, "where the height was written its two extension lines cross, and no more");
+    // The dimension a click would make along the top is dashed on row 170, where the mouse is,
+    // with its number over it and an extension line up from each corner.
+    let dashed = pixels_of(&shot, "561x1+240+170", "#F2C14E");
+    assert!((280..=340).contains(&dashed), "{dashed} dashed pixels along the top");
+    let all = pixels_of(&shot, "1280x612+0+0", "#F2C14E");
+    assert!((400..=480).contains(&all), "{all} dashed pixels in all");
+    assert_eq!(pixels_of(&shot, "1280x386+0+226", "#F2C14E"), 0, "and none below the top of the plate");
+}
+
+#[test]
+fn the_mouse_dimensions_a_plate_and_the_dimensions_follow_it_in_the_window() {
+    let dir = out_dir("drive-dims");
+    let run = in_xvfb(&["sh", "tests/drive_dims.sh", MINICAD, dir.to_str().unwrap()]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    let expected = [
+        "Command: zoom w 0,0 250,128",
+        "Command: rectangle 25.125,27.875 @100,75",
+        // two clicks near the lower corners, and one below the plate
+        "Command: dim",
+        "dim - first point (Enter to point at a line or a side instead; a for aligned): end 25.125,27.875",
+        "dim - second point: end 125.125,27.875",
+        "dim - where the dimension line goes: above or below for across, beside for up (or h, v, a): 75.125,15.375",
+        "Dimension, level, reads 100: object 2.",
+        "  first point 25.125,27.875 is attached to vertex 1 of object 1 (polyline)",
+        "  second point 125.125,27.875 is attached to vertex 2 of object 1 (polyline)",
+        // Enter, a click on the right-hand side, and one beside it
+        "Command: dim",
+        "dim - first point (Enter to point at a line or a side instead; a for aligned):",
+        "dim - click the line, the arc or the side of a polyline to measure (or type a point on it): 125.125,65.375",
+        "Object 1 (polyline): from 125.125,27.875 to 125.125,102.875.",
+        "dim - where the dimension line goes: above or below for across, beside for up (or h, v, a): 140.125,65.375",
+        "Dimension, upright, reads 75: object 3.",
+        "  first point 125.125,27.875 is attached to vertex 2 of object 1 (polyline)",
+        "  second point 125.125,102.875 is attached to vertex 3 of object 1 (polyline)",
+        // a box round the right-hand side, the corner for a base point, 25 to the right
+        "Command: stretch",
+        "stretch - first corner of a box round the ends, corners and centers to move: 120.125,20.375",
+        "stretch - other corner: 130.125,110.375",
+        "Box 120.125,20.375 to 130.125,110.375: 3 objects with an end, a corner or a center in it.",
+        "stretch - base point: end 125.125,27.875",
+        "stretch - second point: @25,0",
+        "Stretched 3 objects by 25,0.",
+        // the plate alone, 5 up
+        "Object 1 (polyline) selected; 1 in the selection.",
+        "Command: move",
+        "1 object selected.",
+        "move - base point: 0,0",
+        "move - second point: @0,5",
+        "Moved 1 object by 0,5.",
+        "Selection cleared.",
+        // the width reads 125 on a line that went up with the plate, the height 75 on one
+        // that went right with its side
+        "Command: list",
+        "list - click an object (or type last, or a point on one): 75.125,20.375",
+        "object 2 of 3: dimension, level, reads 125   from 25.125,32.875 to 150.125,32.875   dimension line from 25.125,20.375 to 150.125,20.375",
+        "  first point 25.125,32.875 is attached to vertex 1 of object 1 (polyline)",
+        "  second point 150.125,32.875 is attached to vertex 2 of object 1 (polyline)",
+        "list - click an object (or type last, or a point on one): 165.125,70.375",
+        "object 3 of 3: dimension, upright, reads 75   from 150.125,32.875 to 150.125,107.875   dimension line from 165.125,32.875 to 165.125,107.875",
+        "  first point 150.125,32.875 is attached to vertex 2 of object 1 (polyline)",
+        "  second point 150.125,107.875 is attached to vertex 3 of object 1 (polyline)",
+        "list - click an object (or type last, or a point on one):",
+        // the plate deleted: both dimensions stay, attached to nothing
+        "Object 1 (polyline) selected; 1 in the selection.",
+        "Deleted 1 object; 2 left.",
+        "Dimension 1 is no longer attached to anything: what its two points, 25.125,32.875 and 150.125,32.875, were on is gone. It stays where it is.",
+        "Dimension 2 is no longer attached to anything: what its two points, 150.125,32.875 and 150.125,107.875, were on is gone. It stays where it is.",
+        "Command: quit",
+    ];
+    assert_eq!(history.lines().collect::<Vec<_>>(), expected);
+
+    // What the screen showed while the first dimension was being placed: the dimension a click
+    // would make, dashed, on the row the mouse is on, 450, from column 100 to column 500.
+    let placing = dir.join("placing.png");
+    let dashed = pixels_of(&placing, "401x1+100+450", "#F2C14E");
+    assert!((170..=240).contains(&dashed), "{dashed} dashed pixels below the plate");
+    assert_eq!(pixels_of(&placing, "1000x380+0+0", "#F2C14E"), 0, "and none above its lower side");
+    // And at the end: the width on row 430, 5 units higher than it was put, from column 100
+    // to column 600; the height on column 660, 25 units to the right of where it was put.
+    let followed = dir.join("followed.png");
+    let width = pixels_of(&followed, "501x1+100+430", "#F0F0F0");
+    assert!((490..=501).contains(&width), "{width} pixels of the width's dimension line");
+    let height = pixels_of(&followed, "1x301+660+80", "#F0F0F0");
+    assert!((290..=301).contains(&height), "{height} pixels of the height's dimension line");
+    assert_eq!(pixels_of(&followed, "501x1+100+450", "#F0F0F0"), 0, "nothing is left on row 450");
+    assert_eq!(pixels_of(&followed, "1x301+560+80", "#F0F0F0"), 2, "and on column 560 the two extension lines of the height, no more");
+}
+
+#[test]
+fn a_dimension_or_a_stretch_that_cannot_be_made_says_so_and_changes_nothing() {
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/dims-refused.cmd"]);
+    let output = text(&run.stdout);
+    assert_eq!(run.status.code(), Some(1), "{output}");
+    let reported: Vec<&str> = output.lines().filter(|l| l.starts_with("examples/dims-refused.cmd:")).collect();
+    assert_eq!(
+        reported,
+        [
+            "examples/dims-refused.cmd:14: Those two points are straight above each other, so there is nothing to measure across. Type v for an upright dimension, or a for an aligned one.",
+            "examples/dims-refused.cmd:19: Object 2 (circle) has no ends to measure between; dimradius (dra) and dimdiameter (ddi) measure a circle. Point at a line, an arc or a side of a polyline.",
+            "examples/dims-refused.cmd:23: Object 4 (dimension) is not measured itself. Point at a line, an arc or a side of a polyline.",
+            "examples/dims-refused.cmd:24: Object 4 is a dimension and cannot be offset: it measures other objects and follows them. Nothing changed.",
+            "examples/dims-refused.cmd:25: Object 4 is a dimension and cannot be broken: it measures other objects and follows them. Nothing changed.",
+            "examples/dims-refused.cmd:26: Object 4 is a dimension and cannot be filleted: it measures other objects and follows them. Nothing changed.",
+            "examples/dims-refused.cmd:27: Object 4 is a dimension and cannot be chamfered: it measures other objects and follows them. Nothing changed.",
+            "examples/dims-refused.cmd:29: Object 4 (dimension) cannot be trimmed: trim cuts lines, arcs and circles. Nothing changed.",
+            "examples/dims-refused.cmd:32: Box 300,300 to 400,400: no end, corner or center of an object is in it, so there is nothing to stretch. Give the other corner again.",
+            "examples/dims-refused.cmd:35: That would put the two ends of object 3 (line) on one point and leave it no length. Nothing changed; give a different second point.",
+        ]
+    );
+    // the four objects at the end: what was drawn, and the one dimension, still on the plate
+    let listed: Vec<&str> = output.lines().filter(|l| l.starts_with("object ")).collect();
+    assert_eq!(
+        listed,
+        [
+            "object 1 of 4: polyline, closed, 4 vertices",
+            "object 2 of 4: circle   center 150,30   radius 10   diameter 20   circumference 62.831853072   area 314.159265359",
+            "object 3 of 4: line from 0,100 to 50,100   length 50   angle 0\u{b0}   delta 50,0",
+            "object 4 of 4: dimension, level, reads 100   from 0,0 to 100,0   dimension line from 0,-12 to 100,-12",
+        ]
+    );
+    let end: Vec<&str> = output.lines().rev().take(2).collect();
+    assert_eq!(
+        end,
+        ["  second point 100,0 is attached to vertex 2 of object 1 (polyline)", "  first point 0,0 is attached to vertex 1 of object 1 (polyline)"]
+    );
+}
+
+/// What `examples/dims-bracket.cmd` says of its dimensions: the three it makes, then those of
+/// the copy whose hole was scaled and whose leg was rotated, and those of the original.
+const BRACKET_SAID: [&str; 9] = [
+    "Dimension, radius, reads R4: object 6.",
+    "Dimension, diameter, reads \u{d8}5: object 7.",
+    "Dimension, angle, reads 30\u{b0}: object 8.",
+    "object 14 of 16, on layer DIMS: dimension, radius, reads R4   center 151,-2   text at 165,-14",
+    "object 15 of 16, on layer DIMS: dimension, diameter, reads \u{d8}8   center 141,0   text at 132.329179607,-17.341640786",
+    "object 16 of 16, on layer DIMS: dimension, angle, reads 45\u{b0}   between the lines 151,6 to 89,6 and 95,-8.48528137423857 to 145.91168824543144,42.42640687119285   corner 109.485281374,6   arc radius 30",
+    "object 6 of 16, on layer DIMS: dimension, radius, reads R4   center 56,-2   text at 70,-14",
+    "object 7 of 16, on layer DIMS: dimension, diameter, reads \u{d8}5   center 46,0   text at 38,-16",
+    "object 8 of 16, on layer DIMS: dimension, angle, reads 30\u{b0}   between the lines 56,6 to -6,6 and -2.196152422706632,-8.196152422706632 to 60.15767664977295,27.803847577293368   corner 22.392304845,6   arc radius 30",
+];
+
+#[test]
+fn a_bracket_has_its_hole_scaled_and_a_leg_rotated_and_its_dimensions_follow_at_any_zoom() {
+    let dir = out_dir("dims-bracket");
+    let lines = printed_at_two_zooms(&dir, "examples/dims-bracket.cmd");
+    let said: Vec<&str> = lines.iter().map(String::as_str).filter(|l| l.starts_with("Dimension") || l.starts_with("object ")).collect();
+    assert_eq!(said, BRACKET_SAID);
+    for line in [
+        "Rotated 2 objects by 30\u{b0} counterclockwise about 0,0.",
+        "Object 1 (polyline): center 56,-2, radius 4.",
+        "  attached to the arc from vertex 2 to vertex 3 of object 1 (polyline)",
+        "  attached to object 2 (circle)",
+        "  They meet at 22.392305,6.",
+        "  first line, 56,6 to -6,6, is attached to vertices 5 and 6 of object 1 (polyline)",
+        "Copied 8 objects by 95,0: the copies are objects 9 to 16.",
+        "Scaled 1 object by 1.6 about 141,0.",
+        "Rotated 2 objects by 15\u{b0} counterclockwise about 95,0.",
+        // the dimensions of the copy are attached to the copy
+        "  attached to the arc from vertex 2 to vertex 3 of object 9 (polyline)",
+        "  attached to object 10 (circle)",
+        "  first line, 151,6 to 89,6, is attached to vertices 5 and 6 of object 9 (polyline)",
+        "  second line, 95,-8.48528137423857 to 145.91168824543144,42.42640687119285, is attached to vertices 1 and 2 of object 12 (polyline)",
+    ] {
+        assert!(lines.iter().any(|l| l == line), "{line} is not in:\n{}", lines.join("\n"));
+    }
+
+    // The picture: the original on the left and the copy on the right, each with its three
+    // dimensions in the green of their layer and about as much green in each. The Y axis,
+    // which is green too, is on column 85, left of all of them.
+    let shot = dir.join("dims-bracket.png");
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/dims-bracket.cmd", "--shot", shot.to_str().unwrap()]);
+    assert!(run.status.success(), "{}", text(&run.stdout));
+    assert_eq!(png_size(&shot), (1280, 800));
+    let original = greens(&shot, "365x612+100+0");
+    let copy = greens(&shot, "465x612+465+0");
+    assert!((800..=1050).contains(&original), "{original} green pixels round the original");
+    assert!((800..=1050).contains(&copy), "{copy} green pixels round the copy");
+    // The angle, its arc, its arrowheads and its number with the degree sign, between the
+    // legs: more of it round the copy, where the arc is half as long again.
+    let between = greens(&shot, "100x110+290+260");
+    let wider = greens(&shot, "100x150+680+220");
+    assert!((320..=420).contains(&between), "{between} green pixels between the legs of the original");
+    assert!(wider > between && wider <= 470, "{wider} green pixels between the legs of the copy");
+    // and nothing green above the brackets but the Y axis
+    assert_eq!(greens(&shot, "830x130+100+0"), 0);
+}
+
+#[test]
+fn clicks_in_a_script_write_a_radius_a_diameter_and_an_angle_and_the_angle_under_the_mouse_is_in_the_picture() {
+    let dir = out_dir("dims-bracket-clicks");
+    let shot = dir.join("dims-bracket-clicks.png");
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/dims-bracket-clicks.cmd", "--shot", shot.to_str().unwrap()]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    let said: Vec<&str> = history
+        .lines()
+        .filter(|l| ["Dimension", "object ", "Object ", "Rotated", "Scaled", "  They", "  attached"].iter().any(|start| l.starts_with(start)) || l.contains(": end ") || l.contains(": cen "))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "Object 1 (arc): center -100,20, radius 40.",
+            "Dimension, radius, reads R40: object 5.",
+            "  attached to object 1 (arc)",
+            "Object 2 (circle): center 80,-10, radius 15.",
+            "Dimension, diameter, reads \u{d8}30: object 6.",
+            "  attached to object 2 (circle)",
+            "Object 3 (line): from -100,-60 to 20,-60.",
+            "Object 4 (line): from -100,-60 to -40,0.",
+            "  They meet at -100,-60.",
+            "Dimension, angle, reads 45\u{b0}: object 7.",
+            // a click on the sloping line selects it, and a click near the corner is the corner
+            "Object 4 (line) selected; 1 in the selection.",
+            "rotate - base point: end -100,-60",
+            "Rotated 1 object by 45\u{b0} counterclockwise about -100,-60.",
+            // a click on the hole is its centre
+            "Object 2 (circle) selected; 1 in the selection.",
+            "scale - base point: cen 80,-10",
+            "Scaled 1 object by 1.6 about 80,-10.",
+            // the radius is what it was; the diameter is 1.6 times 30, with its text as far
+            // outside the hole as it was put; the angle is 90 degrees, on an arc as far from
+            // the corner as it was put
+            "object 5 of 7: dimension, radius, reads R40   center -100,20   text at -39.875,64.875",
+            "  attached to object 1 (arc)",
+            "object 6 of 7: dimension, diameter, reads \u{d8}48   center 80,-10   text at 121.511648732,31.216192157",
+            "  attached to object 2 (circle)",
+            "object 7 of 7: dimension, angle, reads 90\u{b0}   from the corner -100,-60 to 20,-60 and to -100,24.852813742385703   arc radius 53.921528632",
+            "Object 3 (line): from -100,-60 to 20,-60.",
+            "Object 4 (line): from -100,-60 to -100,24.852813742385703.",
+            "  They meet at -100,-60.",
+        ]
+    );
+    // The picture, at 4 pixels a unit with 0,0 at pixel 640,306: the corner of the two lines
+    // is at pixel 240,546. The three dimensions are drawn in the white of layer 0.
+    assert_eq!(png_size(&shot), (1280, 800));
+    let [radius, ..] = tints(&shot, "140x110+360+20");
+    assert!((380..=470).contains(&radius), "{radius} pixels of the radius, its arrowhead and R40");
+    let [angle, ..] = tints(&shot, "215x215+242+330");
+    assert!((570..=700).contains(&angle), "{angle} pixels of the angle between the lines");
+    // the sloping line is upright now, on column 240 up to row 207; the dashed arc of the
+    // angle under the mouse ends on it and covers a pixel or two of it
+    let upright = pixels_of(&shot, "1x339+240+207", "#F0F0F0");
+    assert!((334..=339).contains(&upright), "{upright} pixels of the line that was turned");
+    assert_eq!(tints(&shot, "30x30+445+311")[0], 0, "nothing is left where it sloped");
+    // The angle a click would make, to the left of the upright line, is dashed: a quarter
+    // circle about the corner through the mouse, its number, and an extension line to the left.
+    let [_, dashed, ..] = tints(&shot, "241x612+0+0");
+    assert!((440..=600).contains(&dashed), "{dashed} dashed pixels beside the upright line");
+    assert_eq!(tints(&shot, "1039x612+241+0")[1], 0, "and none to the right of it");
+    let level = pixels_of(&shot, "175x1+65+546", "#F2C14E");
+    assert!((80..=120).contains(&level), "{level} dashed pixels of the extension line");
+}
+
+#[test]
+fn the_mouse_writes_a_diameter_a_radius_and_an_angle_and_they_follow_in_the_window() {
+    let dir = out_dir("drive-dim-angles");
+    let run = in_xvfb(&["sh", "tests/drive_dim_angles.sh", MINICAD, dir.to_str().unwrap()]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    let expected = [
+        "Command: zoom w 0,0 250,128",
+        "Command: circle 50.125,77.875 15",
+        "Command: line 125.125,27.875 @100,0",
+        "line - next point (or undo):",
+        "Command: line 125.125,27.875 @50,50",
+        "line - next point (or undo):",
+        // a click on the hole, and one beside it
+        "Command: dimdiameter",
+        "dimdiameter - click the circle or the arc to measure (or type a point on it): 65.125,77.875",
+        "Object 1 (circle): center 50.125,77.875, radius 15.",
+        "dimdiameter - where the text goes: 82.625,95.375",
+        "Dimension, diameter, reads \u{d8}30: object 4.",
+        "  attached to object 1 (circle)",
+        "Command: dimradius",
+        "dimradius - click the arc or the circle to measure (or type a point on it): 50.125,62.875",
+        "Object 1 (circle): center 50.125,77.875, radius 15.",
+        "dimradius - where the text goes: 27.625,45.375",
+        "Dimension, radius, reads R15: object 5.",
+        "  attached to object 1 (circle)",
+        // a click on each line, and one between them
+        "Command: dimangular",
+        "dimangular - click the first line (or type a point on it; Enter for a corner and two points): 175.125,27.875",
+        "Object 2 (line): from 125.125,27.875 to 225.125,27.875.",
+        "dimangular - click the second line (or type a point on it): 150.125,52.875",
+        "Object 3 (line): from 125.125,27.875 to 175.125,77.875.",
+        "  They meet at 125.125,27.875.",
+        "dimangular - where the arc goes: a point inside the one of the four angles to measure: 160.125,37.875",
+        "Dimension, angle, reads 45\u{b0}: object 6.",
+        "  first line, 125.125,27.875 to 225.125,27.875, is attached to object 2 (line)",
+        "  second line, 125.125,27.875 to 175.125,77.875, is attached to object 3 (line)",
+        // the sloping line alone, 45 degrees further about the corner
+        "Object 3 (line) selected; 1 in the selection.",
+        "Command: rotate",
+        "1 object selected.",
+        "rotate - base point: end 125.125,27.875",
+        "rotate - angle in degrees, counterclockwise (or a point that way from the base point): 45",
+        "Rotated 1 object by 45\u{b0} counterclockwise about 125.125,27.875.",
+        "Selection cleared.",
+        // the hole alone, 1.6 times the size about its centre
+        "Object 1 (circle) selected; 1 in the selection.",
+        "Command: scale",
+        "1 object selected.",
+        "scale - base point: cen 50.125,77.875",
+        "scale - factor, a number more than 0 such as 2 or 0.5: 1.6",
+        "Scaled 1 object by 1.6 about 50.125,77.875.",
+        "Selection cleared.",
+        // the diameter and the radius read the hole as it now is, each with its text as far
+        // outside it as it was put; the angle reads 90 degrees on an arc as far from the
+        // corner as it was put
+        "Command: list",
+        "list - click an object (or type last, or a point on one): 90.625,99.625",
+        "object 4 of 6: dimension, diameter, reads \u{d8}48   center 50.125,77.875   text at 90.549239899,99.641898407",
+        "  attached to object 1 (circle)",
+        "list - click an object (or type last, or a point on one): 22.625,37.875",
+        "object 5 of 6: dimension, radius, reads R24   center 50.125,77.875   text at 22.502110191,37.975270275",
+        "  attached to object 1 (circle)",
+        "list - click an object (or type last, or a point on one): 156.125,47.125",
+        "object 6 of 6: dimension, angle, reads 90\u{b0}   from the corner 125.125,27.875 to 225.125,27.875 and to 125.125,98.58567811865476   arc radius 36.400549446",
+        "  first line, 125.125,27.875 to 225.125,27.875, is attached to object 2 (line)",
+        "  second line, 125.125,27.875 to 125.125,98.58567811865476, is attached to object 3 (line)",
+        "list - click an object (or type last, or a point on one):",
+        // the hole deleted: both its dimensions stay, attached to nothing
+        "Object 1 (circle) selected; 1 in the selection.",
+        "Deleted 1 object; 5 left.",
+        "Dimension 3 is no longer attached to anything: the circle or arc it measured is gone. It stays where it is and reads \u{d8}48 still.",
+        "Dimension 4 is no longer attached to anything: the circle or arc it measured is gone. It stays where it is and reads R24 still.",
+        "Command: quit",
+    ];
+    assert_eq!(history.lines().collect::<Vec<_>>(), expected);
+
+    // What the screen showed while the diameter was being placed: the dimension a click would
+    // make, dashed, across the hole and out to the mouse at pixel 330,130, and nowhere else.
+    let placing = dir.join("placing.png");
+    let [_, dashed, ..] = tints(&placing, "230x140+130+100");
+    assert!((340..=460).contains(&dashed), "{dashed} dashed pixels across the hole");
+    assert_eq!(tints(&placing, "1000x512+0+0")[1], dashed, "and none anywhere else");
+    // And at the end, with the corner of the two lines at pixel 500,400: the line that sloped
+    // is upright on column 500, and the angle is a quarter circle from the one to the other
+    // with 90 and a degree sign outside it.
+    let followed = dir.join("followed.png");
+    let upright = pixels_of(&followed, "1x282+500+118", "#F0F0F0");
+    assert!((278..=282).contains(&upright), "{upright} pixels of the line that was turned");
+    assert_eq!(tints(&followed, "40x40+630+230")[0], 0, "nothing is left where it sloped");
+    let [angle, ..] = tints(&followed, "150x150+501+249");
+    assert!((450..=560).contains(&angle), "{angle} pixels of the angle");
+    // the hole is 192 pixels across now, and the line of its diameter goes right across it
+    let [across, ..] = tints(&followed, "300x180+100+80");
+    assert!((1100..=1400).contains(&across), "{across} pixels of the hole and its diameter");
+    let [radius, ..] = tints(&followed, "90x100+60+280");
+    assert!((300..=400).contains(&radius), "{radius} pixels of the radius and R24");
+}
+
+#[test]
+fn a_radius_an_angle_a_turn_or_a_scaling_that_cannot_be_made_says_so_and_changes_nothing() {
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/dims-bracket-refused.cmd"]);
+    let output = text(&run.stdout);
+    assert_eq!(run.status.code(), Some(1), "{output}");
+    let reported: Vec<&str> = output.lines().filter(|l| l.starts_with("examples/dims-bracket-refused.cmd:")).collect();
+    assert_eq!(
+        reported,
+        [
+            "examples/dims-bracket-refused.cmd:17: Objects 1 (line) and 2 (line) are parallel: carried on they never meet, so there is no angle between them to measure. Point at another second line.",
+            "examples/dims-bracket-refused.cmd:20: Those two sides of object 5 (polyline) are parallel: carried on they never meet, so there is no angle between them to measure. Point at another second line.",
+            "examples/dims-bracket-refused.cmd:23: Object 4 (circle) is not straight, and an angle is measured between two lines. Point at a line or a straight side of a polyline.",
+            "examples/dims-bracket-refused.cmd:27: That point is on one of the two lines, or on one of them carried on, where two of the four angles meet, so it does not say which to measure. Give a point between the lines.",
+            "examples/dims-bracket-refused.cmd:32: The corner and those two points are in one straight line, so the two sides make no angle to measure. Give another point.",
+            "examples/dims-bracket-refused.cmd:36: Object 1 (line) is straight, so it has no radius. Point at a circle, an arc or an arc side of a polyline.",
+            "examples/dims-bracket-refused.cmd:37: The side of object 5 (polyline) nearest that point, from vertex 1 to vertex 2, is straight, so it has no radius. Point at a circle, an arc or an arc side of a polyline.",
+            "examples/dims-bracket-refused.cmd:40: That is the center itself, which gives the text no side of the circle to be on. Give any other point.",
+            "examples/dims-bracket-refused.cmd:46: A turn of 360\u{b0} leaves everything where it is. Give another angle.",
+            "examples/dims-bracket-refused.cmd:48: 0 cannot be the scale factor: it has to be more than 0. Type a number such as 2 or 0.5.",
+            "examples/dims-bracket-refused.cmd:49: -1 cannot be the scale factor: it has to be more than 0. Type a number such as 2 or 0.5.",
+            "examples/dims-bracket-refused.cmd:50: A factor of 1 leaves everything the size it is. Give another factor.",
+        ]
+    );
+    // the five objects at the end: what was drawn, and no dimension
+    let listed: Vec<&str> = output.lines().filter(|l| l.starts_with("object ")).collect();
+    assert_eq!(
+        listed,
+        [
+            "object 1 of 5: line from 0,0 to 100,0   length 100   angle 0\u{b0}   delta 100,0",
+            "object 2 of 5: line from 0,40 to 100,40   length 100   angle 0\u{b0}   delta 100,0",
+            "object 3 of 5: line from 20,-20 to 60,60   length 89.4427191   angle 63.434948823\u{b0}   delta 40,80",
+            "object 4 of 5: circle   center 150,20   radius 10   diameter 20   circumference 62.831853072   area 314.159265359",
+            "object 5 of 5: polyline, closed, 4 vertices",
+        ]
+    );
+}
+
+/// What `examples/dimstyle.cmd` says of its styles, of the two edits and of its dimensions.
+const STYLES_SAID: [&str; 42] = [
+    // the slotted leg as it is first drawn, 30 degrees up
+    "Rotated 2 objects by 30\u{b0} counterclockwise about 0,0.",
+    "Style MM made, a copy of Standard: arrow 3, text 3.5, gap 1, 9 decimals, mm decimal. New dimensions are still drawn in Standard; dimstyle set MM changes that.",
+    "Style MM: arrow 2.5 (it was 3); no dimension is drawn in it yet.",
+    "Style MM: text 2.5 (it was 3.5); no dimension is drawn in it yet.",
+    "Style MM: gap 0.6 (it was 1); no dimension is drawn in it yet.",
+    "Style MM: decimals 1 (it was 9); no dimension is drawn in it yet.",
+    "Current dimension style: MM. New dimensions are drawn in it: arrow 2.5, text 2.5, gap 0.6, 1 decimal, mm decimal.",
+    // the five dimensions, as MM writes them: the height of the tip to one decimal
+    "Dimension, radius, reads R4: object 6.",
+    "Dimension, diameter, reads \u{d8}5: object 7.",
+    "Dimension, angle, reads 30\u{b0}: object 8.",
+    "Dimension, level, reads 66: object 9.",
+    "Dimension, upright, reads 44.2: object 10.",
+    // the second style, a copy of the first, in inches as fractions
+    "Style INCH made, a copy of MM: arrow 2.5, text 2.5, gap 0.6, 1 decimal, mm decimal. New dimensions are still drawn in MM; dimstyle set INCH changes that.",
+    "Style INCH: units inch fractional (it was mm decimal); no dimension is drawn in it yet. Lengths are written to the nearest 1/2. The drawing is in millimetres: a length is divided by 25.4 to be written.",
+    "Style INCH: decimals 4 (it was 1); no dimension is drawn in it yet. Lengths are written to the nearest 1/16.",
+    "5 dimensions put in style INCH: arrow 2.5, text 2.5, gap 0.6, to 1/16, inch fractional. The 5 other objects selected are not dimensions and are as they were.",
+    // a setting changed is given to all five at once
+    "Style INCH: text 4 (it was 2.5); its 5 dimensions are redrawn.",
+    "Style INCH: arrow 3.5 (it was 2.5); its 5 dimensions are redrawn.",
+    "Style INCH: gap 1 (it was 0.6); its 5 dimensions are redrawn.",
+    // before the edits: the hole of 5 and the legs 30 degrees apart, as INCH writes them
+    "object 17 of 20, on layer DIMS, in style INCH: dimension, diameter, reads \u{d8}3/16\" (measures 5)   center 156,0   text at 146,-20",
+    "object 18 of 20, on layer DIMS, in style INCH: dimension, angle, reads 30\u{b0}   between the lines 166,6 to 104,6 and 107.80384757729337,-8.196152422706632 to 170.15767664977295,27.803847577293368   corner 132.392304845,6   arc radius 30",
+    // the hole of each bracket scaled and the slotted leg of each turned
+    "Scaled 1 object by 1.6 about 46,0.",
+    "Scaled 1 object by 1.6 about 156,0.",
+    "Rotated 2 objects by 15\u{b0} counterclockwise about 0,0.",
+    "Rotated 2 objects by 15\u{b0} counterclockwise about 110,0.",
+    // and the dimensions follow in both styles: the hole is 8 and the angle 45 degrees
+    "object 6 of 20, on layer DIMS, in style MM: dimension, radius, reads R4   center 56,-2   text at 72,-16",
+    "object 7 of 20, on layer DIMS, in style MM: dimension, diameter, reads \u{d8}8   center 46,0   text at 35.329179607,-21.341640786",
+    "object 8 of 20, on layer DIMS, in style MM: dimension, angle, reads 45\u{b0}   between the lines 56,6 to -6,6 and 0,-8.485281374238571 to 50.91168824543142,42.42640687119285   corner 14.485281374,6   arc radius 30",
+    "object 9 of 20, on layer DIMS, in style MM: dimension, level, reads 66   from -6,-6 to 60,-2   dimension line from -6,-44 to 60,-44",
+    "object 10 of 20, on layer DIMS, in style MM: dimension, upright, reads 56.9 (measures 56.911688245)   from -6,-6 to 42.42640687119285,50.91168824543142   dimension line from -16,-6 to -16,50.911688245",
+    "object 16 of 20, on layer DIMS, in style INCH: dimension, radius, reads R3/16\" (measures 4)   center 166,-2   text at 182,-16",
+    "object 17 of 20, on layer DIMS, in style INCH: dimension, diameter, reads \u{d8}5/16\" (measures 8)   center 156,0   text at 145.329179607,-21.341640786",
+    "object 18 of 20, on layer DIMS, in style INCH: dimension, angle, reads 45\u{b0}   between the lines 166,6 to 104,6 and 110,-8.48528137423857 to 160.91168824543144,42.42640687119285   corner 124.485281374,6   arc radius 30",
+    "object 19 of 20, on layer DIMS, in style INCH: dimension, level, reads 2 5/8\" (measures 66)   from 104,-6 to 170,-2   dimension line from 104,-44 to 170,-44",
+    "object 20 of 20, on layer DIMS, in style INCH: dimension, upright, reads 2 1/4\" (measures 56.911688245)   from 104,-6 to 152.42640687119285,50.91168824543142   dimension line from 94,-6 to 94,50.911688245",
+    // rounded to no decimals and to one again: what is measured is the same each time
+    "Style MM: decimals 0 (it was 1); its 5 dimensions are redrawn. Only what is written changes: what they measure is as it was.",
+    "object 10 of 20, on layer DIMS, in style MM: dimension, upright, reads 57 (measures 56.911688245)   from -6,-6 to 42.42640687119285,50.91168824543142   dimension line from -16,-6 to -16,50.911688245",
+    "Style MM: decimals 1 (it was 0); its 5 dimensions are redrawn. Only what is written changes: what they measure is as it was.",
+    "3 dimension styles; new dimensions are drawn in MM.",
+    "  Standard: arrow 3, text 3.5, gap 1, 9 decimals, mm decimal, no dimensions",
+    "  MM: arrow 2.5, text 2.5, gap 0.6, 1 decimal, mm decimal, 5 dimensions, current",
+    "  INCH: arrow 3.5, text 4, gap 1, to 1/16, inch fractional, 5 dimensions",
+];
+
+#[test]
+fn a_bracket_is_dimensioned_side_by_side_in_two_styles_at_any_zoom() {
+    let dir = out_dir("dimstyle");
+    let lines = printed_at_two_zooms(&dir, "examples/dimstyle.cmd");
+    let said: Vec<&str> = lines
+        .iter()
+        .map(String::as_str)
+        .filter(|l| {
+            ["Dimension", "Style ", "object ", "Current dimension", "3 dimension", "  Standard:", "  MM:", "  INCH:", "5 dimensions", "Scaled ", "Rotated "]
+                .iter()
+                .any(|start| l.starts_with(start))
+        })
+        .collect();
+    assert_eq!(said, STYLES_SAID);
+
+    // The picture: the bracket in MM on the left and in INCH on the right, the dimensions of
+    // both in the green of their layer. Those on the right have text 4 high and arrowheads
+    // 3.5 long where those on the left have 2.5 and 2.5, and write fractions: about twice
+    // as much green. The Y axis, green too, is on column 122, left of both parts counted.
+    let shot = dir.join("dimstyle.png");
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/dimstyle.cmd", "--shot", shot.to_str().unwrap()]);
+    assert!(run.status.success(), "{}", text(&run.stdout));
+    assert_eq!(png_size(&shot), (1280, 800));
+    let mm = greens(&shot, "340x612+130+0");
+    let inch = greens(&shot, "450x612+480+0");
+    assert!((1150..=1450).contains(&mm), "{mm} green pixels round the bracket in MM");
+    assert!((2350..=2900).contains(&inch), "{inch} green pixels round the bracket in INCH");
+    // The panel under the layer panel: three styles, the mark of the current one against
+    // MM, the second, and against no other.
+    let marks = [252, 274, 296].map(|y| pixels_of(&shot, &format!("12x22+938+{y}"), "#F2C14E"));
+    assert_eq!(marks, [0, 48, 0]);
+    // its ground is the panel's, from the foot of the layer panel to the properties panel
+    let ground = pixels_of(&shot, "349x248+931+226", "#0E1013");
+    assert!(ground > 349 * 248 * 3 / 4, "{ground} pixels of the panel's ground");
+}
+
+#[test]
+fn clicks_in_a_script_work_the_dimension_style_panel_and_the_setting_asked_for_is_lit() {
+    let dir = out_dir("dimstyle-clicks");
+    let shot = dir.join("dimstyle-clicks.png");
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/dimstyle-clicks.cmd", "--shot", shot.to_str().unwrap()]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    let from = history.lines().position(|l| l == "Command: zoom extents").expect("the script zooms before it clicks");
+    let said: Vec<&str> = history.lines().skip(from + 1).filter(|l| !l.starts_with("Saved ")).collect();
+    assert_eq!(
+        said,
+        [
+            // a click on the row of SHOP
+            "Command: dimstyle set SHOP",
+            "Current dimension style: SHOP. New dimensions are drawn in it: arrow 3, text 3.5, gap 1, 9 decimals, mm decimal.",
+            "Command: select all",
+            "All 5 objects: 5 added; 5 in the selection.",
+            // the row again, where put asks for a name
+            "select - click, drag, or type w, c, all, last, none, r to remove (Enter ends): dimstyle put",
+            "dimstyle put - name of the style the selected dimensions are to be drawn in (or click it in the panel): SHOP",
+            "3 dimensions put in style SHOP: arrow 3, text 3.5, gap 1, 9 decimals, mm decimal. The 2 other objects selected are not dimensions and are as they were.",
+            "Command: select none",
+            "Selection cleared.",
+            "*Cancel*",
+            // the arrowheads
+            "Command: dimstyle text SHOP 4",
+            "Style SHOP: text 4 (it was 3.5); its 3 dimensions are redrawn.",
+            "Command: dimstyle text SHOP 4.5",
+            "Style SHOP: text 4.5 (it was 4); its 3 dimensions are redrawn.",
+            "Command: dimstyle arrow SHOP 2.5",
+            "Style SHOP: arrow 2.5 (it was 3); its 3 dimensions are redrawn.",
+            "Command: dimstyle units SHOP mm fractional",
+            "Style SHOP: units mm fractional (it was mm decimal); its 3 dimensions are redrawn. Lengths are written to the nearest 1/512. \
+             Only what is written changes: what they measure is as it was.",
+            "Command: dimstyle units SHOP inch decimal",
+            "Style SHOP: units inch decimal (it was mm fractional); its 3 dimensions are redrawn. \
+             The drawing is in millimetres: a length is divided by 25.4 to be written. Only what is written changes: what they measure is as it was.",
+            "Command: dimstyle units SHOP inch fractional",
+            "Style SHOP: units inch fractional (it was inch decimal); its 3 dimensions are redrawn. Lengths are written to the nearest 1/512. \
+             Only what is written changes: what they measure is as it was.",
+            // the value of Decimals, typed
+            "Command: dimstyle decimals SHOP",
+            "dimstyle decimals - how many decimals are written, 0 to 9 (in a fractional style 4 is to the nearest 1/16): 3",
+            "Style SHOP: decimals 3 (it was 9); its 3 dimensions are redrawn. Lengths are written to the nearest 1/8. \
+             Only what is written changes: what they measure is as it was.",
+            // the buttons
+            "Command: dimstyle new",
+            "dimstyle new - name of the new style, which starts as a copy of the current one: SPARE",
+            "Style SPARE made, a copy of SHOP: arrow 2.5, text 4.5, gap 1, to 1/8, inch fractional. New dimensions are still drawn in SHOP; dimstyle set SPARE changes that.",
+            "Command: dimstyle rename",
+            "dimstyle rename - name of the style (or click it in the panel): SPARE",
+            "dimstyle rename - its new name: ROUGH",
+            "Style SPARE is now called ROUGH.",
+            "Command: dimstyle delete",
+            "dimstyle delete - name of the style (or click it in the panel): ROUGH",
+            "Style ROUGH deleted; 2 styles left.",
+            // the value of Gap, left asked for
+            "Command: dimstyle gap SHOP",
+        ]
+    );
+    // The picture: SHOP is the current style, in the second of two rows, and the row of
+    // Gap, the third of the five settings, is lit from edge to edge while its value is
+    // asked for. The row of Arrow is not.
+    assert_eq!(png_size(&shot), (1280, 800));
+    assert_eq!([274, 296].map(|y| pixels_of(&shot, &format!("12x22+938+{y}"), "#F2C14E")), [0, 48]);
+    let lit = pixels_of(&shot, "348x21+932+384", "#1B1F24");
+    assert!(lit > 348 * 21 * 9 / 10, "{lit} pixels of the row of Gap are lit");
+    assert_eq!(pixels_of(&shot, "348x21+932+340", "#1B1F24"), 0);
+    // the three dimensions are written in inches, larger than they were: the white of the
+    // plate, the hole and the dimensions in the drawing area
+    let white = pixels_of(&shot, "931x612+0+0", "#F0F0F0");
+    assert!((3700..=4600).contains(&white), "{white} white pixels in the drawing area");
+}
+
+#[test]
+fn the_mouse_works_the_dimension_style_panel_in_the_window() {
+    let dir = out_dir("drive-dimstyle");
+    let run = in_xvfb(&["sh", "tests/drive_dimstyle.sh", MINICAD, dir.to_str().unwrap()]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    let expected = [
+        "Command: zoom w 0,0 250,128",
+        "Command: line 20,40 120,40",
+        "line - next point (or undo):",
+        "Command: circle 70,85 15",
+        "Command: dim 20,40 120,40 70,22",
+        "Dimension, level, reads 100: object 3.",
+        "  first point 20,40 is attached to the start of object 1 (line)",
+        "  second point 120,40 is attached to the end of object 1 (line)",
+        "Command: dimdiameter 85,85 @18,18",
+        "Object 2 (circle): center 70,85, radius 15.",
+        "Dimension, diameter, reads \u{d8}30: object 4.",
+        "  attached to object 2 (circle)",
+        "Command: dimstyle new SHOP",
+        "Style SHOP made, a copy of Standard: arrow 3, text 3.5, gap 1, 9 decimals, mm decimal. New dimensions are still drawn in Standard; dimstyle set SHOP changes that.",
+        // a click on the row of SHOP
+        "Command: dimstyle set SHOP",
+        "Current dimension style: SHOP. New dimensions are drawn in it: arrow 3, text 3.5, gap 1, 9 decimals, mm decimal.",
+        "Command: select all",
+        "All 4 objects: 4 added; 4 in the selection.",
+        // put asks for a name, and the row is clicked
+        "select - click, drag, or type w, c, all, last, none, r to remove (Enter ends): dimstyle put",
+        "dimstyle put - name of the style the selected dimensions are to be drawn in (or click it in the panel): SHOP",
+        "2 dimensions put in style SHOP: arrow 3, text 3.5, gap 1, 9 decimals, mm decimal. The 2 other objects selected are not dimensions and are as they were.",
+        "Selection cleared.",
+        // the arrowheads beside Text, Arrow and Units
+        "Command: dimstyle text SHOP 4",
+        "Style SHOP: text 4 (it was 3.5); its 2 dimensions are redrawn.",
+        "Command: dimstyle text SHOP 4.5",
+        "Style SHOP: text 4.5 (it was 4); its 2 dimensions are redrawn.",
+        "Command: dimstyle arrow SHOP 2.5",
+        "Style SHOP: arrow 2.5 (it was 3); its 2 dimensions are redrawn.",
+        "Command: dimstyle units SHOP mm fractional",
+        "Style SHOP: units mm fractional (it was mm decimal); its 2 dimensions are redrawn. Lengths are written to the nearest 1/512. \
+         Only what is written changes: what they measure is as it was.",
+        "Command: dimstyle units SHOP inch decimal",
+        "Style SHOP: units inch decimal (it was mm fractional); its 2 dimensions are redrawn. \
+         The drawing is in millimetres: a length is divided by 25.4 to be written. Only what is written changes: what they measure is as it was.",
+        "Command: dimstyle units SHOP inch fractional",
+        "Style SHOP: units inch fractional (it was inch decimal); its 2 dimensions are redrawn. Lengths are written to the nearest 1/512. \
+         Only what is written changes: what they measure is as it was.",
+        // the value of Decimals clicked, and typed
+        "Command: dimstyle decimals SHOP",
+        "dimstyle decimals - how many decimals are written, 0 to 9 (in a fractional style 4 is to the nearest 1/16): 4",
+        "Style SHOP: decimals 4 (it was 9); its 2 dimensions are redrawn. Lengths are written to the nearest 1/16. \
+         Only what is written changes: what they measure is as it was.",
+        // New and a name; Rename, the row and a name
+        "Command: dimstyle new",
+        "dimstyle new - name of the new style, which starts as a copy of the current one: SPARE",
+        "Style SPARE made, a copy of SHOP: arrow 2.5, text 4.5, gap 1, to 1/16, inch fractional. New dimensions are still drawn in SHOP; dimstyle set SPARE changes that.",
+        "Command: dimstyle rename",
+        "dimstyle rename - name of the style (or click it in the panel): SPARE",
+        "dimstyle rename - its new name: ROUGH",
+        "Style SPARE is now called ROUGH.",
+        // the row of Standard; then Delete, the row of SHOP and the row its dimensions go to
+        "Command: dimstyle set Standard",
+        "Current dimension style: Standard. New dimensions are drawn in it: arrow 3, text 3.5, gap 1, 9 decimals, mm decimal.",
+        "Command: dimstyle delete",
+        "dimstyle delete - name of the style (or click it in the panel): SHOP",
+        "Style SHOP has 2 dimensions drawn in it, and they have to be drawn in another style before it is deleted.",
+        "dimstyle delete - name of the style its dimensions are drawn in from now on (or click it in the panel; Enter leaves the style as it is): ROUGH",
+        "Style SHOP deleted: its 2 dimensions are drawn in ROUGH now: arrow 2.5, text 4.5, gap 1, to 1/16, inch fractional. 2 styles left.",
+        "Command: dimstyle delete",
+        "dimstyle delete - name of the style (or click it in the panel): ROUGH",
+        "Style ROUGH has 2 dimensions drawn in it, and they have to be drawn in another style before it is deleted.",
+        "dimstyle delete - name of the style its dimensions are drawn in from now on (or click it in the panel; Enter leaves the style as it is): Standard",
+        "Style ROUGH deleted: its 2 dimensions are drawn in Standard now: arrow 3, text 3.5, gap 1, 9 decimals, mm decimal. 1 style left.",
+        // back in Standard the length reads what it read, and no style is named
+        "Command: list 70,22",
+        "object 3 of 4: dimension, level, reads 100   from 20,40 to 120,40   dimension line from 20,22 to 120,22",
+        "  first point 20,40 is attached to the start of object 1 (line)",
+        "  second point 120,40 is attached to the end of object 1 (line)",
+        "list - click an object (or type last, or a point on one):",
+        "Command: quit",
+    ];
+    assert_eq!(history.lines().collect::<Vec<_>>(), expected);
+
+    // What the screen showed. With the second style the panel came, under the layer panel
+    // in a column 349 wide: the mark of the current style against Standard, the first row.
+    let before = dir.join("before.png");
+    let marks = |picture: &std::path::Path| [174, 196].map(|y| pixels_of(picture, &format!("12x22+658+{y}"), "#F2C14E"));
+    assert_eq!(marks(&before), [48, 0]);
+    let ground = |picture: &std::path::Path| pixels_of(picture, "349x226+651+148", "#0E1013");
+    assert!(ground(&before) > 349 * 226 * 3 / 4, "{} pixels of the panel's ground", ground(&before));
+    // Both dimensions in SHOP: the mark is against SHOP, and with text 4.5 high where it
+    // was 3.5, and fractions of inches where there were whole millimetres, there is more
+    // white in the drawing area.
+    let styled = dir.join("styled.png");
+    assert_eq!(marks(&styled), [0, 48]);
+    let white = |picture: &std::path::Path| pixels_of(picture, "651x512+0+0", "#F0F0F0");
+    assert!(white(&styled) > white(&before) + 80, "{} white pixels styled, {} before", white(&styled), white(&before));
+    // With SHOP and ROUGH deleted the panel is gone, and the column with it; the dimensions
+    // are drawn as they were at the start, pixel for pixel.
+    let gone = dir.join("gone.png");
+    assert_eq!((ground(&gone), marks(&gone)), (0, [0, 0]));
+    assert_eq!(white(&gone), white(&before));
+}
+
+#[test]
+fn a_setting_a_dimension_style_cannot_have_says_so_and_changes_nothing() {
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/dimstyle-refused.cmd"]);
+    let output = text(&run.stdout);
+    assert_eq!(run.status.code(), Some(1), "{output}");
+    let reported: Vec<&str> = output.lines().filter(|l| l.starts_with("examples/dimstyle-refused.cmd:")).collect();
+    assert_eq!(
+        reported,
+        [
+            "examples/dimstyle-refused.cmd:16: \"-3\" cannot be the arrow size of a style: it has to be more than 0. Style ISO is as it was.",
+            "examples/dimstyle-refused.cmd:18: \"0\" cannot be the arrow size of a style: it has to be more than 0. Style ISO is as it was.",
+            "examples/dimstyle-refused.cmd:21: \"0\" cannot be the text height of a style: it has to be more than 0. Style ISO is as it was.",
+            "examples/dimstyle-refused.cmd:23: \"-2.5\" cannot be the text height of a style: it has to be more than 0. Style ISO is as it was.",
+            "examples/dimstyle-refused.cmd:26: \"-1\" cannot be the gap of a style: it cannot be less than 0. Style ISO is as it was.",
+            "examples/dimstyle-refused.cmd:29: \"5000\" cannot be the arrow size of a style: the most it can be is 1000, in drawing units. Style ISO is as it was.",
+            "examples/dimstyle-refused.cmd:32: 12 decimals are more than a dimension can show: a measurement is kept to about 15 digits in all, so past 9 decimals \
+             there is nothing true left to write. The decimals of a style are a whole number from 0 to 9. Style ISO is as it was.",
+            "examples/dimstyle-refused.cmd:34: A number cannot have -1 decimals. The decimals of a style are a whole number from 0 to 9. Style ISO is as it was.",
+            "examples/dimstyle-refused.cmd:36: \"2.5\" is not a whole number. The decimals of a style are a whole number from 0 to 9. Style ISO is as it was.",
+            "examples/dimstyle-refused.cmd:39: \"big\" is not a number, so it cannot be the text height of a style.",
+            "examples/dimstyle-refused.cmd:41: \"feet\" is not what a style writes lengths in. Type mm or inch, decimal or fractional, or one of each as in inch fractional.",
+            "examples/dimstyle-refused.cmd:44: \"DIN\" is not the name of a dimension style. The styles are: Standard, ISO.",
+            "examples/dimstyle-refused.cmd:46: \"colour\" is not something dimstyle does. Type one of new, set, arrow, text, gap, decimals, units, rename, delete, put, panel, list.",
+            "examples/dimstyle-refused.cmd:49: There is a style ISO already.",
+            "examples/dimstyle-refused.cmd:50: The name of a style is made of letters, digits, - _ and . only; \"1/16\" has \"/\" in it.",
+            "examples/dimstyle-refused.cmd:52: Style Standard is the one every drawing starts with, and keeps its name. Its settings can be changed.",
+            "examples/dimstyle-refused.cmd:53: Style Standard is the one every drawing starts with, and cannot be deleted.",
+            "examples/dimstyle-refused.cmd:56: ISO is the current style, the one new dimensions are drawn in, so it cannot be deleted. \
+             Make another style the current one first: dimstyle set and its name.",
+            "examples/dimstyle-refused.cmd:58: Style ISO has 1 dimension drawn in it, and a style is not deleted from under its dimensions. \
+             Say which style they are drawn in instead, as in dimstyle delete ISO Standard.",
+            "examples/dimstyle-refused.cmd:60: Nothing is selected. Select the dimensions first, then type dimstyle put and the name of the style.",
+            "examples/dimstyle-refused.cmd:62: The object selected is not a dimension, and only a dimension or a leader has a style. Select the dimensions first.",
+            "examples/dimstyle-refused.cmd:65: \"extra\" is one word too many: the command ends before it, and it is not the name of another. \
+             The line is refused as a whole: no style SPARE was made.",
+            "examples/dimstyle-refused.cmd:67: \"-3\" cannot be the arrow size of a style: it has to be more than 0. Style ISO is as it was. \
+             The line is refused as a whole: nothing was changed.",
+        ]
+    );
+    // And at the end the styles and the dimension are as they were before the first refusal,
+    // but for Standard being the current style, which line 57 asked for and got.
+    let lines: Vec<&str> = output.lines().collect();
+    let at = lines.iter().position(|l| *l == "Command: dimstyle list").expect("the script lists the styles at the end");
+    assert_eq!(
+        lines[at + 1..at + 6],
+        [
+            "2 dimension styles; new dimensions are drawn in Standard.",
+            "  Standard: arrow 3, text 3.5, gap 1, 9 decimals, mm decimal, no dimensions, current",
+            "  ISO: arrow 3, text 3.5, gap 1, 2 decimals, mm decimal, 1 dimension",
+            "Command: list 50,-15",
+            "object 2 of 2, in style ISO: dimension, level, reads 100   from 0,0 to 100,0   dimension line from 0,-15 to 100,-15",
+        ]
+    );
+}
+
+/// What `examples/text.cmd` says of its label, its note and what it does to them.
+const TEXT_SAID: [&str; 30] = [
+    "Text \"SLOT 4 WIDE\", 2.4 high at 0\u{b0}, justified centre: object 6.",
+    "Rotated 3 objects by 30\u{b0} counterclockwise about 0,0.",
+    "Dimension, radius, reads R4: object 7.",
+    "Dimension, diameter, reads \u{d8}5: object 8.",
+    "Dimension, angle, reads 30\u{b0}: object 9.",
+    "Scaled 1 object by 1.6 about 46,0.",
+    "Rotated 3 objects by 15\u{b0} counterclockwise about 0,0.",
+    "Note, 3 high at 0\u{b0}, justified left: object 10.",
+    "  line 1: \"NOTES\"",
+    "  line 2: \"1. Hole \u{d8}8 \u{b1}0.1 through\"",
+    "  line 3: \"2. Leg set at 45\u{b0} to the strap\"",
+    "  line 4: \"3. Break all edges\"",
+    "Note of 4 lines, 3 high at 0\u{b0}, justified left: object 10.",
+    "Object 10 (text) selected; 1 in the selection.",
+    "Moved 1 object by 0,-4.",
+    "Scaled 1 object by 0.8 about 62,36.",
+    "Object 10 (text) is a note of 4 lines, 2.4 high at 0\u{b0}, justified left:",
+    "  line 1: \"NOTES\"",
+    "  line 2: \"1. Hole \u{d8}8 \u{b1}0.1 through\"",
+    "  line 3: \"2. Leg set at 45\u{b0} to the strap\"",
+    "  line 4: \"3. Break all edges\"",
+    "Object 10 (text): line 4 now reads \"3. Break all edges 0.5 max\" (it read \"3. Break all edges\").",
+    "Object 10 (text): line 5 added, \"4. Finish: zinc plated\". It is a note of 5 lines.",
+    "object 6 of 10, on layer TEXT: text \"SLOT 4 WIDE\"   at 27.577164466275356,31.81980515339464   justified centre   height 2.4   angle 45\u{b0}   width 21.2",
+    "object 10 of 10, on layer TEXT: note of 5 lines   at 62,36   justified left   height 2.4   angle 0\u{b0}   width 54",
+    "  line 1: \"NOTES\"",
+    "  line 2: \"1. Hole \u{d8}8 \u{b1}0.1 through\"",
+    "  line 3: \"2. Leg set at 45\u{b0} to the strap\"",
+    "  line 4: \"3. Break all edges 0.5 max\"",
+    "  line 5: \"4. Finish: zinc plated\"",
+];
+
+#[test]
+fn a_label_is_written_along_the_leg_and_a_note_beside_the_bracket_at_any_zoom() {
+    let dir = out_dir("text");
+    let lines = printed_at_two_zooms(&dir, "examples/text.cmd");
+    let said: Vec<&str> = lines
+        .iter()
+        .map(String::as_str)
+        .filter(|l| ["Text ", "Note", "  line ", "object ", "Rotated ", "Scaled ", "Moved ", "Dimension", "Object 10"].iter().any(|start| l.starts_with(start)))
+        .collect();
+    assert_eq!(said, TEXT_SAID);
+
+    // The picture: the label and the note are in the yellow of their layer. The label lies
+    // along the slotted leg, up and to the right at 45 degrees, in a box of 200 by 180
+    // pixels round the slot; the note is to the right of the leg, five lines of it.
+    let shot = dir.join("text.png");
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/text.cmd", "--shot", shot.to_str().unwrap()]);
+    assert!(run.status.success(), "{}", text(&run.stdout));
+    assert_eq!(png_size(&shot), (1280, 800));
+    let yellow = |part: &str| tints(&shot, part)[1];
+    let (label, note) = (yellow("200x180+200+130"), yellow("420x140+500+140"));
+    assert!((400..=620).contains(&label), "{label} yellow pixels along the leg");
+    assert!((3000..=4100).contains(&note), "{note} yellow pixels in the note");
+    // the label goes up to the right: it begins in the lower left quarter of its box, most
+    // of it is in the upper two, and none of it is in the lower right one
+    let quarter = |x: u32, y: u32| yellow(&format!("100x90+{}+{}", 200 + x, 130 + y));
+    let quarters = [quarter(0, 0), quarter(100, 0), quarter(0, 90), quarter(100, 90)];
+    assert!(quarters[2] > 60 && quarters[1] > quarters[2] && quarters[0] > quarters[2] && quarters[3] == 0, "{quarters:?}");
+    // the five lines of the note: five bands of rows with yellow in them
+    let rows: Vec<bool> = (0..140).map(|y| yellow(&format!("420x1+500+{}", 140 + y)) > 0).collect();
+    let bands = rows.windows(2).filter(|pair| !pair[0] && pair[1]).count() + rows[0] as usize;
+    assert_eq!(bands, 5, "{rows:?}");
+    // and nothing yellow anywhere else in the drawing area but a few smoothed pixels
+    let all = yellow("930x612+0+0");
+    assert!(all - label - note < 60, "{all} in all");
+}
+
+#[test]
+fn clicks_in_a_script_lay_a_label_along_a_line_and_change_it_after() {
+    let dir = out_dir("text-clicks");
+    let shot = dir.join("text-clicks.png");
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/text-clicks.cmd", "--shot", shot.to_str().unwrap()]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    let lines: Vec<&str> = history.lines().collect();
+    let from = lines.iter().position(|l| *l == "Command: text").expect("the script writes a text");
+    assert_eq!(
+        lines[from..lines.len() - 1],
+        [
+            "Command: text",
+            "text - where it starts: the left end of its baseline (or centre, right): end -100,-40",
+            "text - height (or a point that far off; Enter for the last height): 5",
+            "text - angle in degrees (or a point that way; Enter for 0): end 20,50",
+            "  angle 36.869897646\u{b0}",
+            "text - the text: RISE 3 IN 4",
+            "Text \"RISE 3 IN 4\", 5 high at 36.86989764584402\u{b0}, justified left: object 3.",
+            "Command: snap 2",
+            "Grid snap on: a click goes to the nearest point of a grid of 2.",
+            "Command: mtext centre",
+            "mtext - where its middle is: the middle of its first baseline (or left, right): 90,10",
+            "mtext - height (or a point that far off; Enter for the last height): 90,14",
+            "  height 4",
+            "mtext - angle in degrees (or a point that way; Enter for 0):",
+            "  angle 0\u{b0}",
+            "mtext - the first line of the note: PLATE",
+            "Note, 4 high at 0\u{b0}, justified centre: object 4.",
+            "  line 1: \"PLATE\"",
+            "mtext - the next line (Enter alone ends the note): 100 x 60",
+            "  line 2: \"100 x 60\"",
+            "mtext - the next line (Enter alone ends the note):",
+            "Note of 2 lines, 4 high at 0\u{b0}, justified centre: object 4.",
+            "Command: snap off",
+            "Grid snap off.",
+            "Command: textedit",
+            "textedit - click the text to change (or type a point on it): -85.125,-26.625",
+            "Object 3 (text) reads \"RISE 3 IN 4\", 5 high at 36.86989764584402\u{b0}, justified left.",
+            "textedit - text, line, add, remove, height, angle, justify (Enter ends): text RISE 3 IN 4 (36.87%%d)",
+            "Object 3 (text): it now reads \"RISE 3 IN 4 (36.87\u{b0})\" (it read \"RISE 3 IN 4\").",
+            "textedit - text, line, add, remove, height, angle, justify (Enter ends): height 6",
+            "Object 3 (text): height 6 (it was 5).",
+            "textedit - text, line, add, remove, height, angle, justify (Enter ends):",
+            "Object 4 (text) selected; 1 in the selection.",
+            "Command: scale",
+            "1 object selected.",
+            "scale - base point: mid",
+            "scale - base point: mid 90,20",
+            "scale - factor, a number more than 0 such as 2 or 0.5: 1.5",
+            "Scaled 1 object by 1.5 about 90,20.",
+            "Selection cleared.",
+            "Object 4 (text) selected; 1 in the selection.",
+            "Command: move",
+            "1 object selected.",
+            "move - base point: end 140,20",
+            "move - second point: @0,-10",
+            "Moved 1 object by 0,-10.",
+            "Selection cleared.",
+            "Command: list",
+            "list - click an object (or type last, or a point on one): -85.125,-26.625",
+            "object 3 of 4: text \"RISE 3 IN 4 (36.87\u{b0})\"   at -100,-40   justified left   height 6   angle 36.86989764584402\u{b0}   width 86.5",
+            "list - click an object (or type last, or a point on one): 90.125,-2.125",
+            "object 4 of 4: note of 2 lines   at 90,-5   justified centre   height 6   angle 0\u{b0}   width 37.5",
+            "  line 1: \"PLATE\"",
+            "  line 2: \"100 x 60\"",
+            "list - click an object (or type last, or a point on one):",
+            "Command: textedit",
+        ]
+    );
+    assert!(lines[lines.len() - 1].starts_with("Saved "));
+    // The picture: textedit is asking, with the mouse on the note in the plate, so the note
+    // is in the colour of what a click would take and the label along the line is not.
+    assert_eq!(png_size(&shot), (1280, 800));
+    let marked = pixels_of(&shot, "200x110+900+290", "#39D0FF");
+    assert!((600..=800).contains(&marked), "{marked} pixels of the note marked");
+    assert_eq!(pixels_of(&shot, "700x612+0+0", "#39D0FF"), 0);
+    // the label, white on layer 0, along the line that rises 3 in 4
+    let label = tints(&shot, "460x400+220+90")[0];
+    assert!((1500..=2000).contains(&label), "{label} pixels of the line and its label");
+}
+
+#[test]
+fn text_is_typed_in_the_window_with_spaces_and_signs_and_shown_before_it_is_entered() {
+    let dir = out_dir("drive-text");
+    let run = in_xvfb(&["sh", "tests/drive_text.sh", MINICAD, dir.to_str().unwrap()]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    let expected = [
+        "Command: zoom w 0,0 250,128",
+        "Command: line 20,20 140,110",
+        "line - next point (or undo):",
+        "Command: text",
+        "text - where it starts: the left end of its baseline (or centre, right): end 20,20",
+        "text - height (or a point that far off; Enter for the last height): 6",
+        "text - angle in degrees (or a point that way; Enter for 0): end 140,110",
+        "  angle 36.869897646\u{b0}",
+        "text - the text: RISE 3 IN 4, \u{f8}8 \u{b1}0.1 hole",
+        "Text \"RISE 3 IN 4, \u{d8}8 \u{b1}0.1 hole\", 6 high at 36.86989764584402\u{b0}, justified left: object 2.",
+        "Command: mtext right 240,40 5 0",
+        "mtext - the first line of the note: NOTE",
+        "Note, 5 high at 0\u{b0}, justified right: object 3.",
+        "  line 1: \"NOTE\"",
+        "mtext - the next line (Enter alone ends the note): Leg at 45%%d, hole %%c8 %%p0.1",
+        "  line 2: \"Leg at 45\u{b0}, hole \u{d8}8 \u{b1}0.1\"",
+        "mtext - the next line (Enter alone ends the note):",
+        "Note of 2 lines, 5 high at 0\u{b0}, justified right: object 3.",
+        "Command: textedit",
+        "textedit - click the text to change (or type a point on it): 232.125,41.875",
+        "Object 3 (text) is a note of 2 lines, 5 high at 0\u{b0}, justified right:",
+        "  line 1: \"NOTE\"",
+        "  line 2: \"Leg at 45\u{b0}, hole \u{d8}8 \u{b1}0.1\"",
+        "textedit - text, line, add, remove, height, angle, justify (Enter ends): line 1 NOTES:",
+        "Object 3 (text): line 1 now reads \"NOTES:\" (it read \"NOTE\").",
+        "textedit - text, line, add, remove, height, angle, justify (Enter ends): height 6",
+        "Object 3 (text): height 6 (it was 5).",
+        "textedit - text, line, add, remove, height, angle, justify (Enter ends):",
+        "Command: list last",
+        "object 3 of 3: note of 2 lines   at 240,40   justified right   height 6   angle 0\u{b0}   width 106",
+        "  line 1: \"NOTES:\"",
+        "  line 2: \"Leg at 45\u{b0}, hole \u{d8}8 \u{b1}0.1\"",
+        "list - click an object (or type last, or a point on one):",
+        "Command: quit",
+    ];
+    assert_eq!(history.lines().collect::<Vec<_>>(), expected);
+    // While the label was being typed it was shown along the line, dashed in the colour of
+    // the rubber band, and nowhere else; once entered it is drawn like the line.
+    let (typing, done) = (dir.join("typing.png"), dir.join("done.png"));
+    assert_eq!((png_size(&typing), png_size(&done)), ((1000, 700), (1000, 700)));
+    let along = "460x380+60+60";
+    let [line, dashed, ..] = tints(&typing, along);
+    assert!((900..=1300).contains(&dashed), "{dashed} pixels of the label being typed");
+    assert_eq!(tints(&typing, "1000x512+0+0")[1], dashed);
+    let [written, none, ..] = tints(&done, along);
+    assert_eq!(none, 0);
+    assert!(written > line + 1000, "{written} against {line}");
+    // the note, at the right, was not there yet and is now
+    let beside = "480x120+520+300";
+    assert!(tints(&done, beside)[0] > tints(&typing, beside)[0] + 1000);
+}
+
+#[test]
+fn a_text_that_cannot_be_written_or_changed_so_says_why_and_changes_nothing() {
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/text-refused.cmd"]);
+    let output = text(&run.stdout);
+    assert_eq!(run.status.code(), Some(1), "{output}");
+    let reported: Vec<&str> = output.lines().filter(|l| l.starts_with("examples/text-refused.cmd:")).collect();
+    assert_eq!(
+        reported,
+        [
+            "examples/text-refused.cmd:20: A text 0 high could not be seen: the height is that of a capital, in drawing units, and must be more than 0. Nothing is written yet.",
+            "examples/text-refused.cmd:22: The height is that of a capital, in drawing units, and must be more than 0. Nothing is written yet.",
+            "examples/text-refused.cmd:25: That is the point of the text again, which is no distance from it: give a point as far from it as a capital is to be high, or type the height.",
+            "examples/text-refused.cmd:28: That is the point of the text again, which gives no direction: give a point the way the text is to read, or type the angle.",
+            "examples/text-refused.cmd:32: There is nothing to write: a text with no characters could not be seen or pointed at. Type it, or press Esc to leave the command. Nothing is written yet.",
+            "examples/text-refused.cmd:36: There is nothing to write: a note with no lines could not be seen or pointed at. Type its first line, or press Esc to leave the command. Nothing is written yet.",
+            "examples/text-refused.cmd:39: \"\u{e9}\" cannot be written: the font of the drawing has the letters A to Z and a to z, the digits, the signs of a keyboard, and \u{b0} \u{d8} \u{b1} (also typed %%d %%c %%p). Nothing changed.",
+            "examples/text-refused.cmd:43: Line 1 of object 1 reads \"SLOT 4 WIDE\" already. Nothing changed.",
+            "examples/text-refused.cmd:46: Object 1 is 3.5 high already. Nothing changed.",
+            "examples/text-refused.cmd:48: A text 0 high could not be seen: the height is that of a capital, in drawing units, and must be more than 0. Nothing changed.",
+            "examples/text-refused.cmd:51: Object 1 reads at 0\u{b0} already. Nothing changed.",
+            "examples/text-refused.cmd:54: Object 1 is justified left already. Nothing changed.",
+            "examples/text-refused.cmd:57: Object 1 has one line, and a text with none could not be seen or pointed at: delete takes the whole text out. Nothing changed.",
+            "examples/text-refused.cmd:60: \"2\" is not the number of a line: the text has one line, number 1.",
+            "examples/text-refused.cmd:63: Object 2 has 3 lines: say which to change with line and its number, such as line 2.",
+            "examples/text-refused.cmd:66: \"4\" is not the number of a line: the text has 3 lines, numbered 1 to 3.",
+            "examples/text-refused.cmd:72: Object 1 (text) cannot be trimmed: trim cuts lines, arcs and circles. Nothing changed.",
+            "examples/text-refused.cmd:75: Object 1 (text) cannot be extended: extend carries on lines and arcs. Nothing changed.",
+            "examples/text-refused.cmd:78: Object 1 is a text and cannot be offset: it is written, not an outline. It can be moved, copied, rotated and scaled, and textedit changes it. Nothing changed.",
+            "examples/text-refused.cmd:80: Object 1 is a text and cannot be broken: it is written, not an outline. It can be moved, copied, rotated and scaled, and textedit changes it. Nothing changed.",
+            "examples/text-refused.cmd:82: Object 1 is a text and cannot be filleted: it is written, not an outline. It can be moved, copied, rotated and scaled, and textedit changes it. Nothing changed.",
+            "examples/text-refused.cmd:85: Object 1 (text) is written, not an outline, so it has no radius. Point at a circle, an arc or an arc side of a polyline.",
+        ]
+    );
+    // And at the end the label, the note and the two lines are as they were written.
+    let lines: Vec<&str> = output.lines().collect();
+    let at = lines.iter().rposition(|l| l.ends_with("list 12,21 101,51 0,20 60,20")).expect("the script lists the four at the end");
+    assert_eq!(
+        lines[at + 1..at + 8],
+        [
+            "object 1 of 4: text \"SLOT 4 WIDE\"   at 10,20   justified left   height 3.5   angle 0\u{b0}   width 30.916666667",
+            "object 2 of 4: note of 3 lines   at 100,50   justified left   height 3   angle 0\u{b0}   width 39.75",
+            "  line 1: \"NOTES\"",
+            "  line 2: \"1. Break all edges\"",
+            "  line 3: \"2. Zinc plated\"",
+            "object 3 of 4: line from 0,0 to 0,40   length 40   angle 90\u{b0}   delta 0,40",
+            "object 4 of 4: line from 60,0 to 60,40   length 40   angle 90\u{b0}   delta 0,40",
+        ]
+    );
+}
+
+/// How many pixels of a part of a picture are the gray-blue that the
+/// hatch example gives the layer of its hatching, by the proportions of
+/// their red, green and blue, for lines on a slope as `tints` is. The
+/// grid is bluish too, but far less.
+fn blues(picture: &std::path::Path, part: &str) -> u32 {
+    let pixels = Command::new("convert")
+        .arg(picture)
+        .args(["-crop", part, "+repage", "-depth", "8", "txt:-"])
+        .output()
+        .expect("this test needs ImageMagick's convert");
+    let mut found = 0;
+    for line in text(&pixels.stdout).lines().skip(1) {
+        let Some(rgb) = line.split('(').nth(1).and_then(|rest| rest.split(')').next()) else { continue };
+        let channel: Vec<f64> = rgb.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+        let [r, g, b] = channel[..] else { continue };
+        if b - r > 28.0 && g > r && b >= g {
+            found += 1;
+        }
+    }
+    found
+}
+
+/// What `examples/hatch.cmd` says of its two hatches.
+const HATCH_SAID: [&str; 6] = [
+    "Hatch, solid: area 148.903758858 inside objects 1 (polyline) and 4 (polyline), clear of object 3 (circle): object 10.",
+    "object 10 of 10, on layer HATCH: hatch, solid   area 148.903758858   outline of 8 sides, 1 hole left clear",
+    "  tied to objects 1 (polyline), 3 (circle) and 4 (polyline): it fills what they shut in, and follows when they change",
+    "Hatch, lines at 135\u{b0}, 2 apart: area 561.04388228 inside objects 1 (polyline) and 4 (polyline), clear of object 2 (circle): object 11.",
+    "object 11 of 11, on layer HATCH: hatch, lines at 135\u{b0}, 2 apart   area 561.04388228   outline of 8 sides, 1 hole left clear   drawn as 28 lines, laid out from 0,0",
+    "  tied to objects 1 (polyline), 2 (circle) and 4 (polyline): it fills what they shut in, and follows when they change",
+];
+
+#[test]
+fn the_bracket_is_hatched_round_its_hole_and_the_hatch_follows_when_the_hole_is_scaled() {
+    let dir = out_dir("hatch");
+    let lines = printed_at_two_zooms(&dir, "examples/hatch.cmd");
+    let said: Vec<&str> = lines.iter().map(String::as_str).filter(|l| ["Hatch", "object 1", "  tied "].iter().any(|start| l.starts_with(start))).collect();
+    assert_eq!(said, HATCH_SAID);
+
+    // The two pictures: the bracket hatched, and the same after the hole is scaled from a
+    // diameter of 8 to 10. At 7.71 pixels a unit the hole is about 563,423 in the window,
+    // 31 pixels in radius before and 39 after.
+    let (before, after) = (dir.join("hatch.png"), dir.join("hatch-scaled.png"));
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/hatch.cmd", "--shot", before.to_str().unwrap()]);
+    assert!(run.status.success(), "{}", text(&run.stdout));
+    let scaled = ["timeout", "60", MINICAD, "--script", "examples/hatch.cmd", "--script", "examples/hatch-scaled.cmd", "--shot", after.to_str().unwrap()];
+    let run = in_xvfb(&scaled);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    assert_eq!((png_size(&before), png_size(&after)), ((1280, 800), (1280, 800)));
+    // what the second script says: the hole scaled, and the hatch with less area for it
+    let lines: Vec<&str> = history.lines().collect();
+    let at = lines.iter().position(|l| l.ends_with("scale 46,0 1.25")).expect("the second script scales the hole");
+    assert_eq!(lines[at + 2], "Scaled 1 object by 1.25 about 46,0.");
+    let listed = lines.iter().rposition(|l| l.starts_with("object 11 of 11")).unwrap();
+    assert_eq!(
+        lines[listed..listed + 2],
+        [
+            "object 11 of 11, on layer HATCH: hatch, lines at 135\u{b0}, 2 apart   area 532.769548398   outline of 8 sides, 1 hole left clear   drawn as 29 lines, laid out from 0,0",
+            "  tied to objects 1 (polyline), 2 (circle) and 4 (polyline): it fills what they shut in, and follows when they change",
+        ]
+    );
+    assert!(lines.iter().any(|l| l.contains("reads \u{d8}8")) && !lines.iter().any(|l| l.contains("Hatch 1")));
+
+    let about_hole = |half: u32| format!("{}x{}+{}+{}", 2 * half, 2 * half, 563 - half, 423 - half);
+    // before: no line of the hatch within 20 pixels of the middle of the hole, lines in
+    // the corners of a box 30 either way, which reach past its edge
+    assert_eq!(blues(&before, &about_hole(20)), 0);
+    let corners = blues(&before, &about_hole(30));
+    assert!(corners > 15, "{corners} pixels of hatch just outside the hole of 8");
+    // after: the same box is clear, for the hole is larger, and the hatch goes on round it
+    assert_eq!(blues(&after, &about_hole(30)), 0);
+    let (round_before, round_after) = (blues(&before, &about_hole(45)), blues(&after, &about_hole(45)));
+    assert!(round_after > 150 && round_before > round_after + 60, "{round_before} before, {round_after} after");
+    // the strap is ruled from the leg to its rounded end, in both
+    for picture in [&before, &after] {
+        let ruled = blues(picture, "330x100+330+373");
+        assert!(ruled > 1500, "{ruled} pixels of the lines across the strap");
+    }
+    // the part where the leg lies over the strap is filled in, the same in both, with the
+    // pivot hole clear in it: nothing of the hatch within 10 pixels of 208,423
+    let solid = blues(&before, "160x120+160+365");
+    assert!((8500..=9300).contains(&solid), "{solid} pixels filled round the pivot");
+    assert_eq!(blues(&after, "160x120+160+365"), solid);
+    assert_eq!(blues(&before, "20x20+198+413"), 0);
+    // and no hatching anywhere else: none in the leg, where the slot and the label are
+    assert_eq!(blues(&before, "340x250+330+100"), 0);
+}
+
+#[test]
+fn clicks_in_a_script_hatch_the_areas_they_are_in_and_the_mouse_shows_the_next() {
+    let dir = out_dir("hatch-clicks");
+    let shot = dir.join("hatch-clicks.png");
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/hatch-clicks.cmd", "--shot", shot.to_str().unwrap()]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    let lines: Vec<&str> = history.lines().collect();
+    let from = lines.iter().position(|l| *l == "Command: hatch").expect("the script hatches");
+    let lines_asked = "hatch - a point inside the area to rule with lines (or angle, spacing, solid, undo):";
+    let solid_asked = "hatch - a point inside the area to fill in (or lines, undo):";
+    assert_eq!(
+        lines[from..lines.len() - 1],
+        [
+            "Command: hatch".to_string(),
+            format!("{lines_asked} -79.875,24.875"),
+            "Hatch, lines at 45\u{b0}, 3 apart: area 10290.973596447 inside object 1 (polyline), clear of objects 2 (circle) and 3 (circle): object 6.".to_string(),
+            format!("{lines_asked} solid"),
+            "Hatching with solid.".to_string(),
+            format!("{solid_asked} 85.125,-0.125"),
+            "Hatch, solid: area 1304.877840746 inside objects 4 (circle) and 5 (circle): object 7.".to_string(),
+            format!("{solid_asked} lines"),
+            "Hatching with lines at 45\u{b0}, 3 apart.".to_string(),
+            format!("{lines_asked} angle 0"),
+            "Hatching with lines at 0\u{b0}, 3 apart.".to_string(),
+            format!("{lines_asked} spacing 6"),
+            "Hatching with lines at 0\u{b0}, 6 apart.".to_string(),
+            format!("{lines_asked} 30.125,-0.125"),
+            "Hatch, lines at 0\u{b0}, 6 apart: area 3721.670404998 inside objects 4 (circle) and 5 (circle): object 8.".to_string(),
+            lines_asked.to_string(),
+            "Object 2 (circle) selected; 1 in the selection.".to_string(),
+            "Command: scale".to_string(),
+            "1 object selected.".to_string(),
+            "scale - base point: cen".to_string(),
+            "scale - base point: cen -100,-10".to_string(),
+            "scale - factor, a number more than 0 such as 2 or 0.5: 0.5".to_string(),
+            "Scaled 1 object by 0.5 about -100,-10.".to_string(),
+            "Selection cleared.".to_string(),
+            "Command: list".to_string(),
+            "list - click an object (or type last, or a point on one): -119.875,19.875".to_string(),
+            "object 6 of 8: hatch, lines at 45\u{b0}, 3 apart   area 11233.451392524   outline of 8 sides, 2 holes left clear   drawn as 67 lines, laid out from 0,0".to_string(),
+            "  tied to objects 1 (polyline), 2 (circle) and 3 (circle): it fills what they shut in, and follows when they change".to_string(),
+            "list - click an object (or type last, or a point on one): 85.125,3.875".to_string(),
+            "object 7 of 8: hatch, solid   area 1304.877840746   outline of 2 sides".to_string(),
+            "  tied to objects 4 (circle) and 5 (circle): it fills what they shut in, and follows when they change".to_string(),
+            "list - click an object (or type last, or a point on one): 30.125,-0.125".to_string(),
+            "object 8 of 8: hatch, lines at 0\u{b0}, 6 apart   area 3721.670404998   outline of 3 sides   drawn as 13 lines, laid out from 0,0".to_string(),
+            "  tied to objects 4 (circle) and 5 (circle): it fills what they shut in, and follows when they change".to_string(),
+            "list - click an object (or type last, or a point on one):".to_string(),
+            "Command: hatch".to_string(),
+        ]
+    );
+    assert!(lines[lines.len() - 1].starts_with("Saved "));
+    // The picture, at 4 pixels a unit with 0,0 at 640,306. The part of both circles, between
+    // columns 920 and 1040, is filled in white: 1304.88 square units of it, 16 pixels each.
+    assert_eq!(png_size(&shot), (1280, 800));
+    let filled = pixels_of(&shot, "124x254+918+179", "#F0F0F0");
+    assert!((20300..=21300).contains(&filled), "{filled} pixels filled where the circles overlap");
+    // the left circle alone is ruled with level lines 24 pixels apart, the one through 0,0
+    // on row 306: thirteen of them down the column through 58,0, and none in the right circle
+    assert_eq!(runs_of(&shot, "1x304+872+154", "#F0F0F0"), [1; 13]);
+    assert_eq!(pixels_of(&shot, "150x200+1060+206", "#F0F0F0"), 0);
+    // hatch is asking with the mouse in the right circle outside the left: the outline of
+    // that part is dashed in the colour of the rubber band, and nothing else is
+    let shown = tints(&shot, "330x330+915+141")[1];
+    assert!((800..=1500).contains(&shown), "{shown} pixels of the outline a click would hatch");
+    // (clear of the X axis, whose red smoothed into the white of a line counts as neither)
+    assert_eq!(tints(&shot, "900x290+0+0")[1] + tints(&shot, "900x290+0+322")[1], 0);
+    // the plate is ruled round its two holes: the larger was made half the size, and the
+    // hatch has closed in round it. It is 40 pixels in radius about 240,346 now.
+    let was_hole = tints(&shot, "150x150+165+271")[0];
+    assert!(was_hole > 1800, "{was_hole} pixels where the hole was 80 in radius");
+    assert_eq!(tints(&shot, "50x50+215+321")[0], 0);
+}
+
+#[test]
+fn hatch_shows_its_area_under_the_real_mouse_and_rings_the_gap_of_an_open_one() {
+    let dir = out_dir("drive-hatch");
+    let run = in_xvfb(&["sh", "tests/drive_hatch.sh", MINICAD, dir.to_str().unwrap()]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    let expected = [
+        "Command: zoom w 0,0 250,128",
+        "Command: rectangle 20,20 120,100",
+        "Command: circle 70,60 15",
+        "Command: line 140,20 230,20 230,100 140,100 140,24",
+        "line - next point (or close, undo):",
+        "Command: hatch",
+        "hatch - a point inside the area to rule with lines (or angle, spacing, solid, undo): 40.125,39.875",
+        "Hatch, lines at 45\u{b0}, 3 apart: area 7293.141652942 inside object 1 (polyline), clear of object 2 (circle): object 7.",
+        "hatch - a point inside the area to rule with lines (or angle, spacing, solid, undo): solid",
+        "Hatching with solid.",
+        "hatch - a point inside the area to fill in (or lines, undo): 70.125,59.875",
+        "Hatch, solid: area 706.858347058 inside object 2 (circle): object 8.",
+        "hatch - a point inside the area to fill in (or lines, undo): 185.125,59.875",
+        "The area round 185.125,59.875 is not closed. There is a gap 4 wide, from the end of object 3 (line) at 140,20 to the end of object 6 (line) at 140,24. \
+         It is ringed in the drawing; close it and hatch again. Nothing was hatched.",
+        "*Cancel*",
+        "Command: list last",
+        "object 8 of 8: hatch, solid   area 706.858347058   outline of 2 sides",
+        "  tied to object 2 (circle): it fills what that shuts in, and follows when it changes",
+        "list - click an object (or type last, or a point on one):",
+        "Command: quit",
+    ];
+    assert_eq!(history.lines().collect::<Vec<_>>(), expected);
+    let [hover, done, gap] = ["hover.png", "done.png", "gap.png"].map(|name| dir.join(name));
+    for picture in [&hover, &done, &gap] {
+        assert_eq!(png_size(picture), (1000, 700));
+    }
+    // 4 pixels a unit with 0,0 at the bottom left of the drawing area, which is 512 high.
+    // With the mouse in the plate and nothing clicked, the outline of the plate and of its
+    // hole are in the colour of the rubber band, and nothing is hatched.
+    let plate = "420x340+70+102";
+    let shown = tints(&hover, plate)[1];
+    assert!((500..=1500).contains(&shown), "{shown} pixels of the outline a click would hatch");
+    assert_eq!(tints(&hover, "440x512+540+0")[1], 0);
+    let unruled = tints(&hover, plate)[0];
+    // Clicked, the plate is ruled and the outline is no longer shown; the hole, 60 pixels
+    // in radius about 280,272, is filled in by the second click.
+    let [ruled, shown, ..] = tints(&done, plate);
+    assert_eq!(shown, 0);
+    assert!(ruled > unruled + 15000, "{ruled} against {unruled}");
+    let filled = pixels_of(&done, "124x124+218+210", "#F0F0F0");
+    assert!((11000..=11700).contains(&filled), "{filled} pixels of the hole filled");
+    // The click in the square that does not close hatches nothing and rings the gap, which
+    // is from 560,432 to 560,416: a ring 28 pixels in radius, red, and nowhere else.
+    let ring = "70x70+525+389";
+    let ringed = tints(&gap, ring)[2];
+    assert!((400..=900).contains(&ringed), "{ringed} pixels of the ring round the gap");
+    assert_eq!(tints(&gap, "1000x500+0+0")[2], ringed);
+    assert_eq!(tints(&done, "1000x500+0+0")[2], 0);
+    assert_eq!(tints(&gap, "330x280+580+125")[0], 0);
+}
+
+#[test]
+fn an_area_that_is_not_closed_and_a_hatch_that_is_cut_are_refused_and_the_gap_is_ringed() {
+    let dir = out_dir("hatch-refused");
+    let shot = dir.join("hatch-gap.png");
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/hatch-refused.cmd", "--shot", shot.to_str().unwrap()]);
+    let output = text(&run.stdout);
+    assert_eq!(run.status.code(), Some(1), "{output}");
+    let reported: Vec<&str> = output.lines().filter(|l| l.starts_with("examples/hatch-refused.cmd:")).collect();
+    let cannot = |line: u32, done: &str| {
+        format!("examples/hatch-refused.cmd:{line}: Object 3 is a hatch and cannot be {done}: it fills the area inside its boundary and follows that. Change the boundary, or delete the hatch and hatch again. Nothing changed.")
+    };
+    let no_spacing = |line: u32, spacing: &str| {
+        format!("examples/hatch-refused.cmd:{line}: Lines {spacing} apart would lie on top of each other: the spacing has to be more than 0. Type one such as 3, or solid at the next prompt to fill the area in.")
+    };
+    assert_eq!(
+        reported,
+        [
+            "examples/hatch-refused.cmd:16: Nothing shuts an area in round 70,60: no outline goes round it, and no gaps closed would make one. Nothing was hatched.".to_string(),
+            "examples/hatch-refused.cmd:18: 60,10 is on object 1 (polyline), not inside an area. Give a point inside the area to hatch.".to_string(),
+            "examples/hatch-refused.cmd:19: 45,20 is on object 2 (circle), not inside an area. Give a point inside the area to hatch.".to_string(),
+            "examples/hatch-refused.cmd:21: The area round 10,10 is hatched already, with lines at 45\u{b0}, 5 apart: object 3. Nothing was hatched.".to_string(),
+            no_spacing(23, "0"),
+            no_spacing(24, "-2"),
+            "examples/hatch-refused.cmd:26: \"wide\" is not a spacing. Type a number more than 0, such as 3 or 0.5.".to_string(),
+            "examples/hatch-refused.cmd:28: Lines 0.001 apart would be 70711 lines across the area round 10,10, and a hatch is ruled with 5000 at most. Give a wider spacing. Nothing was hatched.".to_string(),
+            "examples/hatch-refused.cmd:31: \"steep\" is not an angle. Type a number of degrees such as 45 or 135.".to_string(),
+            "examples/hatch-refused.cmd:40: Object 3 (hatch) cannot be trimmed: trim cuts lines, arcs and circles. Nothing changed.".to_string(),
+            "examples/hatch-refused.cmd:43: Object 3 (hatch) cannot be extended: extend carries on lines and arcs. Nothing changed.".to_string(),
+            cannot(46, "offset"),
+            cannot(48, "broken"),
+            cannot(50, "filleted"),
+            "examples/hatch-refused.cmd:54: Object 3 (hatch) fills an area and has no ends to measure between. Point at a line, an arc or a side of a polyline.".to_string(),
+            "examples/hatch-refused.cmd:56: Object 3 (hatch) fills an area and has no radius of its own. Point at a circle, an arc or an arc side of a polyline.".to_string(),
+            "examples/hatch-refused.cmd:58: Object 3 (hatch) fills an area, and an angle is measured between two lines. Point at a line or a straight side of a polyline.".to_string(),
+            "examples/hatch-refused.cmd:66: The area round 130,20 is not closed. There is a gap 1.5 wide, from the end of object 5 (line) at 90,0 to the end of object 8 (line) at 90,1.5. \
+             It is ringed in the drawing; close it and hatch again. Nothing was hatched."
+                .to_string(),
+        ]
+    );
+    // The picture, at 5.1 pixels a unit: the first plate is hatched as it was, the second
+    // is not, and the gap at its lower left corner, about 742,404, is ringed in red.
+    assert_eq!(png_size(&shot), (1280, 800));
+    // (the X axis, which is red too, runs through the ring)
+    let ringed = tints(&shot, "70x70+707+369")[2];
+    assert!((600..=1100).contains(&ringed), "{ringed} pixels of the ring round the gap");
+    assert_eq!(tints(&shot, "70x70+707+250")[2], 0);
+    let lines = tints(&shot, "290x190+292+212")[0];
+    assert!(lines > 3000, "{lines} pixels of the hatch of the first plate");
+    // in the second there is its hole, and nothing else
+    let inside = tints(&shot, "290x190+750+210")[0];
+    assert!(inside < 400, "{inside} pixels inside the plate that was not hatched");
+}
+
+/// What `examples/leader.cmd` says of its leader.
+const LEADER_SAID: [&str; 4] = [
+    "Object 2 (circle): the arrow is on it at 48.82842712474619,-2.8284271247461903.",
+    "Leader \"\u{d8}8 THRU 2 PLACES\" from 48.82842712474619,-2.8284271247461903 on object 2 (circle) to 58,-12 and 62,-12, arrowhead 3, note 3.5 high: object 11.",
+    "object 11 of 11, on layer DIMS: leader \"\u{d8}8 THRU 2 PLACES\"   arrow at 48.82842712474619,-2.8284271247461903   then to 58,-12 and 62,-12   length 16.970562748   arrowhead 3   text height 3.5",
+    "  its arrow is on object 2 (circle): moved or changed, that takes the leader and its note along",
+];
+
+#[test]
+fn the_bracket_has_a_leader_to_its_hole_and_the_leader_goes_along_when_the_hole_is_moved() {
+    let dir = out_dir("leader");
+    let lines = printed_at_two_zooms(&dir, "examples/leader.cmd");
+    let said: Vec<&str> =
+        lines.iter().map(String::as_str).filter(|l| ["Object 2 (circle): the arrow", "Leader", "object 11", "  its arrow"].iter().any(|start| l.starts_with(start))).collect();
+    assert_eq!(said, LEADER_SAID);
+
+    // The two pictures: the bracket with its leader, and the same after the hole is moved
+    // 12 to the left. At 6.65 pixels a unit, with 50,10 in the middle of the drawing area
+    // at 466,306, the hole is about 439,372 before and 360,372 after, the arrow point
+    // about 458,391 before and 378,391 after, and the note begins at 552 and at 473, on
+    // rows 441 to 464.
+    let (before, after) = (dir.join("leader.png"), dir.join("leader-moved.png"));
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/leader.cmd", "--shot", before.to_str().unwrap()]);
+    assert!(run.status.success(), "{}", text(&run.stdout));
+    let moved = ["timeout", "60", MINICAD, "--script", "examples/leader.cmd", "--script", "examples/leader-moved.cmd", "--shot", after.to_str().unwrap()];
+    let run = in_xvfb(&moved);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    assert_eq!((png_size(&before), png_size(&after)), ((1280, 800), (1280, 800)));
+    // what the second script says: the hole moved, and the leader 12 further left, point
+    // for point; nothing is said of the leader or of the hatch, which simply went along
+    let lines: Vec<&str> = history.lines().collect();
+    let at = lines.iter().position(|l| l.ends_with("move 0,0 @-12,0")).expect("the second script moves the hole");
+    assert_eq!(lines[at + 2], "Moved 1 object by -12,0.");
+    let listed = lines.iter().rposition(|l| l.starts_with("object 11 of 11")).unwrap();
+    assert_eq!(
+        lines[listed..listed + 2],
+        [
+            "object 11 of 11, on layer DIMS: leader \"\u{d8}8 THRU 2 PLACES\"   arrow at 36.82842712474619,-2.8284271247461903   then to 46,-12 and 50,-12   length 16.970562748   arrowhead 3   text height 3.5",
+            "  its arrow is on object 2 (circle): moved or changed, that takes the leader and its note along",
+        ]
+    );
+    assert!(!lines.iter().any(|l| l.starts_with("Leader 11") || l.starts_with("Hatch 1")));
+
+    // the arrowhead and the start of the line: where the arrow point was before, and where it is after
+    let (was, is) = ("24x24+447+380", "24x24+367+380");
+    let (there, gone) = (greens(&before, was), greens(&after, was));
+    assert!(there > 20 && gone == 0, "{there} pixels of the arrow before, {gone} after");
+    let (not_yet, here) = (greens(&before, is), greens(&after, is));
+    assert!(here > 20 && not_yet == 0, "{here} pixels of the arrow after, {not_yet} before");
+    // the note: its last letters are past 815 before and not after; its first is at 473
+    // after, where before there is nothing
+    let (end_before, end_after) = (greens(&before, "70x36+815+434"), greens(&after, "70x36+815+434"));
+    assert!(end_before > 60 && end_after == 0, "{end_before} pixels of the end of the note before, {end_after} after");
+    let (start_before, start_after) = (greens(&before, "24x30+476+438"), greens(&after, "24x30+476+438"));
+    assert!(start_after > 20 && start_before == 0, "{start_after} pixels of the start of the note after, {start_before} before");
+    // the whole of it is as much green in both: it went along, and was not redrawn otherwise
+    let (all_before, all_after) = (greens(&before, "560x100+350+380"), greens(&after, "560x100+350+380"));
+    assert!(all_before > 800 && all_before.abs_diff(all_after) < 100, "{all_before} before, {all_after} after");
+    // and the hatch of the strap went with the hole: ruled where the hole was, clear where it is
+    assert_eq!((blues(&before, "30x30+424+358"), blues(&after, "30x30+345+358")), (0, 0));
+    assert!(blues(&after, "30x30+424+358") > 10 && blues(&before, "30x30+345+358") > 10);
+}
+
+#[test]
+fn clicks_in_a_script_draw_leaders_and_the_one_to_come_is_in_the_picture() {
+    let dir = out_dir("leader-clicks");
+    let shot = dir.join("leader-clicks.png");
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/leader-clicks.cmd", "--shot", shot.to_str().unwrap()]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    let lines: Vec<&str> = history.lines().collect();
+    let from = lines.iter().position(|l| *l == "Command: leader").expect("the script draws a leader");
+    let arrow_asked = "leader - click the shape the arrow is to point at (or type a point on it):";
+    let next_asked = "leader - the next point of the line (or undo):";
+    let more_asked = "leader - one more point, or Enter to write the note here (or note, undo):";
+    let list_asked = "list - click an object (or type last, or a point on one):";
+    let tied = |object: &str| format!("  its arrow is on object {object}: moved or changed, that takes the leader and its note along");
+    assert_eq!(
+        lines[from..lines.len() - 1],
+        [
+            "Command: leader".to_string(),
+            format!("{arrow_asked} -68.625,1.125"),
+            "Object 2 (circle): the arrow is on it at -69.27620909397596,0.4881031938037328.".to_string(),
+            format!("{next_asked} -54.875,39.875"),
+            format!("{more_asked} -44.875,39.875"),
+            "leader - the note: BORE 30".to_string(),
+            "Leader \"BORE 30\" from -69.27620909397596,0.4881031938037328 on object 2 (circle) to -54.875,39.875 and -44.875,39.875, arrowhead 3, note 3.5 high: object 3.".to_string(),
+            "Command: leader".to_string(),
+            format!("{arrow_asked} end 0,30"),
+            "Object 1 (polyline): the arrow is on it at 0,30.".to_string(),
+            format!("{next_asked} 15.125,13.875"),
+            more_asked.to_string(),
+            "leader - the note: CORNER".to_string(),
+            "Leader \"CORNER\" from 0,30 on object 1 (polyline) to 15.125,13.875, arrowhead 3, note 3.5 high: object 4.".to_string(),
+            "Object 2 (circle) selected; 1 in the selection.".to_string(),
+            "Command: move".to_string(),
+            "1 object selected.".to_string(),
+            "move - base point: 15.125,-23.625".to_string(),
+            "move - second point: 30.125,-13.625".to_string(),
+            "Moved 1 object by 15,10.".to_string(),
+            "Selection cleared.".to_string(),
+            "Command: list".to_string(),
+            format!("{list_asked} -34.875,49.875"),
+            "object 3 of 4: leader \"BORE 30\"   arrow at -54.276209093975964,10.488103193803733   then to -39.875,49.875 and -29.875,49.875   length 51.937125121   arrowhead 3   text height 3.5".to_string(),
+            tied("2 (circle)"),
+            format!("{list_asked} 22.625,13.875"),
+            "object 4 of 4: leader \"CORNER\"   arrow at 0,30   then to 15.125,13.875   length 22.108397726   arrowhead 3   text height 3.5".to_string(),
+            tied("1 (polyline)"),
+            list_asked.to_string(),
+            "Command: leader".to_string(),
+            format!("{arrow_asked} 0.375,-20.125"),
+            "Object 1 (polyline): the arrow is on it at 0,-20.125.".to_string(),
+        ]
+    );
+    // The picture, 4 pixels a unit with 0,0 at 640,306. leader is asking for the next
+    // point of the third, with the mouse at 760,440: the leader from 640,386 to there is
+    // dashed in the colour of the rubber band, and nothing else is.
+    assert_eq!(png_size(&shot), (1280, 800));
+    let shown = tints(&shot, "130x64+636+380")[1];
+    assert!((40..=250).contains(&shown), "{shown} pixels of the leader a click would make");
+    // (clear of the plate, which is marked, and whose colour smoothed into the white of
+    // a leader that crosses it counts as neither)
+    let elsewhere = ["1280x175+0+0", "150x612+0+0", "620x180+650+192", "1280x90+0+515"];
+    assert_eq!(elsewhere.iter().map(|part| tints(&shot, part)[1]).sum::<u32>(), 0);
+    // the plate its arrow is on is marked, all round
+    let marked = blues(&shot, "490x330+155+181");
+    assert!(marked > 1500, "{marked} pixels of the plate marked");
+    // the first leader went with the bore: its note is at -28.875,49.875 now, from 524
+    // on rows 100 to 113, and nothing of it is where it was drawn, 60 further left and 40 lower
+    let note = tints(&shot, "100x18+522+98")[0];
+    assert!(note > 150, "{note} pixels of the note of the first leader");
+    assert_eq!(tints(&shot, "80x18+480+138")[0], 0);
+    // the second stayed with the corner of the plate: its note is beside 15.125,13.875
+    let corner = tints(&shot, "90x18+702+242")[0];
+    assert!(corner > 120, "{corner} pixels of the note of the second leader");
+}
+
+#[test]
+fn a_leader_is_drawn_and_its_hole_moved_with_the_real_mouse() {
+    let dir = out_dir("drive-leader");
+    let run = in_xvfb(&["sh", "tests/drive_leader.sh", MINICAD, dir.to_str().unwrap()]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    let expected = [
+        "Command: zoom w 0,0 250,128",
+        "Command: rectangle 20,20 120,100",
+        "Command: circle 70,60 15",
+        "Command: leader",
+        "leader - click the shape the arrow is to point at (or type a point on it): 81.625,71.375",
+        "Object 2 (circle): the arrow is on it at 80.72125754100163,70.49069286270053.",
+        "leader - the next point of the line (or undo): 110.125,112.875",
+        "leader - one more point, or Enter to write the note here (or note, undo): 125.125,112.875",
+        "leader - the note: \u{f8}30 THRU",
+        "Leader \"\u{d8}30 THRU\" from 80.72125754100163,70.49069286270053 on object 2 (circle) to 110.125,112.875 and 125.125,112.875, arrowhead 3, note 3.5 high: object 3.",
+        "Object 2 (circle) selected; 1 in the selection.",
+        "Command: move",
+        "1 object selected.",
+        "move - base point: 175.125,27.875",
+        "move - second point: 185.125,17.875",
+        "Moved 1 object by 10,-10.",
+        "Selection cleared.",
+        "Command: list last",
+        "object 3 of 3: leader \"\u{d8}30 THRU\"   arrow at 90.72125754100163,60.49069286270053   then to 120.125,102.875 and 135.125,102.875   length 66.584974189   arrowhead 3   text height 3.5",
+        "  its arrow is on object 2 (circle): moved or changed, that takes the leader and its note along",
+        "list - click an object (or type last, or a point on one):",
+        "Command: quit",
+    ];
+    assert_eq!(history.lines().collect::<Vec<_>>(), expected);
+    let [hover, placing, typing, done, moved] = ["hover.png", "placing.png", "typing.png", "done.png", "moved.png"].map(|name| dir.join(name));
+    for picture in [&hover, &placing, &typing, &done, &moved] {
+        assert_eq!(png_size(picture), (1000, 700));
+    }
+    // 4 pixels a unit with 0,0 at the bottom left of the drawing area, which is 512 high:
+    // the hole is 60 pixels in radius about 280,272. With the mouse beside it and nothing
+    // clicked it is marked as the shape the arrow would be on, and nothing is shown yet.
+    let hole = "140x140+210+202";
+    let marked = blues(&hover, hole);
+    assert!(marked > 300, "{marked} pixels of the hole marked");
+    assert_eq!(tints(&hover, "1000x512+0+0")[1], 0);
+    // Clicked, the leader from the hole to the mouse, at 440,60, is in the colour of the
+    // rubber band, dashed, and the hole stays marked.
+    let shown = tints(&placing, "125x180+320+55")[1];
+    assert!((60..=400).contains(&shown), "{shown} pixels of the leader to the mouse");
+    assert!(blues(&placing, hole) > 300);
+    // While the note is typed it is shown at the end of the leader, from 504 on rows 53
+    // to 67, with the mouse far off; the leader has its level stretch on row 60 now.
+    let typed = tints(&typing, "110x24+500+48")[1];
+    assert!(typed > 60, "{typed} pixels of the note as it is typed");
+    assert!(tints(&typing, "60x5+440+58")[1] > 15);
+    // Entered, it is drawn whole and nothing is shown or marked any more.
+    assert_eq!((tints(&done, "1000x512+0+0")[1], blues(&done, hole)), (0, 0));
+    let note = tints(&done, "110x24+500+48")[0];
+    assert!(note > 150, "{note} pixels of the note");
+    assert!(tints(&done, "60x5+440+58")[0] > 50);
+    // The hole moved 40 pixels right and 40 down: the leader and its note are 40 right
+    // and 40 down too, and nothing of them is left where they were.
+    assert_eq!(tints(&moved, "110x24+500+48")[0] + tints(&moved, "60x5+440+58")[0], 0);
+    let there = tints(&moved, "110x24+540+88")[0];
+    assert!(there.abs_diff(note) < 30, "{there} pixels of the note after, {note} before");
+    assert!(tints(&moved, "60x5+480+98")[0] > 50);
+}
+
+#[test]
+fn a_leader_that_cannot_be_drawn_and_one_that_is_cut_are_refused_with_the_reason() {
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/leader-refused.cmd"]);
+    let output = text(&run.stdout);
+    assert_eq!(run.status.code(), Some(1), "{output}");
+    let reported: Vec<&str> = output.lines().filter(|l| l.starts_with("examples/leader-refused.cmd:")).collect();
+    let no_second = "A leader needs a second point: the arrow point alone gives no line to draw and no place for the note.";
+    let cannot = |line: u32, done: &str| {
+        format!(
+            "examples/leader-refused.cmd:{line}: Object 4 is a leader and cannot be {done}: it is a line drawn from its arrow to its note, and follows the shape the arrow is on. \
+             It can be moved, copied, rotated and scaled, and textedit changes its note. Nothing changed."
+        )
+    };
+    assert_eq!(
+        reported,
+        [
+            format!("examples/leader-refused.cmd:18: {no_second} Give the next point, or press Esc to leave the command. Nothing is drawn yet."),
+            format!("examples/leader-refused.cmd:19: {no_second} Give the next point first."),
+            "examples/leader-refused.cmd:21: That point has been given already; pick a different one.".to_string(),
+            "examples/leader-refused.cmd:25: A leader needs a note: a line with an arrow and nothing written at its end says nothing. Type the note, or press Esc to leave the command. Nothing is drawn yet."
+                .to_string(),
+            "examples/leader-refused.cmd:27: \"\u{e9}\" cannot be written: the font of the drawing has the letters A to Z and a to z, the digits, the signs of a keyboard, \
+             and \u{b0} \u{d8} \u{b1} (also typed %%d %%c %%p). Nothing is drawn yet: type the note again."
+                .to_string(),
+            "examples/leader-refused.cmd:31: \"here\" is not a shape. Click a line, an arc, a circle or a polyline, or type a point on it such as 10,20.".to_string(),
+            "examples/leader-refused.cmd:33: \"there\" is not a point. Type 10,20 or @5,0 or @50<30, or click; undo takes the arrow point back.".to_string(),
+            "examples/leader-refused.cmd:36: There is no point of the leader to take back yet.".to_string(),
+            cannot(41, "offset"),
+            cannot(43, "broken"),
+            cannot(45, "filleted"),
+            cannot(47, "chamfered"),
+            "examples/leader-refused.cmd:50: Object 4 (leader) cannot be trimmed: trim cuts lines, arcs and circles. Nothing changed.".to_string(),
+            "examples/leader-refused.cmd:53: Object 4 (leader) cannot be extended: extend carries on lines and arcs. Nothing changed.".to_string(),
+            "examples/leader-refused.cmd:57: Object 4 (leader) is one piece already; explode takes polylines apart. Nothing changed.".to_string(),
+            "examples/leader-refused.cmd:61: Object 4 (leader) points at a shape and is not measured itself. Point at a line, an arc or a side of a polyline.".to_string(),
+            "examples/leader-refused.cmd:63: Object 4 (leader) points at a shape and has no radius of its own. Point at a circle, an arc or an arc side of a polyline.".to_string(),
+            "examples/leader-refused.cmd:65: Object 4 (leader) points at a shape and is not measured itself. Point at a line or a straight side of a polyline.".to_string(),
+            "examples/leader-refused.cmd:70: The note of object 4 reads \"HOLE 10\" already. Nothing changed.".to_string(),
+        ]
+    );
+}

@@ -237,6 +237,12 @@ mod tests {
             input(raw(sdl::TEXTINPUT, |e| e.0[12..17].copy_from_slice(b"@5,0\0"))),
             Some(Event::Text("@5,0".into()))
         );
+        // what a keyboard sends for a sign with more than one byte, and a space, as they are
+        let signs = "\u{d8}8 \u{b1}0.1 45\u{b0}";
+        assert_eq!(
+            input(raw(sdl::TEXTINPUT, |e| e.0[12..12 + signs.len()].copy_from_slice(signs.as_bytes()))),
+            Some(Event::Text(signs.into()))
+        );
         assert_eq!(input(raw(sdl::KEYDOWN, |e| put(e, 20, 13))), Some(Event::Enter));
         assert_eq!(input(raw(sdl::KEYDOWN, |e| put(e, 20, 0x4000_0058))), Some(Event::Enter));
         assert_eq!(input(raw(sdl::KEYDOWN, |e| put(e, 20, 8))), Some(Event::Backspace));

@@ -1,8 +1,10 @@
 //! Selecting and moving objects: which objects a selection box takes, which
 //! one a typed point means, and an object set down somewhere else.
 
+use crate::dimension;
 use crate::drawing::{Drawing, Entity, Vertex};
 use crate::geom::{Bounds, Point};
+use crate::hatch::{self, Fill};
 use crate::intersect::meet;
 
 /// Whether all of `entity` lies in the box, the edges of the box included.
@@ -70,6 +72,18 @@ fn side_touches(side: &Entity, area: Bounds) -> bool {
             })
         }
         Entity::Polyline { .. } => side.sides().iter().any(|s| side_touches(s, area)),
+        // Any stroke of a dimension: its lines, its arrowheads, its number.
+        // Any stroke of a text: it is touched where one of its characters is.
+        // Any stroke of a leader: its line, its arrowhead, its note.
+        Entity::Dimension { .. } | Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Leader { .. } => {
+            side.strokes().is_some_and(|strokes| strokes.iter().any(|&(from, to)| segment_touches(from, to, area)))
+        }
+        // A ruled hatch where one of its lines is. A solid one anywhere in
+        // its area: where the box is in it, or its outline is in the box.
+        Entity::Hatch { loops, fill: Fill::Solid, .. } => {
+            hatch::inside(loops, area.min) || hatch::sides(loops).iter().any(|outline| side_touches(outline, area))
+        }
+        Entity::Hatch { loops, fill, origin } => hatch::strokes(loops, *fill, *origin).iter().any(|&(from, to)| segment_touches(from, to, area)),
     }
 }
 
@@ -101,14 +115,17 @@ pub fn locked_in_box(drawing: &Drawing, a: Point, b: Point, crossing: bool) -> V
 /// how far that is. Of two equally near, one that is not locked before one
 /// that is, and then the one drawn later, as for a click.
 pub fn nearest(drawing: &Drawing, p: Point) -> Option<(usize, f64)> {
-    let mut best: Option<(usize, f64, bool)> = None;
+    // Of two equally near, the one that is not locked, then the one that
+    // is not a hatch (a point on the edge of a hole in a solid hatch means
+    // the hole), then the one drawn later.
+    let mut best: Option<(usize, f64, (bool, bool))> = None;
     for (i, entity) in drawing.entities.iter().enumerate() {
         if !drawing.seen(i) {
             continue;
         }
-        let (d, open) = (entity.distance_to(p), drawing.open(i));
-        if d.is_finite() && best.is_none_or(|(_, least, was_open)| d < least || (d == least && (open || !was_open))) {
-            best = Some((i, d, open));
+        let (d, rank) = (entity.distance_to(p), (drawing.open(i), !entity.is_hatch()));
+        if d.is_finite() && best.is_none_or(|(_, least, over)| d < least || (d == least && rank >= over)) {
+            best = Some((i, d, rank));
         }
     }
     best.map(|(i, d, _)| (i, d))
@@ -139,7 +156,117 @@ pub fn moved(entity: &Entity, from: Point, to: Point) -> Entity {
             verts: verts.iter().map(|v| Vertex { p: at(v.p), bulge: v.bulge }).collect(),
             closed: *closed,
         },
+        Entity::Dimension { a, b, at: line, kind, style } => Entity::Dimension { a: at(*a), b: at(*b), at: at(*line), kind: *kind, style: *style },
+        Entity::Radial { center, radius, at: text, across, sweep, style } => {
+            Entity::Radial { center: at(*center), radius: *radius, at: at(*text), across: *across, sweep: *sweep, style: *style }
+        }
+        Entity::Angular { legs, back, at: arc, style } => {
+            Entity::Angular { legs: legs.map(|leg| leg.map(&at)), back: *back, at: at(*arc), style: *style }
+        }
+        Entity::Text { at: point, height, angle, justify, lines } => {
+            Entity::Text { at: at(*point), height: *height, angle: *angle, justify: *justify, lines: lines.clone() }
+        }
+        // The lines of a ruling go along: the one through its origin goes
+        // through where that has gone.
+        Entity::Hatch { loops, fill, origin } => Entity::Hatch {
+            loops: loops.iter().map(|verts| verts.iter().map(|v| Vertex { p: at(v.p), bulge: v.bulge }).collect()).collect(),
+            fill: *fill,
+            origin: at(*origin),
+        },
+        Entity::Leader { points, text, style } => Entity::Leader { points: points.iter().map(|p| at(*p)).collect(), text: text.clone(), style: *style },
     }
+}
+
+/// What a stretch makes of an object.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Stretched {
+    /// No point of it is in the box: it is left as it is.
+    Left,
+    /// An arc with one end in the box and one out of it. Its ends cannot
+    /// be moved apart and leave it the arc it is, so it is left as it is.
+    Held,
+    /// Every point of it is in the box: all of it has moved.
+    Whole(Entity),
+    /// Some of its points are in the box, and those have moved.
+    Part(Entity),
+}
+
+/// `entity` with each of its points that is in the box `area` (edges
+/// included) moved as `moved_point` moves it, so that `from` comes to lie
+/// on `to`; the rest stay. The points are the ends of a line, the corners
+/// of a polyline (an arc side keeps its bulge), the centre of a circle,
+/// which moves it whole, and the two ends of an arc, which moves whole if
+/// both are in the box. Of a dimension they are its two points, and its
+/// dimension line goes along if the middle of that line is in the box; of
+/// an angle the two points of each line, and the middle of its arc; of a
+/// radius or a diameter the centre and the place of the text. A text has
+/// one point, the one it is written from, and moves whole with it.
+pub fn stretched(entity: &Entity, area: Bounds, from: Point, to: Point) -> Stretched {
+    let at = |p: Point| if holds(area, p) { moved_point(p, from, to) } else { p };
+    let of = |inside: usize, all: usize, made: Entity| match inside {
+        0 => Stretched::Left,
+        n if n == all => Stretched::Whole(made),
+        _ => Stretched::Part(made),
+    };
+    let count = |points: &[Point]| points.iter().filter(|p| holds(area, **p)).count();
+    match entity {
+        Entity::Line { a, b } => of(count(&[*a, *b]), 2, Entity::Line { a: at(*a), b: at(*b) }),
+        Entity::Circle { center, .. } => of(count(&[*center]), 1, moved(entity, from, to)),
+        Entity::Arc { from: start, to: end, .. } => match count(&[*start, *end]) {
+            0 => Stretched::Left,
+            1 => Stretched::Held,
+            _ => Stretched::Whole(moved(entity, from, to)),
+        },
+        Entity::Polyline { verts, closed } => {
+            let corners: Vec<Point> = verts.iter().map(|v| v.p).collect();
+            let made = Entity::Polyline { verts: verts.iter().map(|v| Vertex { p: at(v.p), bulge: v.bulge }).collect(), closed: *closed };
+            of(count(&corners), corners.len(), made)
+        }
+        Entity::Dimension { a, b, at: line, kind, style } => {
+            let middle = dimension::layout(*a, *b, *line, *kind, style).middle();
+            let line = if holds(area, middle) { moved_point(*line, from, to) } else { *line };
+            of(count(&[*a, *b, middle]), 3, Entity::Dimension { a: at(*a), b: at(*b), at: line, kind: *kind, style: *style })
+        }
+        Entity::Radial { center, radius, at: text, across, sweep, style } => {
+            let made = Entity::Radial { center: at(*center), radius: *radius, at: at(*text), across: *across, sweep: *sweep, style: *style };
+            of(count(&[*center, *text]), 2, made)
+        }
+        Entity::Angular { legs, back, at: arc, style } => {
+            let middle = dimension::angle_layout(*legs, *back, *arc, style).middle();
+            let arc = if holds(area, middle) { moved_point(*arc, from, to) } else { *arc };
+            let [[a, b], [c, d]] = *legs;
+            of(count(&[a, b, c, d, middle]), 5, Entity::Angular { legs: legs.map(|leg| leg.map(&at)), back: *back, at: arc, style: *style })
+        }
+        Entity::Text { at: point, .. } => of(count(&[*point]), 1, moved(entity, from, to)),
+        // A hatch is not pulled out of shape: it goes whole when every
+        // corner of it is in the box. One that is tied to a boundary is
+        // then put back in it, as the boundary now is (`Drawing::follow`).
+        Entity::Hatch { loops, .. } => {
+            let corners: Vec<Point> = loops.iter().flatten().map(|v| v.p).collect();
+            if !corners.is_empty() && count(&corners) == corners.len() { Stretched::Whole(moved(entity, from, to)) } else { Stretched::Left }
+        }
+        // Each point of a leader that is in the box goes; the note goes
+        // with the last. An arrow that is tied to a shape is then put on
+        // the shape as that now is (`Drawing::follow`).
+        Entity::Leader { points, text, style } => {
+            of(count(points), points.len(), Entity::Leader { points: points.iter().map(|p| at(*p)).collect(), text: text.clone(), style: *style })
+        }
+    }
+}
+
+/// The object a typed point means to a dimension command: the nearest, as
+/// `nearest` has it, but of a dimension and something that can be measured
+/// equally near, such as a circle and the arrowhead that lies on it, the
+/// one that can be measured.
+pub fn nearest_to_measure(drawing: &Drawing, p: Point) -> Option<(usize, f64)> {
+    let (index, least) = nearest(drawing, p)?;
+    if !drawing.entities[index].annotates() {
+        return Some((index, least));
+    }
+    let measured = |i: &usize| drawing.seen(*i) && !drawing.entities[*i].annotates() && drawing.entities[*i].distance_to(p) <= least;
+    // Of two such, the one that is not locked, and then the one drawn later.
+    let as_near = (0..drawing.entities.len()).filter(measured).max_by_key(|&i| (drawing.open(i), i));
+    Some((as_near.unwrap_or(index), least))
 }
 
 /// What kind of object this is, as a word.
@@ -149,12 +276,17 @@ pub fn kind(entity: &Entity) -> &'static str {
         Entity::Circle { .. } => "circle",
         Entity::Arc { .. } => "arc",
         Entity::Polyline { .. } => "polyline",
+        Entity::Dimension { .. } | Entity::Radial { .. } | Entity::Angular { .. } => "dimension",
+        Entity::Text { .. } => "text",
+        Entity::Hatch { .. } => "hatch",
+        Entity::Leader { .. } => "leader",
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dimstyle::Style;
 
     fn p(x: f64, y: f64) -> Point {
         Point::new(x, y)
@@ -349,5 +481,179 @@ mod tests {
         assert_eq!(kind(&slot()), "polyline");
         assert_eq!(kind(&Entity::Circle { center: p(0.0, 0.0), radius: 1.0 }), "circle");
         assert_eq!(kind(&Entity::arc(p(0.0, 0.0), 1.0, 0.0, 90.0)), "arc");
+    }
+
+    #[test]
+    fn a_stretch_moves_the_points_that_are_in_the_box() {
+        let a = area(90.0, -10.0, 210.0, 50.0);
+        let (from, to) = (p(0.0, 0.0), p(30.0, 5.0));
+        let go = |e: &Entity| stretched(e, a, from, to);
+        // a line: neither end, one end, both
+        assert_eq!(go(&line(0.0, 0.0, 50.0, 0.0)), Stretched::Left);
+        assert_eq!(go(&line(0.0, 0.0, 100.0, 0.0)), Stretched::Part(line(0.0, 0.0, 130.0, 5.0)));
+        assert_eq!(go(&line(100.0, 0.0, 200.0, 40.0)), Stretched::Whole(line(130.0, 5.0, 230.0, 45.0)));
+        // a line that only passes through the box has no point in it
+        assert_eq!(go(&line(0.0, 20.0, 300.0, 20.0)), Stretched::Left);
+        // an end on the edge of the box is in it
+        assert_eq!(go(&line(0.0, 0.0, 90.0, 50.0)), Stretched::Part(line(0.0, 0.0, 120.0, 55.0)));
+        // a circle by its centre, whatever of its outline is in the box
+        let circle = |x: f64, y: f64| Entity::Circle { center: p(x, y), radius: 30.0 };
+        assert_eq!(go(&circle(100.0, 0.0)), Stretched::Whole(circle(130.0, 5.0)));
+        assert_eq!(go(&circle(70.0, 0.0)), Stretched::Left);
+        // an arc: whole with both ends in, held with one
+        let arc = Entity::arc(p(150.0, 0.0), 40.0, 0.0, 90.0);
+        assert_eq!(go(&arc), Stretched::Whole(moved(&arc, from, to)));
+        assert_eq!(go(&Entity::arc(p(150.0, 0.0), 40.0, 0.0, 180.0)), Stretched::Whole(moved(&Entity::arc(p(150.0, 0.0), 40.0, 0.0, 180.0), from, to)));
+        assert_eq!(go(&Entity::arc(p(100.0, 0.0), 40.0, 0.0, 180.0)), Stretched::Held);
+        assert_eq!(go(&Entity::arc(p(0.0, 0.0), 40.0, 0.0, 180.0)), Stretched::Left);
+        // a polyline corner by corner; an arc side keeps its bulge
+        let v = |x: f64, y: f64, bulge: f64| Vertex { p: p(x, y), bulge };
+        let outline = Entity::Polyline { verts: vec![v(0.0, 0.0, 0.0), v(100.0, 0.0, 1.0), v(100.0, 40.0, 0.0), v(0.0, 40.0, 0.0)], closed: true };
+        let longer =
+            Entity::Polyline { verts: vec![v(0.0, 0.0, 0.0), v(130.0, 5.0, 1.0), v(130.0, 45.0, 0.0), v(0.0, 40.0, 0.0)], closed: true };
+        assert_eq!(go(&outline), Stretched::Part(longer));
+        // a coordinate the stretch leaves alone is copied
+        assert_eq!(stretched(&line(0.1, 0.3, 100.0, 0.7), a, p(0.0, 0.0), p(0.2, 0.0)), Stretched::Part(line(0.1, 0.3, 100.2, 0.7)));
+    }
+
+    #[test]
+    fn a_stretch_takes_a_dimension_by_its_points_and_the_middle_of_its_line() {
+        use crate::dimension::Measure;
+        let (from, to) = (p(0.0, 0.0), p(30.0, 0.0));
+        let dim = |ax: f64, bx: f64, at: Point| Entity::Dimension { a: p(ax, 0.0), b: p(bx, 0.0), at, kind: Measure::Level, style: Style::STANDARD };
+        let width = dim(0.0, 200.0, p(100.0, -20.0));
+        // one point in the box: the line, whose middle is outside, stays
+        assert_eq!(
+            stretched(&width, area(190.0, -30.0, 210.0, 10.0), from, to),
+            Stretched::Part(dim(0.0, 230.0, p(100.0, -20.0)))
+        );
+        // the middle of the line alone: the line moves, by what it can
+        assert_eq!(
+            stretched(&width, area(90.0, -30.0, 110.0, -10.0), p(0.0, 0.0), p(30.0, -7.0)),
+            Stretched::Part(dim(0.0, 200.0, p(130.0, -27.0)))
+        );
+        assert_eq!(stretched(&width, area(-10.0, -30.0, 210.0, 10.0), from, to), Stretched::Whole(dim(30.0, 230.0, p(130.0, -20.0))));
+        assert_eq!(stretched(&width, area(20.0, 20.0, 40.0, 40.0), from, to), Stretched::Left);
+    }
+
+    #[test]
+    fn a_box_takes_a_dimension_by_its_strokes() {
+        use crate::dimension::Measure;
+        let dim = Entity::Dimension { a: p(0.0, 0.0), b: p(200.0, 0.0), at: p(100.0, -20.0), kind: Measure::Level, style: Style::STANDARD };
+        // a window from its first extension line to its last, and down past the line
+        assert!(inside(&dim, area(0.0, -21.5, 200.0, -1.0)));
+        assert!(!inside(&dim, area(0.0, -21.0, 200.0, -1.0)));
+        // crossing: an extension line, the dimension line, a digit; not the space between
+        assert!(touches(&dim, area(-5.0, -12.0, 5.0, -8.0)));
+        assert!(touches(&dim, area(40.0, -25.0, 50.0, -15.0)));
+        assert!(touches(&dim, area(95.0, -18.0, 105.0, -16.0)));
+        assert!(!touches(&dim, area(40.0, -15.0, 60.0, -5.0)));
+        assert_eq!(kind(&dim), "dimension");
+        assert_eq!(
+            moved(&dim, p(0.0, 0.0), p(5.0, 7.0)),
+            Entity::Dimension { a: p(5.0, 7.0), b: p(205.0, 7.0), at: p(105.0, -13.0), kind: Measure::Level, style: Style::STANDARD }
+        );
+    }
+
+    #[test]
+    fn a_radius_and_an_angle_are_taken_moved_and_stretched_by_their_own_points() {
+        let radius = Entity::Radial { center: p(0.0, 0.0), radius: 10.0, at: p(30.0, 0.0), across: false, sweep: None, style: Style::STANDARD };
+        assert_eq!(kind(&radius), "dimension");
+        // by its line and its text, not by the circle it measures
+        assert!(touches(&radius, area(18.0, -2.0, 22.0, 2.0)));
+        assert!(!touches(&radius, area(-2.0, 8.0, 2.0, 12.0)));
+        let (from, to) = (p(0.0, 0.0), p(5.0, 7.0));
+        assert_eq!(moved(&radius, from, to), Entity::Radial { center: p(5.0, 7.0), radius: 10.0, at: p(35.0, 7.0), across: false, sweep: None, style: Style::STANDARD });
+        // a box round the text alone takes the text along
+        assert_eq!(
+            stretched(&radius, area(25.0, -5.0, 35.0, 5.0), from, to),
+            Stretched::Part(Entity::Radial { center: p(0.0, 0.0), radius: 10.0, at: p(35.0, 7.0), across: false, sweep: None, style: Style::STANDARD })
+        );
+        assert_eq!(stretched(&radius, area(50.0, 50.0, 60.0, 60.0), from, to), Stretched::Left);
+
+        let legs = [[p(0.0, 0.0), p(100.0, 0.0)], [p(0.0, 0.0), p(0.0, 100.0)]];
+        let angle = Entity::Angular { legs, back: [false, false], at: p(30.0, 40.0), style: Style::STANDARD };
+        assert_eq!(kind(&angle), "dimension");
+        assert!(touches(&angle, area(48.0, -2.0, 52.0, 2.0)));
+        assert!(!touches(&angle, area(70.0, -2.0, 90.0, 2.0)));
+        let Entity::Angular { legs: there, at, .. } = moved(&angle, from, to) else { panic!() };
+        assert_eq!((there, at), ([[p(5.0, 7.0), p(105.0, 7.0)], [p(5.0, 7.0), p(5.0, 107.0)]], p(35.0, 47.0)));
+        // a box round the far end of the first line: that point goes, the arc stays
+        let Stretched::Part(Entity::Angular { legs: there, at, .. }) = stretched(&angle, area(90.0, -5.0, 110.0, 5.0), from, to) else { panic!() };
+        assert_eq!((there, at), ([[p(0.0, 0.0), p(105.0, 7.0)], legs[1]], p(30.0, 40.0)));
+        // a box round the middle of the arc: the arc goes
+        let Stretched::Part(Entity::Angular { legs: there, at, .. }) = stretched(&angle, area(30.0, 30.0, 40.0, 40.0), from, to) else { panic!() };
+        assert_eq!((there, at), (legs, p(35.0, 47.0)));
+    }
+
+
+    #[test]
+    fn a_text_is_boxed_moved_and_stretched_by_what_is_written_and_by_its_point() {
+        use crate::text::Justify;
+        // "LL" six high, from 10,20: 9.5 wide, strokes from x 10 to 19.5 and y 20 to 26
+        let label = |at: Point| Entity::Text { at, height: 6.0, angle: 0.0, justify: Justify::Left, lines: vec!["LL".to_string()] };
+        let text = label(p(10.0, 20.0));
+        assert_eq!(kind(&text), "text");
+        // a window takes it when what is written is inside: the room under the baseline is not part of it
+        assert!(inside(&text, area(10.0, 20.0, 19.5, 26.0)));
+        assert!(!inside(&text, area(10.0, 20.0, 19.0, 26.0)));
+        // a crossing box takes it where it touches a stroke, not in the gap between two letters
+        assert!(touches(&text, area(9.0, 22.0, 11.0, 23.0)));
+        assert!(!touches(&text, area(11.0, 22.0, 15.0, 25.0)));
+        let (from, to) = (p(0.0, 0.0), p(5.0, 7.0));
+        assert_eq!(moved(&text, from, to), label(p(15.0, 27.0)));
+        // stretched, it goes whole with its point or stays whole
+        assert_eq!(stretched(&text, area(9.0, 19.0, 11.0, 21.0), from, to), Stretched::Whole(label(p(15.0, 27.0))));
+        assert_eq!(stretched(&text, area(12.0, 19.0, 30.0, 30.0), from, to), Stretched::Left);
+    }
+
+    #[test]
+    fn a_hatch_is_boxed_by_its_lines_or_its_fill_and_moved_whole() {
+        use crate::drawing::Vertex;
+        let square = |x0: f64, y0: f64, x1: f64, y1: f64| -> Vec<Vertex> { [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].iter().map(|&(x, y)| Vertex { p: p(x, y), bulge: 0.0 }).collect() };
+        let hole: Vec<Vertex> = [(30.0, 28.0), (30.0, 12.0), (20.0, 12.0), (20.0, 28.0)].iter().map(|&(x, y)| Vertex { p: p(x, y), bulge: 0.0 }).collect();
+        let hatch = |fill: Fill, by: f64| Entity::Hatch { loops: vec![square(by, 0.0, 40.0 + by, 40.0), hole.iter().map(|v| Vertex { p: p(v.p.x + by, v.p.y), bulge: 0.0 }).collect()], fill, origin: p(by, 0.0) };
+        // level lines 10 apart: at 0, 10, 20 and 30, the one at 20 in two pieces either side of the hole
+        let ruled = hatch(Fill::Lines { angle: 0.0, spacing: 10.0 }, 0.0);
+        assert_eq!(kind(&ruled), "hatch");
+        // a window takes it when its whole area is inside
+        assert!(inside(&ruled, area(0.0, 0.0, 40.0, 40.0)) && !inside(&ruled, area(1.0, 0.0, 40.0, 40.0)));
+        // a crossing box takes it where one of its lines is: not between two lines, not in the hole
+        assert!(touches(&ruled, area(5.0, 8.0, 8.0, 12.0)));
+        assert!(!touches(&ruled, area(5.0, 12.0, 8.0, 18.0)));
+        assert!(!touches(&ruled, area(22.0, 18.0, 28.0, 22.0)));
+        // a solid one anywhere in its area, also where the box is wholly inside it, and not in the hole
+        let solid = hatch(Fill::Solid, 0.0);
+        assert!(touches(&solid, area(5.0, 12.0, 8.0, 18.0)));
+        assert!(!touches(&solid, area(22.0, 14.0, 28.0, 26.0)));
+        assert!(touches(&solid, area(22.0, 14.0, 32.0, 26.0)));
+        assert!(!touches(&solid, area(45.0, 0.0, 50.0, 40.0)));
+        // moved, all of it goes, and the line its ruling is laid out from with it
+        assert_eq!(moved(&ruled, p(0.0, 0.0), p(100.0, 0.0)), hatch(Fill::Lines { angle: 0.0, spacing: 10.0 }, 100.0));
+        // stretched, it goes whole when every corner is in the box, and is left otherwise
+        assert_eq!(stretched(&solid, area(-1.0, -1.0, 41.0, 41.0), p(0.0, 0.0), p(100.0, 0.0)), Stretched::Whole(hatch(Fill::Solid, 100.0)));
+        assert_eq!(stretched(&solid, area(10.0, -1.0, 41.0, 41.0), p(0.0, 0.0), p(100.0, 0.0)), Stretched::Left);
+    }
+
+    #[test]
+    fn a_leader_is_boxed_by_its_strokes_moved_whole_and_stretched_point_by_point() {
+        use crate::dimstyle::Style;
+        let leader = |points: &[(f64, f64)]| Entity::Leader { points: points.iter().map(|&(x, y)| p(x, y)).collect(), text: "LL".to_string(), style: Style::STANDARD };
+        // from 40,25 by way of 50,35 to 56,35, with its note from 57 on, 3.5 high about 35
+        let it = leader(&[(40.0, 25.0), (50.0, 35.0), (56.0, 35.0)]);
+        assert_eq!(kind(&it), "leader");
+        // a window takes it when its line, its arrowhead and its note are inside
+        assert!(inside(&it, area(40.0, 25.0, 63.0, 36.75)));
+        assert!(!inside(&it, area(40.0, 25.0, 62.0, 36.75)) && !inside(&it, area(41.0, 25.0, 63.0, 36.75)));
+        // a crossing box takes it where it touches the line or a stroke of the note
+        assert!(touches(&it, area(44.0, 28.0, 46.0, 32.0)));
+        assert!(touches(&it, area(56.5, 33.0, 57.5, 34.0)));
+        assert!(!touches(&it, area(44.0, 34.0, 47.0, 38.0)));
+        let (from, to) = (p(0.0, 0.0), p(5.0, 7.0));
+        assert_eq!(moved(&it, from, to), leader(&[(45.0, 32.0), (55.0, 42.0), (61.0, 42.0)]));
+        // stretched, each of its points that is in the box goes, and the note with the last
+        assert_eq!(stretched(&it, area(49.0, 30.0, 60.0, 40.0), from, to), Stretched::Part(leader(&[(40.0, 25.0), (55.0, 42.0), (61.0, 42.0)])));
+        assert_eq!(stretched(&it, area(30.0, 20.0, 60.0, 40.0), from, to), Stretched::Whole(leader(&[(45.0, 32.0), (55.0, 42.0), (61.0, 42.0)])));
+        assert_eq!(stretched(&it, area(57.0, 30.0, 70.0, 40.0), from, to), Stretched::Left);
     }
 }

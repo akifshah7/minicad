@@ -12,10 +12,16 @@
 //!
 //! Nothing here changes the drawing. `grid` and `round` return the copies,
 //! or say why there can be none.
+//!
+//! `rotate` and `scale` are worked out here too, the same way (`turned`,
+//! `scaled`): a selection turned about a point, or made so many times the
+//! size about one.
 
+use crate::dimension::Measure;
 use crate::drawing::{Entity, Vertex};
 use crate::exact::{Fine, sin_cos, total};
 use crate::geom::{Bounds, Point};
+use crate::hatch::Fill;
 
 /// The most objects one array may add.
 pub const MOST: usize = 10_000;
@@ -101,7 +107,78 @@ fn placed(entity: &Entity, at: impl Fn(Point) -> Point, by: f64) -> Entity {
         Entity::Polyline { verts, closed } => {
             Entity::Polyline { verts: verts.iter().map(|v| Vertex { p: at(v.p), bulge: v.bulge }).collect(), closed: *closed }
         }
+        // A dimension turned a quarter of the way round measures up what
+        // it measured across; turned by any other angle it can only go on
+        // measuring along the line between its two points.
+        Entity::Dimension { a, b, at: line, kind, style } => {
+            let quarters = (by / 90.0).rem_euclid(4.0);
+            let kind = match (*kind, quarters == 1.0 || quarters == 3.0, quarters == 0.0 || quarters == 2.0) {
+                (Measure::Aligned, ..) | (_, false, false) => Measure::Aligned,
+                (kind, false, true) => kind,
+                (Measure::Level, true, _) => Measure::Upright,
+                (Measure::Upright, true, _) => Measure::Level,
+            };
+            Entity::Dimension { a: at(*a), b: at(*b), at: at(*line), kind, style: *style }
+        }
+        Entity::Radial { center, radius, at: text, across, sweep, style } => Entity::Radial {
+            center: at(*center),
+            radius: *radius,
+            at: at(*text),
+            across: *across,
+            sweep: sweep.map(|(start, end)| (swung(start, by), swung(end, by))),
+            style: *style,
+        },
+        Entity::Angular { legs, back, at: arc, style } => {
+            Entity::Angular { legs: legs.map(|leg| leg.map(&at)), back: *back, at: at(*arc), style: *style }
+        }
+        // A text turns with the rest: it reads the way it read, turned by as much.
+        Entity::Text { at: point, height, angle, justify, lines } => {
+            Entity::Text { at: at(*point), height: *height, angle: swung(*angle, by), justify: *justify, lines: lines.clone() }
+        }
+        // So do the lines of a hatch, which run the same way turned half round.
+        Entity::Hatch { loops, fill, origin } => Entity::Hatch {
+            loops: loops.iter().map(|verts| verts.iter().map(|v| Vertex { p: at(v.p), bulge: v.bulge }).collect()).collect(),
+            fill: match *fill {
+                Fill::Lines { angle, spacing } => Fill::Lines { angle: swung(angle, by) % 180.0, spacing },
+                Fill::Solid => Fill::Solid,
+            },
+            origin: at(*origin),
+        },
+        // A leader turns point by point; its note stays level.
+        Entity::Leader { points, text, style } => Entity::Leader { points: points.iter().map(|p| at(*p)).collect(), text: text.clone(), style: *style },
     }
+}
+
+/// `objects` turned about `center` by `degrees`, counterclockwise: what
+/// `rotate` makes of them. Each coordinate is the stored number nearest
+/// where the turn truly takes it, as for the copies of an array.
+pub fn turned(objects: &[Entity], center: Point, degrees: f64) -> Vec<Entity> {
+    let turn = Turn::of(degrees, 1, 1.0);
+    objects.iter().map(|object| placed(object, |p| turn.takes(p, center), turn.degrees)).collect()
+}
+
+/// `objects` made `factor` times the size, about `base`, which stays where
+/// it is: what `scale` makes of them. Every distance from the base, and
+/// every radius, is multiplied in decimal on the numbers as `list` shows
+/// them and rounded once: 12.7 scaled by 3 is 38.1. So is the height of a
+/// text. Angles and bulges stay as they are.
+pub fn scaled(objects: &[Entity], base: Point, factor: f64) -> Vec<Entity> {
+    let by = Fine::listed(factor);
+    let along = |v: f64, from: f64| if v == from { v } else { Fine::listed(v).minus(Fine::listed(from)).times(by).plus(Fine::listed(from)).rounded() };
+    let at = |p: Point| Point::new(along(p.x, base.x), along(p.y, base.y));
+    let sized = |radius: f64| Fine::listed(radius).times(by).rounded();
+    let one = |object: &Entity| match placed(object, at, 0.0) {
+        Entity::Circle { center, radius } => Entity::Circle { center, radius: sized(radius) },
+        Entity::Arc { center, radius, start, end, from, to } => Entity::Arc { center, radius: sized(radius), start, end, from, to },
+        Entity::Radial { center, radius, at, across, sweep, style } => Entity::Radial { center, radius: sized(radius), at, across, sweep, style },
+        Entity::Text { at, height, angle, justify, lines } => Entity::Text { at, height: sized(height), angle, justify, lines },
+        // The lines of a hatch are as many times as far apart.
+        Entity::Hatch { loops, fill: Fill::Lines { angle, spacing }, origin } => {
+            Entity::Hatch { loops, fill: Fill::Lines { angle, spacing: sized(spacing) }, origin }
+        }
+        other => other,
+    };
+    objects.iter().map(one).collect()
 }
 
 /// Whether `copy` is `original` over again, in the same place.
@@ -200,6 +277,7 @@ pub fn middle(objects: &[Entity]) -> Option<Point> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dimstyle::Style;
 
     fn p(x: f64, y: f64) -> Point {
         Point::new(x, y)
@@ -528,5 +606,145 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_dimension_turned_with_its_plate_reads_what_it_read() {
+        let plate = Entity::straight(vec![p(100.0, 0.0), p(140.0, 0.0), p(140.0, 20.0), p(100.0, 20.0)], true);
+        let width = Entity::Dimension { a: p(100.0, 0.0), b: p(140.0, 0.0), at: p(120.0, -10.0), kind: Measure::Level, style: Style::STANDARD };
+        let height = Entity::Dimension { a: p(140.0, 0.0), b: p(140.0, 20.0), at: p(150.0, 10.0), kind: Measure::Upright, style: Style::STANDARD };
+        let reads = |e: &Entity| e.length();
+        // four round the origin: a quarter turn makes across into up
+        let made = round(&[plate.clone(), width.clone(), height.clone()], p(0.0, 0.0), 4, 360.0, None).unwrap();
+        assert_eq!(made[1], Entity::Dimension { a: p(0.0, 100.0), b: p(0.0, 140.0), at: p(10.0, 120.0), kind: Measure::Upright, style: Style::STANDARD });
+        assert_eq!(made[2], Entity::Dimension { a: p(0.0, 140.0), b: p(-20.0, 140.0), at: p(-10.0, 150.0), kind: Measure::Level, style: Style::STANDARD });
+        // half way round they are what they were, and the last quarter is like the first
+        assert_eq!(made[4], Entity::Dimension { a: p(-100.0, 0.0), b: p(-140.0, 0.0), at: p(-120.0, 10.0), kind: Measure::Level, style: Style::STANDARD });
+        assert_eq!(made[7], Entity::Dimension { a: p(0.0, -100.0), b: p(0.0, -140.0), at: p(-10.0, -120.0), kind: Measure::Upright, style: Style::STANDARD });
+        assert!(made.iter().skip(1).step_by(3).all(|e| reads(e) == 40.0));
+        assert!(made.iter().skip(2).step_by(3).all(|e| reads(e) == 20.0));
+        // by any other angle: along the line between the two points, which for these is the same
+        let made = round(&[plate.clone(), width.clone(), height.clone()], p(0.0, 0.0), 6, 360.0, None).unwrap();
+        assert!(matches!(made[1], Entity::Dimension { kind: Measure::Aligned, .. }));
+        assert_eq!((reads(&made[1]), reads(&made[2])), (40.0, 20.0));
+        // carried round unturned, and in rows and columns, they are as they were
+        let made = round(&[width.clone()], p(0.0, 0.0), 4, 360.0, Some(p(100.0, 0.0))).unwrap();
+        assert_eq!(made[0], Entity::Dimension { a: p(0.0, 100.0), b: p(40.0, 100.0), at: p(20.0, 90.0), kind: Measure::Level, style: Style::STANDARD });
+        let made = grid(&[width], 1, 2, 0.0, 50.0).unwrap();
+        assert_eq!(made[0], Entity::Dimension { a: p(150.0, 0.0), b: p(190.0, 0.0), at: p(170.0, -10.0), kind: Measure::Level, style: Style::STANDARD });
+    }
+
+    #[test]
+    fn a_turn_puts_round_numbers_where_they_belong() {
+        let line = Entity::Line { a: p(10.0, 0.0), b: p(50.0, 0.0) };
+        // a quarter turn about the origin, and one about a point of the line itself
+        assert_eq!(turned(&[line.clone()], p(0.0, 0.0), 90.0), [Entity::Line { a: p(0.0, 10.0), b: p(0.0, 50.0) }]);
+        assert_eq!(turned(&[line.clone()], p(10.0, 0.0), -90.0), [Entity::Line { a: p(10.0, 0.0), b: p(10.0, -40.0) }]);
+        // 30 degrees: half of 50 up, and the number nearest 50 times the cosine across
+        assert_eq!(turned(&[line.clone()], p(0.0, 0.0), 30.0)[0], Entity::Line { a: p(8.660254037844387, 5.0), b: p(43.30127018922193, 25.0) });
+        // there and back again is where it was
+        let there = turned(&[line.clone()], p(3.0, 7.0), 37.0);
+        assert_eq!(turned(&there, p(3.0, 7.0), -37.0), [line]);
+        // an arc keeps its radius and has its angles turned with its ends
+        let arc = Entity::arc(p(0.0, 0.0), 20.0, 0.0, 90.0);
+        let Entity::Arc { center, radius, start, end, from, to } = turned(&[arc], p(0.0, 0.0), 90.0)[0] else { panic!() };
+        assert_eq!((center, radius, start, end, from, to), (p(0.0, 0.0), 20.0, 90.0, 180.0, p(0.0, 20.0), p(-20.0, 0.0)));
+        // a radius goes round with the angles of its arc, and an angle with its points
+        let radius = Entity::Radial { center: p(10.0, 0.0), radius: 5.0, at: p(20.0, 0.0), across: false, sweep: Some((350.0, 80.0)), style: Style::STANDARD };
+        assert_eq!(
+            turned(&[radius], p(0.0, 0.0), 90.0)[0],
+            Entity::Radial { center: p(0.0, 10.0), radius: 5.0, at: p(0.0, 20.0), across: false, sweep: Some((80.0, 170.0)), style: Style::STANDARD }
+        );
+        let angle = Entity::Angular { legs: [[p(0.0, 0.0), p(10.0, 0.0)], [p(0.0, 0.0), p(0.0, 10.0)]], back: [false, true], at: p(5.0, -5.0), style: Style::STANDARD };
+        assert_eq!(
+            turned(&[angle], p(0.0, 0.0), 180.0)[0],
+            Entity::Angular { legs: [[p(0.0, 0.0), p(-10.0, 0.0)], [p(0.0, 0.0), p(0.0, -10.0)]], back: [false, true], at: p(-5.0, 5.0), style: Style::STANDARD }
+        );
+    }
+
+    #[test]
+    fn a_scaling_is_worked_out_in_decimal_and_leaves_the_base_point_where_it_is() {
+        let hole = hole(46.0, 0.0, 2.5);
+        assert_eq!(scaled(&[hole.clone()], p(46.0, 0.0), 1.6), [Entity::Circle { center: p(46.0, 0.0), radius: 4.0 }]);
+        // about another point the centre goes too: 46 is 36 from 10, and 1.5 times that is 54
+        assert_eq!(scaled(&[hole], p(10.0, 0.0), 1.5), [Entity::Circle { center: p(64.0, 0.0), radius: 3.75 }]);
+        // 12.7 three times is 38.1, and 0.1 three times 0.3; stored, they are 38.099999999999994 and 0.30000000000000004
+        let line = Entity::Line { a: p(0.0, 0.0), b: p(12.7, 0.1) };
+        assert_eq!(scaled(&[line], p(0.0, 0.0), 3.0), [Entity::Line { a: p(0.0, 0.0), b: p(38.1, 0.3) }]);
+        // a tenth of the size about a corner
+        let plate = Entity::straight(vec![p(100.0, 50.0), p(300.0, 50.0), p(300.0, 170.0), p(100.0, 170.0)], true);
+        assert_eq!(
+            scaled(&[plate], p(100.0, 50.0), 0.1),
+            [Entity::straight(vec![p(100.0, 50.0), p(120.0, 50.0), p(120.0, 62.0), p(100.0, 62.0)], true)]
+        );
+        // an arc keeps its angles, and a side of a polyline its bulge
+        let arc = Entity::arc(p(10.0, 10.0), 20.0, 0.0, 90.0);
+        let Entity::Arc { center, radius, start, end, from, to } = scaled(&[arc], p(0.0, 0.0), 2.0)[0] else { panic!() };
+        assert_eq!((center, radius, start, end, from, to), (p(20.0, 20.0), 40.0, 0.0, 90.0, p(60.0, 20.0), p(20.0, 60.0)));
+        let slot = Entity::Polyline { verts: vec![Vertex { p: p(0.0, 0.0), bulge: 1.0 }, Vertex { p: p(0.0, 4.0), bulge: 0.0 }], closed: false };
+        assert_eq!(
+            scaled(&[slot], p(0.0, 0.0), 2.5),
+            [Entity::Polyline { verts: vec![Vertex { p: p(0.0, 0.0), bulge: 1.0 }, Vertex { p: p(0.0, 10.0), bulge: 0.0 }], closed: false }]
+        );
+        // a radius dimension is as many times the size as its circle
+        let radius = Entity::Radial { center: p(10.0, 0.0), radius: 5.0, at: p(20.0, 0.0), across: true, sweep: None, style: Style::STANDARD };
+        assert_eq!(
+            scaled(&[radius], p(0.0, 0.0), 2.0)[0],
+            Entity::Radial { center: p(20.0, 0.0), radius: 10.0, at: p(40.0, 0.0), across: true, sweep: None, style: Style::STANDARD }
+        );
+    }
+
+
+    #[test]
+    fn a_text_is_turned_and_scaled_with_the_rest() {
+        use crate::text::Justify;
+        let label = |at: Point, height: f64, angle: f64| Entity::Text { at, height, angle, justify: Justify::Centre, lines: vec!["SLOT".to_string(), "4 WIDE".to_string()] };
+        // its point goes round the centre, and it reads the way it read turned by as much
+        assert_eq!(turned(&[label(p(40.0, 0.0), 3.0, 0.0)], p(0.0, 0.0), 90.0), [label(p(0.0, 40.0), 3.0, 90.0)]);
+        // past a full turn it starts again from 0
+        let Entity::Text { angle, .. } = turned(&[label(p(40.0, 0.0), 3.0, 350.0)], p(0.0, 0.0), 30.0)[0] else { panic!() };
+        assert_eq!(angle, 20.0);
+        // upside down it stays upside down
+        assert_eq!(turned(&[label(p(0.0, 0.0), 3.0, 0.0)], p(0.0, 0.0), 180.0), [label(p(0.0, 0.0), 3.0, 180.0)]);
+        // scaled, it is as many times as high and as far from the base; its angle is as it was
+        assert_eq!(scaled(&[label(p(10.0, 20.0), 3.0, 45.0)], p(0.0, 0.0), 2.0), [label(p(20.0, 40.0), 6.0, 45.0)]);
+        // in decimal, as a radius is: 12.7 three times is 38.1 and a third of 3.6 is 1.2
+        assert_eq!(scaled(&[label(p(0.0, 0.0), 12.7, 0.0)], p(0.0, 0.0), 3.0), [label(p(0.0, 0.0), 38.1, 0.0)]);
+        // a copy turned in an array reads round the centre; one carried loose reads as the original
+        let made = round(&[label(p(40.0, 0.0), 3.0, 0.0)], p(0.0, 0.0), 4, 360.0, None).unwrap();
+        assert_eq!(made, [label(p(0.0, 40.0), 3.0, 90.0), label(p(-40.0, 0.0), 3.0, 180.0), label(p(0.0, -40.0), 3.0, 270.0)]);
+        let loose = round(&[label(p(40.0, 0.0), 3.0, 0.0)], p(0.0, 0.0), 4, 360.0, Some(p(40.0, 0.0))).unwrap();
+        assert_eq!(loose, [label(p(0.0, 40.0), 3.0, 0.0), label(p(-40.0, 0.0), 3.0, 0.0), label(p(0.0, -40.0), 3.0, 0.0)]);
+    }
+
+    #[test]
+    fn a_hatch_is_turned_and_scaled_with_the_rest() {
+        use crate::hatch::Fill;
+        let square = |corners: [(f64, f64); 4]| -> Vec<Vertex> { corners.iter().map(|&(x, y)| Vertex { p: p(x, y), bulge: 0.0 }).collect() };
+        let hatch = |corners: [(f64, f64); 4], fill: Fill, origin: Point| Entity::Hatch { loops: vec![square(corners)], fill, origin };
+        let lines = |angle: f64, spacing: f64| Fill::Lines { angle, spacing };
+        let was = hatch([(10.0, 0.0), (30.0, 0.0), (30.0, 10.0), (10.0, 10.0)], lines(45.0, 2.5), p(10.0, 0.0));
+        // a quarter turn: its corners go round, and lines at 45 degrees are at 135
+        assert_eq!(turned(std::slice::from_ref(&was), p(0.0, 0.0), 90.0), [hatch([(0.0, 10.0), (0.0, 30.0), (-10.0, 30.0), (-10.0, 10.0)], lines(135.0, 2.5), p(0.0, 10.0))]);
+        // lines run both ways: turned on past 180 they are counted from 0 again
+        let Entity::Hatch { fill, .. } = &turned(std::slice::from_ref(&was), p(0.0, 0.0), 150.0)[0] else { panic!() };
+        assert_eq!(*fill, lines(15.0, 2.5));
+        // twice the size: the lines twice as far apart, in decimal as a radius is
+        assert_eq!(scaled(std::slice::from_ref(&was), p(0.0, 0.0), 2.0), [hatch([(20.0, 0.0), (60.0, 0.0), (60.0, 20.0), (20.0, 20.0)], lines(45.0, 5.0), p(20.0, 0.0))]);
+        let Entity::Hatch { fill, .. } = &scaled(&[hatch([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)], lines(0.0, 12.7), p(0.0, 0.0))], p(0.0, 0.0), 3.0)[0] else { panic!() };
+        assert_eq!(*fill, lines(0.0, 38.1));
+        // a solid one has only its corners to turn and scale
+        let solid = hatch([(10.0, 0.0), (30.0, 0.0), (30.0, 10.0), (10.0, 10.0)], Fill::Solid, p(0.0, 0.0));
+        assert_eq!(scaled(std::slice::from_ref(&solid), p(10.0, 0.0), 0.5), [hatch([(10.0, 0.0), (20.0, 0.0), (20.0, 5.0), (10.0, 5.0)], Fill::Solid, p(5.0, 0.0))]);
+    }
+
+    #[test]
+    fn a_leader_is_turned_and_scaled_point_by_point_and_keeps_its_note_level_and_its_sizes() {
+        let leader = |points: &[(f64, f64)]| Entity::Leader { points: points.iter().map(|&(x, y)| p(x, y)).collect(), text: "HOLE".to_string(), style: Style::STANDARD };
+        let it = leader(&[(40.0, 25.0), (50.0, 35.0), (56.0, 35.0)]);
+        // a quarter turn about the origin: every point goes round, the style is as it was
+        assert_eq!(turned(std::slice::from_ref(&it), p(0.0, 0.0), 90.0), [leader(&[(-25.0, 40.0), (-35.0, 50.0), (-35.0, 56.0)])]);
+        // twice the size about its arrow point: the points are twice as far from it, the arrowhead and the note as large as they were
+        assert_eq!(scaled(std::slice::from_ref(&it), p(40.0, 25.0), 2.0), [leader(&[(40.0, 25.0), (60.0, 45.0), (72.0, 45.0)])]);
     }
 }

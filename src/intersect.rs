@@ -29,7 +29,7 @@ fn on(shape: &Entity, p: Point, tol: f64) -> bool {
         Entity::Line { a, b } => dist_to_segment(p, *a, *b) <= tol,
         Entity::Circle { center, radius } => (center.dist(p) - radius).abs() <= tol,
         Entity::Arc { .. } => shape.distance_to(p) <= tol,
-        Entity::Polyline { .. } => false,
+        Entity::Polyline { .. } | Entity::Dimension { .. } | Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Hatch { .. } | Entity::Leader { .. } => false,
     }
 }
 
@@ -43,7 +43,7 @@ pub fn circle_of(shape: &Entity) -> Option<(Point, f64)> {
 
 /// Where the endless lines through a-b and c-d cross; `None` when they are
 /// parallel, or either is a single point.
-fn crossing(a: Point, b: Point, c: Point, d: Point) -> Option<Point> {
+pub fn crossing(a: Point, b: Point, c: Point, d: Point) -> Option<Point> {
     let (ux, uy) = (b.x - a.x, b.y - a.y);
     let (vx, vy) = (d.x - c.x, d.y - c.y);
     let (wx, wy) = (c.x - a.x, c.y - a.y);

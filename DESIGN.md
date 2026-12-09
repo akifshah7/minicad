@@ -24,7 +24,14 @@ script file        --script.rs-->  Event  --+-->  App  --render.rs-->  Canvas --
 |---|---|
 | `geom.rs` | points, bounding boxes, exact sine and cosine, circle and arc through three points, distance to a segment, number formatting |
 | `coords.rs` | reading a typed point: `10,20`, `@5,0`, `@50<30`, `50<30` |
-| `drawing.rs` | the drawing: a list of entities in world units (line, circle, arc, polyline), their length, area and distance from a point, the layers and which one each entity is on, picking |
+| `drawing.rs` | the drawing: a list of entities in world units (line, circle, arc, polyline, the three kinds of dimension: a distance, a radius or diameter, an angle; text; hatch; and leader), their length, area and distance from a point, the layers and which one each entity is on, picking; the number each entity keeps, what each dimension is attached to, each hatch tied to and the arrow of each leader on, and bringing all three up to date with it |
+| `region.rs` | closed areas: the map of the plane that lines, arcs and circles make where they meet, the areas they shut in with the holes in each, which area a point is in, and the gaps that keep a point from being in one |
+| `hatch.rs` | a hatch: where a level line crosses its outlines, and from that whether a point is in it, the lines it is ruled with and its area |
+| `leader.rs` | where on the outline of a shape the arrow of a leader is, and where that place is once the shape has been moved, scaled, stretched, cut or made over |
+| `stroke.rs` | the font of the drawing: each character as runs of straight strokes, how wide a text is, and the strokes of one written from a point in a direction |
+| `text.rs` | a text: the strokes and the boxes of its lines from its point, height, angle and justification; the codes of the three signs; why a line or a height cannot be |
+| `dimension.rs` | a dimension: what it reads, where its dimension line runs, and the strokes it is drawn with (extension lines, dimension line, arrowheads, digits); the same for a radius or a diameter and for an angle, with which of the four angles between two lines a point is in; every size and every number in it is the style's |
+| `dimstyle.rs` | a dimension style: the size of the arrowheads, the height of the text, the gap, the decimals and the units; a length or an angle written as a style says, rounded in decimal, in millimetres or inches, as a decimal or a fraction; what each setting can be and why a value cannot; a step of each |
 | `layer.rs` | a layer: its name, colour, lineweight, line type and whether it is on, frozen and locked; the colours that have names; what a layer name may be |
 | `props.rs` | what an object has of its own in place of its layer's colour, lineweight and line type; how it is drawn with the two put together; what a selection has of each in common; the choices a step goes round |
 | `lineweight.rs` | the lineweights there are, in millimetres; how a word is read as one, and why a whole number of pixels is not; how many pixels wide each is drawn |
@@ -32,13 +39,13 @@ script file        --script.rs-->  Event  --+-->  App  --render.rs-->  Canvas --
 | `intersect.rs` | where lines, arcs and circles meet, and where one carried on past its ends would meet another; whether an outline crosses itself |
 | `snap.rs` | object snaps: the exact end, middle, centre, intersection, perpendicular, tangent or nearest point for a mouse position, or the nearest of a kind to a typed point |
 | `track.rs` | grid snap, ortho and polar tracking: the point on the grid, level or upright from the last point, or on the guide the mouse is near |
-| `select.rs` | what a selection window or crossing box takes, the object nearest a typed point, an entity moved from one point to another |
+| `select.rs` | what a selection window or crossing box takes, the object nearest a typed point, an entity moved from one point to another, and one with only its points in a box moved (stretch) |
 | `trim.rs` | what a line, arc or circle becomes when a piece is cut off at its boundaries or an end is carried on to one, or why it cannot be done |
 | `offset.rs` | the copy of a line, an arc, a circle or a polyline a distance to one side of it or through a point, or why there is none |
 | `corner.rs` | what two lines or arcs, or two sides of a polyline, become when the corner between them is rounded with an arc or cut off with a line, or why it cannot be done |
 | `split.rs` | what a line, an arc or a circle becomes when it is broken at a point or between two, or why it cannot be done |
 | `join.rs` | the one line, arc or polyline that objects meeting end to end make, or why they make none; the sides a polyline comes apart into |
-| `array.rs` | the copies that make objects into rows and columns or into so many round a centre, or why there can be none |
+| `array.rs` | the copies that make objects into rows and columns or into so many round a centre, or why there can be none; objects turned about a point and made so many times the size, for `rotate` and `scale` |
 | `exact.rs` | sums in decimal and turns worked out to about 32 digits, so that a result is rounded once: what `array.rs` works with |
 | `listing.rs` | the text `list` prints for an entity |
 | `view.rs` | world to pixel mapping, zoom about a pixel, pan, fit, grid spacing |
@@ -46,10 +53,15 @@ script file        --script.rs-->  Event  --+-->  App  --render.rs-->  Canvas --
 | `commands/props.rs` | the `properties` command and the clicks of the properties panel |
 | `commands/layers.rs` | the `layer` command, the clicks of the layer panel, and the refusal every command gives for an object on a locked layer |
 | `commands/matching.rs` | the `match` command: the layer and the properties of one object given to others, all of them or those named after `only` |
-| `app.rs` | everything but the window: drawing, view, commands, typed text, mouse, the selection box being dragged, layout, the rows of the layer panel and of the properties panel, history scrolling |
+| `commands/dimstyles.rs` | the `dimstyle` command and the clicks of the dimension style panel |
+| `commands/texts.rs` | the `text`, `mtext` and `textedit` commands |
+| `commands/hatches.rs` | the `hatch` command, the gaps it rings, and what is said of a hatch that could not follow its boundary |
+| `commands/leaders.rs` | the `leader` command, and what is said of a leader that was moved off its shape or whose shape is gone |
+| `commands/dims.rs` | the `dim`, `dimradius`, `dimdiameter` and `dimangular` commands, `stretch`, `rotate` and `scale`, and the call that brings dimensions up to date after every word and click |
+| `app.rs` | everything but the window: drawing, view, commands, typed text, mouse, the selection box being dragged, layout, the rows of the layer panel, of the dimension style panel and of the properties panel, history scrolling |
 | `history.rs` | wraps history lines to the width of the panel |
 | `canvas.rs` | a picture in memory: rectangles, smooth lines, circles and arcs, solid or in a pattern of dashes, text |
-| `font.rs` | the 5x9 screen font |
+| `font.rs` | the 5x9 screen font of the window |
 | `render.rs` | draws the whole window into a canvas |
 | `png.rs` | saves a canvas as PNG |
 | `sdl.rs`, `window.rs` | the SDL window: show a canvas, turn SDL input into `Event`s |
@@ -100,7 +112,11 @@ tangent of a quarter of the angle the arc side turns through, positive for
 counterclockwise, so 1 is a half circle. Bulges are worked out from the
 points without trigonometry, which keeps half and quarter circles between
 round points exact. A rectangle is a closed polyline of four vertices; a slot
-is one of four with two bulges of 1.
+is one of four with two bulges of 1. A dimension is two points, a point its
+dimension line goes through, and whether it measures across, up or along;
+a radius or a diameter is a centre, a radius and the place of its text; an
+angle is two lines, each by two points, and a point on its arc (see
+Dimensions below).
 
 **Nothing is drawn until it is a real shape.** Refused with a message, with
 the command still asking for that answer and the drawing untouched: a circle
@@ -131,7 +147,11 @@ point. A word that the running command cannot use but that names a command
 ends the running one and starts that one (the four settings `osnap`, `snap`,
 `ortho` and `polar` excepted, which give the command back afterwards). So
 `select w 0,0 100,60` followed by `copy` on the next line needs no Enter
-between them. After a mistake the rest of the
+between them. Where the name of a layer is asked for, that holds for a
+word typed by itself only: a word that follows `layer` and its option on
+one line is the name, whatever else it could be, so `layer delete HATCH`
+is about a layer also when there is none of that name, now that `hatch`
+is a command. After a mistake the rest of the
 typed line is dropped and the command keeps asking. `@` is measured from the
 last point given to a drawing command (the origin at first); after a circle
 with a typed radius that is its centre. Options belong to the command that
@@ -1218,11 +1238,634 @@ the lock, since it only takes back what this run of the command did.
 refused and what the line did before it stays, as with `trim`; the
 keeping that `layer` and `properties` have ends when `match` starts.
 
+**Dimensions.** A dimension is an entity like the others: it is on a
+layer, has properties, is selected, moved, copied and deleted, and `list`
+reads it. `Entity::Dimension` holds the two points it measures between, a
+point its dimension line goes through and a `Measure` (`Level`, `Upright`,
+`Aligned`). It holds no number. What it reads is worked out from the two
+points (`dimension::measure`) whenever it is drawn or listed, so the
+number on the drawing cannot differ from the points under it; and across
+and up it is a difference of two stored numbers taken in decimal
+(`exact::total`), so 0.3 less 0.1 reads 0.2. It is written as the
+dimension's style says (see Dimension styles below): in `Standard`, the
+style every drawing starts with, to 9 decimals, as `list` gives a
+length, because that is what "exact" has meant everywhere else in the
+program.
+
+*What is drawn* is worked out in `dimension::layout`, in drawing units,
+as plain segments: an extension line from 1 off each point to 1.5 past
+the dimension line, the dimension line, an arrowhead at each end
+(outside, with tails, when the line is shorter than three of them), and
+the number in strokes, centred above the middle of the line
+and read from the left or from below. The length of the arrowheads, the
+height of the number and its distance from the line are the style's: 3,
+3.5 and 1 in `Standard`. Picking, selection boxes, `zoom
+extents` and the renderer all use those segments, so a dimension is
+picked where it is drawn. The digits are a stroke font of twelve
+characters (`0` to `9`, `.`, `-`) on a grid 4 by 6; letters, and with
+them `text`, are still to come. Sizes are in drawing units, like the
+dashes of a line type, and suit a drawing a few hundred units across. A
+dimension is drawn unbroken whatever line type its layer has: dashes
+would break up its digits.
+
+*How a dimension knows what it measures.* Until now an object was known
+only by its place in `entities`, which changes whenever something before
+it is deleted. So every entity now has a number that it keeps for as
+long as it is in the drawing and that no other entity ever gets
+(`Drawing::ids`, in step with `entities` like the layers and kept by the
+same calls; changing an entity in place, as trim, move and stretch do,
+leaves it its number without being told). Beside each dimension the
+drawing keeps, for each of its two points, a `Tie`: the number of an
+object and a point of it with a name (`On`: the first or second end of a
+line or an arc, the nth corner of a polyline, the centre of a circle or
+an arc). A point with no tie is free. This is kept beside the entity and
+not in it, for the reason the layer is: `Entity` stays plain geometry
+that the geometry modules can move, copy and compare.
+
+*When it is attached.* When the dimension is made, each point is tied to
+the first object drawn, among those that are seen, that has an end or a
+corner at exactly that point, or failing that a centre
+(`Drawing::tie_at`). It does not matter how the point was given: a snap
+hands over the object's own stored point, so a snapped click, a snap word
+and the same coordinates typed in full all compare equal, to the bit. No
+tolerance: a point a rounding away from a corner is not on it, which is
+what `list` shows. With an object pointed at (Enter, or `o`), both points
+are tied to that object's ends without looking. Ties to the middle of a
+side and to a crossing were left out: the first would be easy and is
+rarely wanted, the second is a tie to two objects.
+
+*After every change* (`Drawing::follow`, called by `Commands::attach`
+after every typed word, every click that is a point, Enter and the Delete
+key) each tie is looked up again. The edits themselves know nothing of
+dimensions; that was the point of doing it in one place, so that an edit
+written later cannot forget it. For each tied point, with the place it
+was at:
+
+- The object is of the kind it was, and a polyline has as many corners as
+  it had: the point goes to where that end, corner or centre is now. That
+  is all a move, a stretch, a trim, an extend or a fillet of two lines
+  needs. One thing is tried first when the point has moved: if an object
+  made since the last time has an end or a corner on the old place, that
+  object is the piece of a break or of a trim through the middle that
+  kept that end, and the tie goes to it and the point stays. Only objects
+  made since are looked at, so a neighbour that merely shares a corner
+  does not catch a tie that should follow its own object away.
+- The object has been made over (a line joined into a polyline, a
+  polyline exploded into a line, a corner added or taken away by fillet
+  or chamfer, so that the corners are numbered differently): the tie goes
+  to whichever point of the object, or failing that of an object made
+  since, is still on the old place. If none is, its corner has been cut
+  away, and it goes to the nearest corner the object now has; of two
+  equally near (within a billionth), to the one that changes the number
+  least. That last rule is a judgement: it is what keeps the 200 across a
+  plate reading 200 when a corner is rounded, where "the first of the two
+  new corners" would make it 190 or leave it 200 by the order the outline
+  was drawn in.
+- The object is gone: the tie goes to any object that has an end, a
+  corner or a centre on the old place (the line a `join` made, the
+  neighbour at a shared corner), and otherwise the point comes loose. It
+  stays where it is, the dimension still reads the distance between its
+  two points, and the report names the dimension and the point. Deleting
+  the dimension along with its object was the other choice. It was not
+  taken because there is no undo for `delete` yet, and a command should
+  not remove what was not selected; it is one line to change.
+
+An end keeps its name through a move by the object's own length, where
+looking for "the point that is where mine was" would find the other end;
+that is why the name comes first and the place only decides when the
+object has been cut or made over. All of it is exact comparison of stored
+points. The ends and corners of the drawing are put in a table by their
+place the first time one lookup needs it, so bringing 2000 dimensions up
+to date takes half a millisecond whether nothing moved, everything moved
+or everything they were on was deleted.
+
+*Where the dimension line goes.* The drawing also keeps, beside each
+dimension, its two points and the place of its line as they were the last
+time it was brought up to date. If the place of the line is as it was,
+nothing has moved the dimension itself, and the line goes along with the
+points as far as both went the same way (`line_after`, one coordinate at
+a time for level and upright): a plate that is moved takes its
+dimensions with it at the distance they were put, and one that is
+stretched leaves the line of its length where it was. An aligned line
+whose two points went different ways stays as far to the same side of
+them as it was. If the place of the line has changed, a command moved
+the dimension itself (`move` with the dimension selected, or a stretch
+with the middle of its line in the box) and the line is where that put
+it. Without the comparison a plate moved together with its dimensions
+would have had their lines moved twice, and a dimension moved alone not
+at all. Tied points are not the dimension's to move: `move` shifts them
+with the rest of the entity and the lookup puts them back on their
+objects.
+
+*Copies.* `copy` and `array` add the copies in the order of the
+selection, so `Drawing::tie_copies` gives the copy of a dimension the
+ties of its original with each object replaced by that object's copy in
+the same round, and no tie where the object was not copied. In an array
+round a centre, `array::placed` makes across into up for a quarter turn
+and anything else aligned: a dimension can measure across, up or along
+the line between its points, and nothing between.
+
+*What cannot be done to one.* Trim, extend, offset, break, fillet,
+chamfer and join refuse a dimension in a sentence (`only_measures`, and
+the refusals trim and join already had for what is not a line), and it
+offers no snap points: its points are other objects' points, and a second
+set of ends on top of them would only make `end` ambiguous.
+
+*The command.* `dim` asks for two points, which take snaps, and then for
+the place of the dimension line, which does not: it says which side and
+how far, like the side of an offset. With nothing said, the place decides
+between across and up by which way it is further outside the box round
+the two points (`dimension::across_or_up`); points level with each other
+or straight above each other can only be measured one way. `h`, `v` and
+`a` at any prompt say which instead, and a dimension that would read
+nothing is refused. Enter at the first prompt asks for an object instead
+of points; that is what Enter means there in AutoCAD too, and Enter
+again, with nothing given, ends the command as everywhere else.
+
+*Radius and diameter.* `Entity::Radial` holds a centre, a radius, the
+place of the text, whether it is a diameter, and for an arc the two
+angles it runs between. It is a kind of its own and not a `Measure` of
+`Entity::Dimension` because it is not two points: a radius kept as a
+centre and a point on the circle would read 14.999999999999998 where the
+circle has 15, and would have to say which point of the circle is meant
+after the circle is scaled. So it is attached to the circle or arc as a
+whole, by the same number the points are attached by, with a tie that
+names `On::Round` (a circle or an arc) or `On::Side` (the arc side of a
+polyline that leaves a corner), and `Drawing::follow` copies the centre,
+the radius and the sweep from that object each time (`curve_now`). The
+radius it reads is then the object's own number. Three cases, as for
+points: the object still has what the tie names (scaled, moved, trimmed,
+broken, a polyline stretched), and that is taken whatever its radius is
+now; the object has been made over (an arc joined into a polyline, a
+polyline with another corner rounded, so the side has another number),
+and the arc with the centre and radius this one had is looked for in it
+and in objects made since; the object is gone (a polyline exploded), and
+any object with that centre and radius takes over, or the dimension
+comes loose and keeps what it read. The match is to within a billionth
+of the size and not to the bit, which is the one place the ties are not
+exact: a polyline keeps the two ends and the bulge of an arc side, so its
+centre and radius are worked out, and come back from a join or an
+explode a rounding away. The sweep is kept so that the drawing can carry
+the arc on to an arrowhead that lies past its end, as an extension line
+carries a side on.
+
+The text is placed, not the line: the line lies along the way from the
+centre to the text (`dimension::round_layout`). Outside the circle a
+radius is the piece from the circle to the text with its arrowhead
+pointing in, and a diameter goes right across and on to the text; inside,
+a radius runs from the centre. A diameter is drawn across so that it
+cannot be taken for a radius. Where the arrowheads do not fit inside they
+go outside, as on a short distance. When the object changes and the
+dimension was not itself moved, the text goes along with the centre and
+keeps its side of the circle (`text_after`): outside, as far from the
+circle as it was put; inside, as far along the radius in proportion. A
+text that stayed put would end up inside a hole that grew.
+
+*Angles.* `Entity::Angular` holds two lines, each as two points, a point
+its arc goes through, and two flags. The four points are tied exactly as
+the two of a distance are, to ends of lines and corners of polylines, and
+looked up by the same rules, which is what makes an angle indifferent to
+a trim, an extend, a break or a rounded corner (the point moves along
+its line, or to the piece or the new corner that keeps the line) and
+sensitive to a turn. A corner and two points are the same thing with the
+corner as the first point of both lines.
+
+Two lines make four angles. The place of the arc picks one when the
+dimension is made (`dimension::sector`: the place is the corner plus so
+much of the one direction and so much of the other, and the two signs
+say which angle), and what is kept is those two signs: for each line,
+whether the angle lies from the corner the way from the line's first
+point to its second, or the other way. The alternatives were to keep the
+place and work the angle out from it each time, which flips to the
+neighbouring angle as soon as a line is turned past the place, or to
+keep the two rays as directions, which says nothing once the lines have
+moved. The flags are about the lines themselves, so they hold through
+any edit, a copy or a turn of the dimension. After that the place gives
+only the radius of the arc. When the lines change, the place stays as
+far from the corner as it was and as far round from the first line to
+the second in proportion (`arc_after`); when they only move, or are cut
+shorter, it stays where it is on them. The angle is the difference of
+the two directions (`Point::angle_to`, which is exact for level, upright
+and diagonal lines), folded into 0 to 180, to 9 decimals.
+
+Parallel lines are refused when they are pointed at, with the same test
+`fillet` uses (`intersect::crossing`). They can still become parallel
+later, by a rotate. The dimension is kept and not deleted or freed: it
+has no corner to draw an arc about, so it draws its number alone at its
+place, 0 or 180, and `list` says why; when the lines stop being parallel
+the arc is back. An angle is never more than 180 degrees, also from a
+corner and two points: the user asked for one of four angles there too,
+and a fifth, reflex, one would need a second way of saying which.
+
+*Pointing at what a dimension lies on.* The arrowhead of a radius has its
+tip on the circle, and a typed point on the circle is on both. For the
+four dimension commands a click takes a dimension only when nothing that
+can be measured is within reach (`Drawing::pick_to_measure`), and a typed
+point takes the object where a dimension is exactly as near
+(`select::nearest_to_measure`). `select` and `list` are as they were: of
+two equally near, the one drawn later.
+
+*The font.* The strokes gained `R`, the diameter sign and the degree
+sign (they are in `stroke.rs` now, with the letters). The window's bitmap
+font gained the diameter sign too, so that the history shows `reads Ø8`
+and not a box.
+
+**Stretch.** `stretch` asks for the two corners of a box, a base point and
+a second point, and `select::stretched` moves each end of a line, corner
+of a polyline and centre of a circle that is in the box, edges included,
+as `move` would (`moved_point`, so a typed distance is added once and a
+coordinate that does not change is copied). It was built with dimensions
+because a dimension that follows is only seen to follow when part of a
+shape can be moved. The box is two points and not the selection: what
+moves is decided point by point, and an object half in the box is the
+usual case. An arc with both ends in the box moves whole; with one end
+in it the arc is left alone and named, since its centre, radius and
+angles would all have to be guessed. An arc side of a polyline keeps its
+bulge, as it does in AutoCAD. Of a dimension the two points move if they
+are in the box (tied ones are then put where their objects are) and the
+line if its middle is. A box with nothing in it and a stretch that would
+leave a line no length are refused. Only what is seen and not locked is
+changed, and the report counts what was left for being locked.
+
+**Rotate and scale.** `rotate` and `scale` act on the selection, asked
+for first if there is none, about a base point that takes snaps. They
+were built with the radius and angle dimensions for the reason `stretch`
+was built with the first ones: a radius is only seen to follow when a
+circle can change size, and an angle when a line can turn. The turn is
+the one `array` makes round a centre (`array::turned`, with the sine and
+cosine from `exact.rs`), so each coordinate is the stored number nearest
+where it truly goes and a quarter turn gives round numbers. A scaling
+(`array::scaled`) multiplies each distance from the base point, and each
+radius, in decimal with one rounding, and leaves a coordinate that is the
+base point's alone. The angle of a turn is typed, or given by a point in
+that direction from the base point, which is the only one of the two a
+mouse can give, and is shown dashed first. A factor has no such point:
+a click while it is asked for does nothing. A turn of nothing and a factor
+of 1 are refused and not carried out in silence, since they are most
+likely a slip. There is no `mirror`, and no way yet to give an angle or a
+factor by reference to something drawn.
+
+**Dimension styles.** A style (`dimstyle::Style`) is five settings: the
+length of the arrowheads, the height of the text, the gap between the
+dimension line and the text, a number of decimals, and the units, which
+are two choices, millimetres or inches and decimal or fractional. The
+drawing keeps the styles under their names in the order they were made
+(`Drawing::dim_styles`), the first of them `Standard`, which is always
+there as layer `0` is, and which of them new dimensions are drawn in.
+`Standard` has what were constants in `dimension.rs` before, 3, 3.5, 1
+and 9 decimals in millimetres, so nothing that was drawn before there
+were styles is drawn or written differently now, and the tests of the
+three kinds of dimension did not change.
+
+*Where the settings are kept.* Each of the three dimension entities
+carries a copy of the settings of its style, with the number of the
+style they are of (`Style::id`, which a style keeps when it is renamed
+and no other style ever gets). The other way would have been a place in
+the list of styles kept beside the entity, as its layer is. But a
+dimension is drawn, boxed and pointed at through `Entity::drawn`, by
+code that has an entity and nothing else (`select.rs`, `snap.rs`,
+`Drawing::pick`, the rubber band), and its size is part of its shape in
+a way its colour is not: with the settings in the entity all of that
+goes on working without knowing there are styles, and a copy, an array
+or a turned dimension is in the style of the original because it is a
+copy of the entity. The cost is that the copies must never fall behind.
+So the list of styles is private to `Drawing`, and the one call that
+changes a style, `Drawing::set_style`, writes the new settings into
+every dimension that has the style's number before it returns and says
+how many. There is no moment at which a dimension shows what its style
+no longer says, and nothing to bring up to date later: "straight away"
+is not a redraw that could be missed. `put_in_style` gives one dimension
+the settings of another style; a style with dimensions is not taken out
+(`remove_style`) until they have been given another.
+
+*Rounding.* What a dimension measures is worked out from its points each
+time (`Entity::measures`), and the style turns that number into text
+(`Style::length`, `Style::degrees`) and does nothing else with it. The
+entity holds no number, rounded or not, so there is nothing a change of
+decimals could spoil: with more decimals again the text is what it was.
+`list` prints `reads 56.9 (measures 56.911688245)` whenever the two
+differ (`listing::reading`). The rounding itself is done in decimal, on
+the number as `list` would show it, to 9 places, as a count of the
+smallest step the style writes with a half going up (`dimstyle::steps`):
+2.675 is kept as 2.67499999999999982 and a rounding of that in binary
+gives 2.67, which nobody who typed 2.675 expects. It is rounded once,
+from those 9 places: 1.4449 to two places is 1.44. Zeros at the end are
+not written, as nowhere else in the program. Nine decimals is the most a
+style can have, and twelve are refused with the reason: a measurement
+has about 15 digits in all, and past the ninth decimal of a length of a
+few hundred there is only the noise of the arithmetic.
+
+*Units.* The drawing has no unit of its own, but its lineweights and
+line types are in millimetres, and so a style in inches divides a length
+by 25.4 and writes `"` after it. A fractional style writes a whole
+number and a fraction in its lowest terms. Its fineness is the same
+setting as the decimals, counted as halvings, 4 for sixteenths, which is
+how AutoCAD counts the precision of its fractional units: one setting
+and one row in the panel, in place of two of which one is always idle.
+An angle is in decimal degrees in every style, to the style's decimals;
+inches and fractions say nothing about angles. The strokes gained a
+space, `/` and `"` for `1 1/2"`.
+
+*The command.* `dimstyle` takes one option and what it needs and ends,
+as `layer` does, and for the same reason: a line of it reads as a
+sentence and a script of them is a list of settings. Its lines are taken
+back as a whole when a word in them is refused (`Kept`, with `Filing`
+now holding the styles and the settings each dimension carries), so
+`dimstyle text ISO 5 dimstyle arrow ISO -3` leaves the text as it was.
+Two things differ from `layer`. A name that cannot be ends the command
+and does not ask again, because in a script the next line would be taken
+for the name and a style called `dimstyle` made of it. And `units` can
+have two words, `inch fractional`: the first is held back until the
+second has been read (`Ask::Units`), so the two are one change with one
+report. `put` draws the selected dimensions in a style and leaves what
+else is selected alone; `delete` of a style with dimensions asks which
+style they take, as `layer delete` asks where the objects go. A value a
+setting cannot have is refused where it is typed, and the question
+stands for another.
+
+*The panel* is in the column of the layer panel, between it and the
+properties panel, when the drawing has a style besides `Standard`
+(`dimstyle panel` says otherwise). It is part of that column and not a
+panel of its own, so a style brings the column even to a drawing with
+one layer, and `layer panel off` takes both away. It has a row for each
+style, up to four with the wheel for the rest, then the five settings of
+the current style, then three buttons; its foot stays where it is and
+it grows upwards into the layer panel. A row sets the current style; the
+arrowheads beside a setting step it (`Style::stepped`) and a click on
+the value asks for it; the buttons ask for a name or a row. Each click
+is turned into the line of `dimstyle` it stands for and submitted, as
+the clicks of the other two panels are, so the panel can do nothing the
+command cannot, the history shows what was done, and one set of
+refusals serves both. The settings shown are the current style's only:
+to change another style from the panel it is clicked first, which makes
+it current. A setting can be changed for any style by typing.
+
+**Text in the drawing.** `Entity::Text` is a point, a height, an angle, a
+justification and a list of lines: one line for `text`, several for
+`mtext`. There is one kind of entity and not two, because everything that
+is done to a text (move, turn, scale, select, list, edit) is the same
+whether it has one line or five, and a line added to a text makes a note
+of it without making it another object.
+
+*Strokes.* A text is drawn the way the number of a dimension is: as
+straight segments worked out in drawing units (`text::layout`, from the
+glyphs of `stroke.rs`), which the renderer draws like lines. So text is
+any height at any angle with nothing more to it, is as sharp at any zoom
+as a line is, takes the colour and lineweight of its layer, and will go
+into a DXF or onto paper as the lines it is. The glyphs were the digits
+in `dimension.rs`; they moved to `stroke.rs` and gained the letters and
+the signs of a keyboard, with the digits as they were to the last
+stroke, so no dimension is drawn differently. A glyph is a string of
+points (`"0,6 0,0 4,0"` is an L) read once into a table. Each character
+says how far it moves the next one on: a digit and a capital 5.5 sixths
+of the height, `i` and `l` 2.5, so the font is not one width throughout
+and a text is as wide as its characters (`stroke::width`).
+
+*The point.* It is on the baseline of the first line: the left end, the
+middle or the right end, as the justification says. Further lines are
+1.6 heights lower each and justified about the same point, so a centred
+note is centred line by line. A left-justified first line begins on the
+point itself, to the bit, and the direction the text reads in is the
+sine and cosine `geom::sin_cos_deg` gives, which are exact at the
+quarters: a level text has level strokes.
+
+*The rest of the line.* A typed line is split into words, and every
+word is something to the running command or the name of another one.
+The words of a text can be neither. So when the running command asks
+for the words of a text (`Commands::text_takes_line`), `submit` hands it
+the rest of the line from where the next word begins, as it was typed
+(`words_at` keeps where each word began), and stops. That is what lets
+`text 10,20 3.5 45 SLOT 4 WIDE` be one line, a script be the same as
+typing, and a note hold `line 0,0 to 10,5`. The cost: nothing typed at
+that prompt can be an option. Esc leaves; Enter on an empty line ends a
+note and is refused for a text, which has to have something to read.
+
+*The signs.* The entity holds the characters themselves, `°`, `Ø` and
+`±`: `text::typed` puts them in place of `%%d`, `%%c` and `%%p` when the
+line is entered, and takes `ø`, `⌀` and `º` for the signs they are typed
+for (what `xdotool` sends for the diameter sign is `ø`, as some keyboards
+do). The window's font gained `±`, `ø` and `º` so that the prompt and
+the history show what was typed. A character the font of the drawing
+has not got is refused by name: drawn as a gap it would be a text that
+does not say what was typed.
+
+*Where it is found.* `Entity::distance_to` is 0 anywhere on a line of
+the text, between the letters as well, in a box that goes a third of
+the height below the baseline; otherwise it is the distance to the
+nearest stroke. So a click on a word finds it without having to hit a
+stroke. Its bounds, which a selection window and `zoom extents` use,
+are those of the strokes alone: a window drawn round what can be seen
+takes it.
+
+*Turned and scaled.* `array::placed` moves the point and adds the turn
+to the angle; `array::scaled` moves the point and multiplies the height,
+in decimal like a radius. A text is never turned to read from the left
+as the number of a dimension is: a label is turned with the part it
+labels, and upside down is where that leaves it. `stretch` moves it
+whole if its point is in the box.
+
+*What it shares with a dimension* (`Entity::annotates`): it is drawn
+whole whatever its line type, gives no snap, is passed over by a
+dimension command that is pointed at something beside it, and is not
+cut, carried on, copied beside or rounded, each with the reason.
+
+*The commands* (`commands/texts.rs`). `text` and `mtext` are one state
+machine: point, height, angle, words. The height and the angle take a
+number or a point, the point being the distance or the direction from
+the text's own point, so that two clicks on the ends of a line lay a
+label along it. A note is added to the drawing with its first line and
+grows a line at a time, like a polyline: what has been typed is there
+if the command is left. `textedit` holds the place of its text and
+changes one thing at a time; every change that would change nothing is
+refused, as elsewhere. It takes the selected object if that is one
+text, else a click (among the texts first, `Drawing::pick_text`) or a
+typed point, which means the text nearest to it however far, so that a
+script does not depend on the zoom.
+
+*Shown while it is typed.* `Commands::writing` takes what is at the
+prompt and gives the line of text it would be, in its place, and the
+renderer draws it dashed: the one thing drawn from the typed line
+before Enter, because where a text ends and how it sits beside what it
+labels cannot be seen any other way before it is written.
+
+**Hatching.** `Entity::Hatch` is the closed outlines round an area, each a
+run of corners with straight and arc sides as a closed polyline has, a
+fill (solid, or lines at an angle and a spacing) and the point the lines
+are laid out from. The outside of the area runs counterclockwise and each
+hole clockwise, and a point is in the area when it is inside an odd number
+of the outlines. The lines of a ruling are not kept: they are worked out
+whenever the hatch is drawn, pointed at or listed, so nothing can get out
+of step with the outlines.
+
+*Finding the area* (`region.rs`). A flood fill over pixels would depend
+on the zoom and give no outline to keep, so the area is found in the
+geometry. Every line and arc that can be seen (a circle as two half
+circles, a polyline as its sides) is cut where it meets another, with
+`intersect::meet`, and at every end of another that lies on it. The
+pieces are the edges of a map of the plane and the points where they meet
+its nodes; points within a billionth of the size of the drawing of each
+other are one node, which is where the first of them, an end, is to the
+last bit. Round each node the pieces that leave it are put in order by
+direction, and two that leave the same way (a line and an arc that
+touches it) by how they curve. An area is then found by walking: along a
+piece, and at its far end on along the next piece clockwise from the way
+back, which keeps the area on the left. Every piece is walked once each
+way. A walk with more than nothing inside it has gone round an area; the
+others have gone round the outside of a group of shapes that hang
+together, and each of those is a hole in the smallest area of another
+group that goes round it. A piece walked both ways by one walk has the
+same area on both sides and bounds nothing (an end that sticks into the
+area, a line from a hole to the outline) and is left out. The area a
+point is in is the one whose outlines go round it once in all, counted
+exactly: seen from inside its circle an arc goes round a point the way
+it turns, and seen from outside never half way.
+
+So an area is whatever is shut in, by one closed object or by pieces of
+several, and the holes are whatever is shut in inside it: no rule about
+how deep holes go inside holes is needed, since what is inside a hole is
+simply not in the area.
+
+*The gap of an area that is not closed.* A point round which nothing
+closes is in the area that goes on for ever. The ends that meet nothing
+are then listed, each with the two other such ends nearest it and the
+nearest point of a piece that is not its own; those are tried as lines
+across the gaps, narrowest first, and the fewest that shut the point in
+are found by halving, since one more line never opens an area. The gaps
+reported are the tried lines that bound the area so made. The command
+keeps them, and the renderer rings each until the next point is given.
+
+*Tied to its boundary* (`Drawing::add_hatch`, `follow_hatches`). Beside
+the hatch, as the ties of a dimension are, the drawing keeps the objects
+its outlines are pieces of, by the numbers they keep; each of them as it
+was when the hatch was last brought up to date; and, for the outside of
+the area, each object with the way the outline runs along it. With the
+area always on the left of its outline, "between these objects, each
+gone along this way" names the same area however they are moved,
+stretched, scaled or cut back, and tells it from the area on the other
+side of the same line. After every word and click, a hatch whose objects
+or whose own entity have changed is worked out again from a map of its
+own objects alone: of the areas they shut in, the one whose outside
+still runs along every one of those objects that way, and of several
+such, the one with most of the same sides. An object drawn later inside
+the area is not on that map and makes no hole.
+
+If no area runs along them all any more, the same is tried with what has
+been made since the last time (the piece beyond a break, the arc of a
+fillet, the sides of an exploded polyline), and an area is also taken if
+it is the very area the hatch had, to a rounding, whatever now bounds
+it: that is how a boundary joined or exploded keeps its hatch. If there
+is still none, the hatch is left as it is drawn. With all its objects in
+the drawing it stays tied and is tried again whenever they change, so an
+outline opened by a trim and closed by `undo` has its hatch back; with
+one of them gone it is tied to nothing from then on. Either is said
+once. A seed point alone, which is what a hatch remembers in a DXF, would
+not do for this: a hole scaled up over the point would turn the hatch
+inside out.
+
+A hatch moved, turned or scaled with its boundary is first moved like
+any object (its outlines, its origin, its angle, its spacing) and then
+worked out from the moved boundary, which comes to the same outlines.
+Moved alone, it is worked out from the boundary where that still is: it
+stays in it, and only its lines have gone along, which is said. Stretch
+moves a hatch whole or not at all, and the boundary decides the rest.
+
+*Drawn and pointed at* (`hatch.rs`). The fill and the lines both come
+from asking where a level line crosses the outlines (`Scan`): each side
+is cut into runs that only rise or only fall, a run counts from its
+lower end up to but not at its upper one, and so a corner on the line is
+crossed once where the outline goes through and not at all where it only
+touches. The solid fill asks for every row of pixels and fills between
+the crossings in pairs. The ruling turns the outlines so that its lines
+lie level, asks at each multiple of the spacing from the origin, and
+turns the stretches back. Hatches are drawn before everything else, so
+that a solid one lies under its own outline and under text. A ruled
+hatch is pointed at on a line, a solid one anywhere in its area, and
+either only when no other object is within reach, so the outline a hatch
+ends at can still be clicked (`Drawing::pick`, `select::nearest`).
+
+**Leaders.** `Entity::Leader` is two or three points, the arrow point
+first, a note of one line, and the settings of the dimension style it is
+drawn in, kept and brought up to date as a dimension's are. What is
+drawn is worked out in `dimension::leader_layout` as strokes, like a
+dimension: the stretches of the line, an arrowhead of the style's length
+on the first point lying back along the line, and the note at the
+style's height a gap beyond the last point. The note is always level. It
+starts at the last point when the line reaches that from the left or
+from straight above or below, and ends there when the line comes from
+the right, so it never runs back over its own leader. Being strokes, a
+leader is picked, boxed, bounded and drawn by what dimensions and text
+already use, and `annotates()` keeps it out of snaps, hatch boundaries
+and the cutting commands.
+
+*Where the arrow is* (`leader.rs`). The arrow has to stay on a circle
+that is scaled and on a side that is stretched, so a point of the
+drawing would not do, and neither would the ends, corners and centres a
+dimension holds on to: an arrow is mostly somewhere along an outline.
+It is kept as a `Spot`: which side of the shape (`Entity::sides`), and
+how far along it, as a part of the line, of the sweep of an arc, or of a
+full turn of a circle. Beside the leader the drawing keeps the number of
+the shape, the spot, and the shape as it was when the leader was last
+brought up to date (`Grip`), with the leader as it then was.
+
+*Following* (`Drawing::follow_leaders`, after every word and click).
+`leader::went` compares the shape as it was with the shape as it is:
+
+- Moved as a whole (every point by one amount, radii, angles and bulges
+  as they were): the leader is moved by that amount. The amount is taken
+  from whichever point of the shape gives it most plainly, so that a
+  move by 12 moves the leader by 12 and not by 12.000000000000002, which
+  is what two coordinates that are no round numbers differ by.
+- The side the arrow is on is as it was: nothing to do. This is what
+  keeps a leader still when another corner of its polyline is moved.
+- That side cut short or carried on (the same line or circle, one end
+  where it was): the arrow point stays if the side still has it, and
+  otherwise goes to the new end. A proportion would slide the arrow
+  along a line every time the line is trimmed.
+- Otherwise, as many sides as before: the point at the same spot. This
+  is a scale, a rotation, a stretch of one end.
+- Another number of sides, or another kind of object (a corner rounded,
+  a circle trimmed to an arc): the arrow point stays if it is still on
+  the outline, and otherwise goes to the nearest point of it.
+
+The whole leader is then moved by as much as its arrow point went. If
+the place was cut out of the shape and an object made since has it (the
+other piece of a break), the leader stays and is tied to that instead;
+if the shape is gone, any object with the arrow point on its outline
+takes over, one made since first (explode, join), and failing that the
+leader is left as drawn, tied to nothing, which is said once.
+
+A leader that has been changed itself (it differs from what it was when
+last brought up to date) is taken where it now is: if its arrow point is
+on the shape, it was moved, turned or scaled with the shape, or slid
+along it, and the spot is read off again. If not, it was moved alone:
+the arrow point is put back on the shape and the rest is left where it
+was put, which is said. One case is told apart from that: `stretch`
+moves the points in its box, so it takes the arrow point along with the
+side it is on and leaves the note outside the box behind. Where only
+the arrow point has gone, and has gone where its spot went, the leader
+counts as untouched and goes along whole, as it would have with its
+arrow outside the box. A copy is tied to the copy of its shape if that
+was copied with it (`tie_copies`), and is looked at where it lies, since
+it has no earlier state.
+
+*The command* (`commands/leaders.rs`). A click for the arrow means the
+shape under the mouse, as for a dimension, and then the nearest point of
+it; a snap in reach is used if it is on a shape, and the centre snap is
+left out while the arrow is asked for, since a centre is on no outline.
+A typed point means the nearest shape however far, passing over what is
+written or hatched, because a point beside a hole in a hatched plate is
+nearer to a line of the hatch than to the hole. The note is taken as
+`text` takes its words, as the rest of the typed line, which is why a
+leader with one point after the arrow needs the word `note`, or Enter,
+before it: `58,-12 Ø8` could not otherwise be told from a second point
+followed by a note. `textedit` pointed at a leader asks for new words
+and ends, the note being all of a leader that is written.
+
 **Picking.** A click picks the entity whose outline is nearest among those
 that are seen, if that is
 within 4 pixels times the text scale (8 pixels by default); of two equally
-near, the one drawn later; one on a locked layer only if no other is in reach. The inside of a circle or closed polyline is empty
-space. The distance is measured exactly: to the segment, to the circle, to
+near, the one drawn later; one on a locked layer only if no other is in reach, and a hatch only if nothing else that is not locked is. The inside of a circle or closed polyline is empty
+space; the inside of a solid hatch is the hatch. The distance is measured exactly: to the segment, to the circle, to
 the swept part of an arc or its nearer end.
 
 **List.** `list` prints an entity's geometry and keeps asking, so several
@@ -1311,9 +1954,11 @@ each is lit by its distance from the true curve (or from the arc's nearest
 end). The cost follows the visible length, so a circle a billion pixels
 across is as cheap as a line.
 
-**Text.** The window's text is a bitmap font kept in `font.rs`, drawn at a
-whole-number scale (`--ui-scale`). Text inside drawings (dimensions, notes)
-will need a separate stroke font that scales and rotates.
+**Text on screen.** The window's text is a bitmap font kept in `font.rs`,
+drawn at a whole-number scale (`--ui-scale`). Text inside drawings is
+drawn in strokes that scale and turn with the drawing (`stroke.rs`): the
+number of a dimension at the height its style gives, and what `text` and
+`mtext` write.
 
 ## Checking it
 
@@ -1509,8 +2154,107 @@ locked source read, and a target that follows it onto the locked layer
 and out of the selection; `undo` back through three changes in order;
 what the mouse marks at each step; a wrong word that leaves the earlier
 targets changed; and a point that is none after two sides of a line,
-which leaves both sides and asks again. Forty-six
-tests are in `tests/window.rs`, and forty-one of them open the real window under
+which leaves both sides and asks again. For dimensions and stretch: what a
+dimension reads across, up and along, in decimal; where its line runs
+and each stroke of it, with arrowheads inside and outside; the number an
+object keeps through deletes; a point attached to an end, a corner or a
+centre and to nothing a rounding away; each rule of the lookup on its
+own (an end that moves, a line moved by its own length and turned end
+for end, a piece made since that kept the point, a neighbour that only
+shares it, a polyline with a corner more, a corner cut off unevenly and
+evenly, a polyline become a line, an object deleted with and without
+another on the spot); the dimension line after its points went the same
+way, different ways, and after it was moved itself; copies tied to
+copies; what a stretch makes of each kind of object and of a dimension;
+the commands through their prompts, options, clicks, snaps and refusals;
+a plate with two dimensions moved, stretched, trimmed, broken, joined,
+exploded, filleted, chamfered, copied, arrayed and deleted, with what
+each dimension reads and is attached to after every step and after
+`undo`; a dimension on a locked and on a frozen layer; a dimension in
+the drawn picture, selected, and dashed before the click that places it;
+and the three example scripts, the typed one at three zooms with every
+dimension compared to the bit. For radius, diameter and angle dimensions,
+rotate and scale: each stroke of a radius and of a diameter with the text
+inside and outside and on a circle too small for the arrowheads, and the
+arc carried on past either end; the corner of two lines, the four angles
+by the place of the arc and the places that are in none, the arc, its
+arrowheads, its extension lines and its number outside it, and the
+number alone for parallel lines; a radius following its circle through a
+scaling, a move and a cut down to an arc, with its text outside and
+inside; a radius on an arc side through another corner cut off, an
+explode, a join in place and a stretch; a radius whose circle is deleted
+with and without another on the spot; an angle through a turn of one
+line, a cut, a turn past the other line, a move of both, parallel and
+back, a deleted line that shares the corner and one that does not, and a
+rounded corner between two sides; copies of both; a turn and a scaling
+to the stored number (10 at 30 degrees, 12.7 times 3); the commands
+through their prompts, clicks, snaps and every refusal; what is picked
+where a dimension lies on its object; the two rubber bands; and the
+bracket script at three zooms with every dimension checked; a length
+and an angle written at every number of decimals, in inches, and as
+fractions down to 1/512, with the halves that go up and the numbers a
+binary rounding gets wrong; a style changed and every dimension of it,
+and no other, drawn in the new sizes there and then; the measurements
+bit for bit the same after any change of decimals or units, and a
+scaling worked out from what is measured, not from what was written;
+every value a setting cannot have, refused with the style and the
+dimensions as they were; a style made, set, renamed and deleted with
+and without dimensions; `put`; a line with a mistake taken back whole;
+the panel's rows, its clicks, its steps to both ends, its buttons and
+its list scrolled, and its picture; and the two-style script at three
+zooms with every reading and every measurement. For text: the font
+(printable ASCII and the three signs, each glyph within its width and no
+two alike, capitals six high on the baseline); a line written from its
+point as it is justified and at any angle, the lines of a note, where a
+click finds it and what bounds it; the codes of the signs and what is no
+line and no height; `text` and `mtext` a word at a time and on one line,
+with the height and the angle typed, pointed out and snapped; a text
+whose words are `line 0,0 to 10, 5 @ c`; every refusal with the drawing
+as it was; `textedit` for each thing it changes and each it refuses;
+move, copy, rotate, scale, stretch, array and delete of a text, and
+trim, extend, offset, break, fillet and the three dimension commands
+refused; the strokes in the drawn picture, whole on a layer of dashes,
+and dashed while they are typed; and `examples/text.cmd` at three zooms,
+with the label 0.2 from the slot at both ends. For hatching: the areas
+that a closed outline, crossing lines, lines and arcs end to end,
+overlapping outlines, a ring in a plate, a circle standing on a line and
+lines drawn twice shut in, each with its size worked out by hand, and
+the strap of the bracket between its rounded corners and the leg; ends
+that stick out and lines between shapes passed over; one gap, a line
+that stops short, and of several gaps those round the point; where a
+level line crosses straight and round sides, a point in and out of an
+area and its holes, level, upright and slanted rulings with every line
+ending on the outline, and a ruling too fine thinned out; a hatch
+following a hole scaled, moved out and back, an outline stretched, both
+moved together, itself moved alone; a hole and an outline deleted; a
+boundary opened and closed again, also by `undo` in `trim`; overlapping
+outlines moved apart and back; a boundary exploded, filleted, broken and
+joined; copies and arrays tied to their own copies; picking after what
+bounds it; every setting of the command, `undo`, the outline shown under
+the mouse, every refusal with the drawing as it was, and the cutting and
+measuring commands refused; the fill, the lines, the tint and the ring
+round a gap in the drawn picture; a layer name on the line of its option
+that is also a command; and `examples/hatch.cmd` with the two scripts
+after it at three zooms, the area of the strap worked out by hand at
+each step. For leaders: the nearest point and the spot on a line, a
+circle, an arc and a polyline, and each spot giving its point back;
+where the spot goes when the shape is moved, scaled, pulled by one end,
+stretched by a side, trimmed beyond the arrow and from under it, given a
+cut corner and cut from a circle to an arc; the strokes, the side the
+note is on and the box it is pointed at in; a leader following a hole
+moved, scaled and rotated and a plate stretched, moved with its shape,
+moved alone, copied and arrayed with and without it, left by a shape
+that is deleted and kept by one that is exploded, trimmed, broken,
+joined and filleted; the command a thing at a time and on one line, with
+clicks, with an end snap and without the centre snap, the shape marked,
+the leader and the note shown beforehand, `undo`, and every refusal with
+the drawing as it was; a leader in a style of its own, counted, put in
+another and listed; `textedit` on its note; the cutting and measuring
+commands refused; the line, the arrowhead and the note in the drawn
+picture, dashed while the note is typed; and `examples/leader.cmd` with
+the script after it at three zooms, every point of the leader 12 to the
+left of where it was. Seventy
+tests are in `tests/window.rs`, and sixty-five of them open the real window under
 `xvfb-run`: the example
 scripts end to end (for `examples/list.cmd`, every line it prints, and that
 the picture changes only where the slot is marked; `examples/snaps.cmd` at
@@ -1578,7 +2322,43 @@ still land on it; `examples/properties.cmd` after the plate, with what it
 says, the panel in its picture and, in a second picture taken after
 letting go, the hatching counted by colour: three gray lines, two yellow
 dashed and one red dashed; `examples/properties-refused.cmd`, with its ten
-refusals, its exit status and the line listed the same before and after),
+refusals, its exit status and the line listed the same before and after;
+`examples/dims.cmd` at two zooms, with what its seven dimensions read
+before and after the copy is moved and stretched and what they are
+attached to, and in its picture the green of the dimensions round the
+original and round the copy and nowhere else; `examples/dims-clicks.cmd`,
+with the corners and the centre its clicks snapped to, what the three
+dimensions read after the stretch, and in its picture the two dimension
+lines where they went and the dashed dimension under the mouse;
+`examples/dims-refused.cmd`, with its ten refusals by line number, its
+exit status and the four objects listed as they were;
+`examples/dims-bracket.cmd` at two zooms, with what its six dimensions
+read and are attached to, and in its picture the green of the dimensions
+round the original and round the copy, more of it between the legs of the
+copy, where the arc is longer; `examples/dims-bracket-clicks.cmd`, with
+what its clicks pointed at and snapped to, what the three dimensions read
+after the turn and the scaling, and in its picture the line where it was
+turned to and the dashed angle under the mouse;
+`examples/dims-bracket-refused.cmd`, with its twelve refusals by line
+number, its exit status and the five objects listed as they were;
+`examples/dimstyle.cmd` at two zooms, with everything it says of its
+styles and its ten dimensions before and after the hole is scaled and the
+leg rotated, and in its picture about twice the green
+round the bracket in the style with the larger text, the mark of the
+current style in the second row of the panel and no other;
+`examples/dimstyle-clicks.cmd`, with the line each click stood for, and
+in its picture the row of the setting that is asked for lit;
+`examples/dimstyle-refused.cmd`, with its twenty-three refusals by line
+number, its exit status and the styles and the dimension as they were;
+`examples/text.cmd` at two zooms, with what it says of its label and its
+note as they are written, turned, moved, scaled and changed, and in its
+picture the yellow of the label going up to the right along the leg and
+five bands of it for the five lines of the note;
+`examples/text-clicks.cmd`, with every line of its history from the
+first `text` on, and in its picture the note under the mouse marked and
+the label not; `examples/text-refused.cmd`, with its twenty-two refusals
+by line number, its exit status and the four objects listed as they
+were),
 a
 script with
 mistakes, a script of refused shapes whose picture must not change,
@@ -1617,6 +2397,46 @@ Delete and layer 0, which is refused, and Set by object and the line (the
 screen is checked for the lit button while the question stands, for the
 lamps of the layers that are left, and for the line, green and one wide
 before, red and two wide after),
+`tests/drive_dims.sh`, where `xdotool` gives a dimension two corners and
+a place with three clicks, another a side and a place after Enter,
+stretches the plate with two clicks for the box and one for the base
+point, moves the plate alone, lists both dimensions by clicks where
+their lines have gone, and deletes the plate with the Delete key (the
+screen is checked for the dashed dimension before the click that places
+it, and for both dimension lines where they went),
+`tests/drive_dim_angles.sh`, where `xdotool` gives a diameter and a
+radius a hole and a place with two clicks each and an angle two lines and
+a place with three, selects one line with a click and rotates it about a
+corner it clicks near, selects the hole and scales it about the centre a
+click on it gives, lists all three by clicks where they have gone, and
+deletes the hole with the Delete key (the screen is checked for the
+dashed diameter before the click that places it, and for the turned line,
+the quarter-circle arc of the angle and both dimensions of the hole
+where they went),
+`tests/drive_dimstyle.sh`, where `xdotool` clicks the row of a style to
+make it current, puts two dimensions in it by a click on its row where
+`dimstyle put` asks, steps its text, its arrowheads and its units by the
+arrowheads of the panel, clicks the value of its decimals and types it,
+makes a style with New, renames it with Rename and a click on its row,
+and deletes both styles with Delete and clicks on the rows the
+dimensions go to (the screen is checked for the panel and the mark of
+the current style when it comes and after the first click, for more
+white in the drawing once the text is larger, and for the panel gone and
+the drawing pixel for pixel as it was when only `Standard` is left),
+`tests/drive_text.sh`, where `xdotool` clicks the two ends of a line for
+the point and the direction of a label, types it with its spaces, a
+diameter sign and a plus-or-minus sign, types a note with the codes of
+the signs, clicks the note and changes it (the screen is checked for the
+label dashed along the line while it is typed and for nothing dashed
+once it is entered),
+`tests/drive_leader.sh`, where `xdotool` holds the mouse beside a hole,
+clicks it for the arrow, clicks two more points, types the note with a
+diameter sign, and then selects the hole by a click and moves it with
+two more (the screen is checked for the hole marked before the click,
+the leader dashed to the mouse after it, the note dashed while it is
+typed, all of it drawn whole once entered, and the leader and its note
+40 pixels right and 40 down once the hole is, with nothing left where
+they were),
 `tests/drive_match.sh`, where `xdotool` types `match`, clicks an orange
 circle to copy from and a green line to change, types `only color` and
 clicks a white line, clicks a locked line, which is refused, and ends
@@ -1636,11 +2456,116 @@ snaps a click onto the corner of a rectangle, types a length with the mouse
 on a polar guide, lists a circle by a click and scrolls the history with
 PageUp and the wheel; the snapshot is compared with the X server's copy of
 the window, and the screen is checked for the rubber band, the snap marker,
-the polar guide, the marked circle and the scrolled history. Those forty-one need
+the polar guide, the marked circle and the scrolled history. Those sixty-five need
 `xvfb-run`, `xdotool`, `xwd` and ImageMagick.
 
 ## Known limits
 
+- A leader has one line of note, level, and an arrowhead of one shape.
+  Its arrow has to be on a line, an arc, a circle or a polyline: there
+  is none that points at nothing, at a text or into an area. It is tied
+  by a place along one side of one object, so an arrow on a circle that
+  is turned about its own centre stays where it is (the circle is the
+  same circle), unless the leader is turned with it. An arrow pushed to the new
+  end by a trim that cut its spot away does not go back when the trim is
+  undone inside `trim`, and a leader whose shape was deleted cannot be
+  tied again. The dashed outline of a move or a stretch does not show
+  the leaders that will follow.
+- A hatch is solid or one set of parallel lines: there are no named
+  patterns, crossed lines or dashes, and the lines are laid out from 0,0
+  always. What is set when it is made cannot be changed afterwards but
+  by rotating or scaling the hatch on its own, which turns and spreads
+  its lines; otherwise it is deleted and made again. Its area is found
+  from a point only, not from objects selected for it. It is tied to the
+  objects that bounded it when it was made: one drawn inside it later is
+  no hole until the hatch is made again, and once an object of its
+  outline has been deleted it is tied to nothing and cannot be tied
+  again. Text and dimensions do not keep the lines of a hatch off them.
+  Finding an area cuts every seen object against every other whose box
+  it overlaps, each time `hatch` is given a drawing that has changed:
+  fine for thousands of objects, not for hundreds of thousands. A ruling
+  that comes to need more than 5000 lines after its boundary has grown
+  is drawn with every second or third line only. Two ends nearer than a
+  billionth of the size of the drawing count as meeting; a gap wider
+  than that, however small, is a gap.
+- A text is typed anew to be changed: `textedit` does not put the old
+  words in the command line, where they could only be rubbed out from the
+  end in any case. A note cannot have an empty line, since Enter on one
+  ends it, and does not wrap to a width. The point of a text is on the
+  baseline of its first line, at the left, the middle or the right: there
+  is no top or middle justification. There is one font, with no accents;
+  a character it has not got is refused, not replaced. Nothing typed at
+  the prompt for the words of a text can be an option, so a text cannot
+  begin with `#` or `!` in a script unless it is on the line of its
+  command. A text gives no object snap, not even its own point, and its
+  height and angle are not in the properties panel.
+- A distance is measured across, up or along the line between its two
+  points and no other way, so one turned by 30 degrees, in an array or by
+  `rotate`, becomes aligned. The
+  number sits over the middle of its line whether or not it fits between
+  the extension lines, and two dimensions put on one line overlap.
+- A dimension style has five settings and no more: the extension lines
+  begin 1 from their points and run 1.5 past the dimension line in every
+  style, and there is no scale for all the sizes at once. Zeros at the
+  end of a number are never written, an angle has the decimals of its
+  style and no number of its own, and inches are not split into feet. A
+  dimension has no setting of its own apart from its style: to make one
+  differ, a style is made for it. `match` does not copy a style, and the
+  properties panel has no row for it. The panel shows the settings of
+  the current style only. An inch style takes the drawing to be in
+  millimetres; a drawing made in inches would have to be scaled by 25.4
+  first. The number written is rounded from the measurement as `list`
+  shows it, to 9 decimals, so a length that differs from a half step
+  only past its ninth decimal is rounded as if it were the half step.
+- An angle is between two lines or straight sides, and is one of the four
+  they make: never more than 180 degrees, and not the angle an arc spans.
+  Its number is outside the middle of its arc and cannot be moved along
+  it. A radius or a diameter has no centre mark, and its text lies along
+  its line, not level.
+- An angle whose two lines share a corner and whose one line is deleted
+  keeps the corner end of that line attached to the other line, which has
+  an end there too, as the rule for points says; only its far end comes
+  loose. If the line that is left is then moved, that corner end goes
+  with it and the angle changes, though half of it is on nothing.
+- A radius or a diameter finds its arc again after a join or an explode
+  by its centre and radius, to within a billionth of its size. Two arcs
+  of one circle, such as the two pieces of a broken one, cannot be told
+  apart that way, and the first drawn is taken. Fillet of two separate
+  lines makes a new arc that nothing is attached to; a dimension is put
+  on it afterwards.
+- `rotate` and `scale` take a typed angle or factor, or for the angle a
+  point; not a reference angle or length taken from the drawing. There is
+  no `mirror`.
+- A dimension point is attached only where it is exactly on an end, a
+  corner or a centre when the dimension is made. A point on the middle of
+  a side or on a crossing is free, and a free point is never attached
+  later, not even to an end drawn onto it: the dimension has to be made
+  again. The report and `list` say which points are free; nothing in the
+  drawing shows it.
+- Where two objects share a corner, a dimension on it is attached to the
+  one drawn first, and follows that one if they part. Filleting two lines
+  takes the dimension to the new end of its line, so a width measured
+  corner to corner reads less; in a polyline the reading is kept (the
+  nearer new corner, or of two equally near the one that changes the
+  number least), which can be the corner at the far side of the cut.
+- Deleting what a dimension is on leaves the dimension, with that point
+  free. It reads the distance between its two points, which is true, but
+  one of them is on nothing.
+- The dashed outline of a move, a copy, a rotation or a stretch shows
+  what is moved itself. Dimensions that will follow because their objects
+  move are shown where they are until the click.
+- `stretch` leaves an arc with one end in its box as it is, and moves an
+  arc side of a polyline by its two corners with its bulge kept, so a
+  quarter circle stays a quarter circle of another radius. It does not
+  use the selection, has no way to add or take away objects after the
+  box, and counts a dimension among the objects it reports. A typed
+  length along ortho or a polar guide goes by way of the base point, not
+  as a displacement of its own as in `move`.
+- Each dimension is laid out again whenever it is drawn, pointed at or
+  bounded: about 2.4 microseconds, so 5 ms a mouse move at the empty
+  prompt with 2000 dimensions in the drawing, measured in a test build.
+  Bringing 2000 dimensions up to date takes 0.3 to 0.6 ms after every
+  word and click.
 - A lineweight is drawn 4 pixels to the millimetre at any zoom and any
   size of screen: there is no paper yet, and no setting for how heavy the
   weights look. Everything from 0.13 to 0.25 mm is one pixel wide and
@@ -1813,12 +2738,14 @@ the polar guide, the marked circle and the scrolled history. Those forty-one nee
   A typed `int` tries every pair of objects whose boxes overlap: 18 ms for
   2000 short lines and 140 ms for 2000 lines that cross all over, measured
   the same way.
-- `undo` exists only inside `line` and `polyline`. A `delete`, a `move`
+- `undo` exists only inside a command, for what that command has done
+  so far (`line`, `polyline`, `trim`, `extend`, `offset`, `fillet`,
+  `chamfer`, `break`, `match`, `hatch`, `leader`). A `delete`, a `move`
   and a `copy` cannot be taken back; a move can be made again the other way
   (`move 0,0 @-150,0`), a deleted object has to be drawn again.
 - A click adds to the selection and never replaces it; Escape at the empty
   prompt empties it. `copy` makes one copy per run (Enter starts it again
-  with the same objects). There is no rotate, mirror or scale yet.
+  with the same objects). There is no `mirror` yet.
 - The object under the mouse is looked for among all objects on every
   mouse move at the empty prompt, and so are the objects in a box being
   dragged: about 0.15 ms each for 2000 lines, circles and rectangles,
@@ -1839,7 +2766,11 @@ the polar guide, the marked circle and the scrolled history. Those forty-one nee
 ## What comes next
 
 See `FEATURES.md`. The order planned: undo for everything, the rest of
-editing (rotate, mirror, scale), dimensions and
-text, then DXF and printing. Entities stay a plain enum in `drawing.rs`; undo will replace
-the bookkeeping `line` and `polyline` do for themselves, and has to restore
+editing (mirror; rotate and scale by reference), the rest of dimensions (the
+angle of an arc, zeros kept at the end, a style matched from one dimension to
+another), the rest of text (the old words to correct, a snap onto its point,
+its height in the properties panel), the rest of hatching (changing one
+that is there, patterns), the rest of leaders (a note of several lines,
+other arrowheads, one that points at nothing), then DXF and printing. Entities stay a plain enum in `drawing.rs`; undo will replace
+the bookkeeping each command does for itself, and has to restore
 the selection along with the drawing.

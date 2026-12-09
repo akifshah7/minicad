@@ -110,6 +110,14 @@ const GLYPHS: &[(char, &str)] = &[
     ('}', ".#... ..#.. ..#.. ...#. ..#.. ..#.. .#..."),
     ('~', "..... ..... .#... #.#.# ...#. ..... ....."),
     ('\u{b0}', ".##.. #..#. #..#. .##.. ..... ..... ....."),
+    // Plus or minus, as a text in the drawing may have it.
+    ('\u{b1}', "..#.. ..#.. ##### ..#.. ..#.. ..... #####"),
+    // The ordinal mark, which some keyboards give for a degree sign.
+    ('\u{ba}', ".##.. #..#. #..#. .##.. ..... ####. ....."),
+    // The diameter sign, as a dimension writes it.
+    ('\u{d8}', "....# .###. #..## #.#.# ##..# .###. #...."),
+    // The small o with a stroke, which some keyboards give for it.
+    ('\u{f8}', "..... ....# .###. #..## #.#.# ##..# .###. #.... ....."),
 ];
 
 /// Shown for any character the font does not have.
@@ -179,5 +187,7 @@ mod tests {
         assert_eq!(glyph('_')[7], 0x1f);
         assert_eq!(glyph('\u{1F600}'), MISSING);
         assert_ne!(glyph('\u{b0}'), MISSING);
+        assert_ne!(glyph('\u{d8}'), MISSING);
+        assert_ne!(glyph('\u{b1}'), MISSING);
     }
 }

@@ -3,7 +3,8 @@
 //! real input into `Event`s, a script makes the same `Event`s from a file.
 
 use crate::canvas::Rect;
-use crate::commands::{Commands, Effect, LayerButton, PanelClick, PropClick};
+use crate::commands::{Commands, Effect, LayerButton, PanelClick, PropClick, SettingClick, StyleButton};
+use crate::dimstyle::{self, Setting};
 use crate::drawing::{Drawing, Entity};
 use crate::font;
 use crate::geom::Point;
@@ -123,6 +124,65 @@ const PROP_ROWS: i32 = 1 + Prop::ALL.len() as i32;
 /// buttons among them, for the properties panel to be shown at all.
 const LAYER_ROWS_LEFT: i32 = 5;
 
+/// The most styles the dimension style panel lists at once; the wheel
+/// brings the others into view.
+pub const STYLE_ROWS_MAX: usize = 4;
+/// The rows the dimension style panel has besides one for each style it
+/// lists: its heading, the heading of the settings, the five settings and
+/// the buttons.
+const STYLE_ROWS_BESIDE: i32 = 3 + Setting::ALL.len() as i32;
+/// The dimension style panel in character cells. A style's row: the mark
+/// of the current style, the longest name there can be, a gap, and what it
+/// writes lengths in. A setting's row: what it is, an arrowhead, the
+/// value, and an arrowhead.
+const STYLE_MARK_COLS: i32 = 1;
+const SETTING_LABEL_COLS: i32 = 9;
+const SETTING_ARROW_COLS: i32 = 2;
+const SETTING_VALUE_COLS: i32 = LAYER_COLS - SETTING_LABEL_COLS - 2 * SETTING_ARROW_COLS;
+
+/// One style's row in the dimension style panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StyleRow {
+    /// The place of the style in the drawing's list.
+    pub style: usize,
+    pub row: Rect,
+    /// Where the mark of the current style goes.
+    pub mark: Rect,
+    pub name: Rect,
+    /// What it writes lengths in: `mm`, `inch frac`.
+    pub units: Rect,
+}
+
+/// The row of one setting of the current style in the dimension style
+/// panel, and the parts of it a click can be on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SettingRow {
+    pub setting: Setting,
+    pub row: Rect,
+    pub label: Rect,
+    /// The arrowhead that steps down.
+    pub back: Rect,
+    pub value: Rect,
+    /// The arrowhead that steps up.
+    pub on: Rect,
+}
+
+impl SettingRow {
+    /// What a click at window pixel `x`, `y` in this row is on, if it is
+    /// on anything that can be clicked.
+    pub fn click_at(&self, x: i32, y: i32) -> Option<SettingClick> {
+        if self.back.contains(x, y) {
+            Some(SettingClick::Back)
+        } else if self.on.contains(x, y) {
+            Some(SettingClick::On)
+        } else if self.value.contains(x, y) {
+            Some(SettingClick::Value)
+        } else {
+            None
+        }
+    }
+}
+
 /// One property's row in the properties panel, and the parts of it a
 /// click can be on.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -178,8 +238,11 @@ pub struct Layout {
     /// The layer panel, to the right of the drawing area; of no width
     /// while it is not shown.
     pub layers: Rect,
-    /// The properties panel, under the layer panel; of no size while that
-    /// is not shown or the window is too low for both.
+    /// The dimension style panel, under the layer panel; of no height
+    /// while it is not shown or the window is too low for it.
+    pub styles: Rect,
+    /// The properties panel, at the foot of the column; of no size while
+    /// the layer panel is not shown or the window is too low for it.
     pub props: Rect,
     pub panel: Rect,
     pub status: Rect,
@@ -214,6 +277,14 @@ impl Layout {
     /// `layers` says so and the window is at least twice as wide as the
     /// panel; a narrower window keeps all its width for the drawing.
     pub fn with_layers(w: usize, h: usize, scale: i32, layers: bool) -> Layout {
+        Layout::with_panels(w, h, scale, layers, 0)
+    }
+
+    /// The window with the layer panel if `layers` says so, and under it
+    /// the dimension style panel with rows for `styles` styles, if that is
+    /// any and the window is high enough to leave the layer panel its
+    /// heading, three rows and its buttons.
+    pub fn with_panels(w: usize, h: usize, scale: i32, layers: bool, styles: usize) -> Layout {
         let (w, h) = (w as i32, h as i32);
         let line_h = 11 * scale;
         let pad = 3 * scale;
@@ -223,11 +294,15 @@ impl Layout {
         let layers_w = if layers && w >= 2 * Layout::layers_w(scale) { Layout::layers_w(scale) } else { 0 };
         // The properties panel takes the foot of the column, if that
         // leaves the layer panel its heading, three rows and its buttons.
+        let left = LAYER_ROWS_LEFT * line_h + pad;
+        let styles_h = (styles.min(STYLE_ROWS_MAX) as i32 + STYLE_ROWS_BESIDE) * line_h + pad;
+        let styles_h = if layers_w > 0 && styles > 0 && drawing_h >= styles_h + left { styles_h } else { 0 };
         let props_h = PROP_ROWS * line_h + pad;
-        let props_h = if layers_w > 0 && drawing_h >= props_h + LAYER_ROWS_LEFT * line_h + pad { props_h } else { 0 };
+        let props_h = if layers_w > 0 && drawing_h - styles_h >= props_h + left { props_h } else { 0 };
         Layout {
             drawing: Rect::new(0, 0, w - layers_w, drawing_h),
-            layers: Rect::new(w - layers_w, 0, layers_w, drawing_h - props_h),
+            layers: Rect::new(w - layers_w, 0, layers_w, drawing_h - styles_h - props_h),
+            styles: Rect::new(w - layers_w, drawing_h - styles_h - props_h, layers_w, styles_h),
             props: Rect::new(w - layers_w, drawing_h - props_h, layers_w, props_h),
             panel: Rect::new(0, drawing_h, w, panel_h),
             status: Rect::new(0, drawing_h + panel_h, w, status_h),
@@ -258,6 +333,9 @@ pub struct App {
     /// Rows the layer panel is scrolled down by, when it has more layers
     /// than rows.
     layer_scroll: usize,
+    /// Rows the list of the dimension style panel is scrolled down by,
+    /// when there are more styles than it has rows.
+    style_scroll: usize,
     /// The size of the window in pixels.
     size: (usize, usize),
     pub layout: Layout,
@@ -280,6 +358,7 @@ impl App {
             scroll: 0,
             scroll_at: 0,
             layer_scroll: 0,
+            style_scroll: 0,
             size: (w, h),
             layout,
         }
@@ -421,6 +500,123 @@ impl App {
             .collect()
     }
 
+    /// How many styles the dimension style panel lists: all of them, up
+    /// to as many as it ever does. None while the panel is not shown.
+    fn style_rows_fit(&self) -> usize {
+        let l = self.layout;
+        ((l.styles.h() - l.pad) / l.line_h - STYLE_ROWS_BESIDE).max(0) as usize
+    }
+
+    /// The first style the panel lists: as far down as it was scrolled,
+    /// but never so far that rows are left empty.
+    fn style_first(&self) -> usize {
+        self.style_scroll.min(self.drawing.dim_styles().len().saturating_sub(self.style_rows_fit()))
+    }
+
+    /// The rows of the styles in the dimension style panel, top to
+    /// bottom. None while the panel is not shown.
+    pub fn style_rows(&self) -> Vec<StyleRow> {
+        let l = self.layout;
+        let cell = font::ADVANCE as i32 * l.scale;
+        let top = l.styles.y0 + l.pad / 2 + 1 + l.line_h;
+        let left = l.styles.x0 + 1 + l.pad;
+        (self.style_first()..self.drawing.dim_styles().len())
+            .take(self.style_rows_fit())
+            .enumerate()
+            .map(|(nth, style)| {
+                let y = top + nth as i32 * l.line_h;
+                let part = |col: i32, cols: i32| Rect::new(left + col * cell, y, cols * cell, l.line_h);
+                let name = dimstyle::NAME_MAX as i32;
+                StyleRow {
+                    style,
+                    row: Rect { x0: l.styles.x0 + 1, y0: y, x1: l.styles.x1, y1: y + l.line_h },
+                    mark: part(0, STYLE_MARK_COLS),
+                    name: part(STYLE_MARK_COLS, name),
+                    units: part(STYLE_MARK_COLS + name + 1, LAYER_COLS - STYLE_MARK_COLS - name - 1),
+                }
+            })
+            .collect()
+    }
+
+    /// Where the heading of the settings is in the dimension style panel:
+    /// the row under the last style listed. Nothing while the panel is
+    /// not shown.
+    pub fn settings_heading_row(&self) -> Option<Rect> {
+        let l = self.layout;
+        if l.styles.h() == 0 {
+            return None;
+        }
+        let y = l.styles.y0 + l.pad / 2 + 1 + (1 + self.style_rows_fit() as i32) * l.line_h;
+        Some(Rect { x0: l.styles.x0 + 1, y0: y, x1: l.styles.x1, y1: y + l.line_h })
+    }
+
+    /// The rows of the settings of the current style in the dimension
+    /// style panel, top to bottom: arrow, text, gap, decimals and units.
+    /// None while the panel is not shown.
+    pub fn setting_rows(&self) -> Vec<SettingRow> {
+        let l = self.layout;
+        let Some(heading) = self.settings_heading_row() else { return Vec::new() };
+        let cell = font::ADVANCE as i32 * l.scale;
+        let left = l.styles.x0 + 1 + l.pad;
+        Setting::ALL
+            .iter()
+            .enumerate()
+            .map(|(nth, &setting)| {
+                let y = heading.y1 + nth as i32 * l.line_h;
+                let part = |col: i32, cols: i32| Rect::new(left + col * cell, y, cols * cell, l.line_h);
+                let value = SETTING_LABEL_COLS + SETTING_ARROW_COLS;
+                SettingRow {
+                    setting,
+                    row: Rect { x0: l.styles.x0 + 1, y0: y, x1: l.styles.x1, y1: y + l.line_h },
+                    label: part(0, SETTING_LABEL_COLS),
+                    back: part(SETTING_LABEL_COLS, SETTING_ARROW_COLS),
+                    value: part(value, SETTING_VALUE_COLS),
+                    on: part(value + SETTING_VALUE_COLS, SETTING_ARROW_COLS),
+                }
+            })
+            .collect()
+    }
+
+    /// The buttons at the foot of the dimension style panel, left to
+    /// right, each with the box a click on it has to be in. None while
+    /// the panel is not shown.
+    pub fn style_buttons(&self) -> Vec<(StyleButton, Rect)> {
+        let l = self.layout;
+        if l.styles.h() == 0 {
+            return Vec::new();
+        }
+        let cell = font::ADVANCE as i32 * l.scale;
+        let y = l.styles.y1 - l.line_h - 1;
+        let edge = cell / 3;
+        let mut x = l.styles.x0 + 1 + l.pad + edge;
+        StyleButton::ALL
+            .iter()
+            .map(|&button| {
+                let wide = button.label().len() as i32 * cell;
+                let rect = Rect { x0: x - edge, y0: y, x1: x + wide + edge, y1: y + l.line_h };
+                x += wide + cell;
+                (button, rect)
+            })
+            .collect()
+    }
+
+    /// The heading of the dimension style panel, and which of the styles
+    /// are in view when there are more than it lists at once.
+    pub fn style_heading(&self) -> String {
+        let (count, fit) = (self.drawing.dim_styles().len(), self.style_rows_fit());
+        if count <= fit {
+            return "Dimension styles".to_string();
+        }
+        let first = self.style_first();
+        format!("Dim styles {} to {} of {count}", first + 1, first + fit)
+    }
+
+    /// The heading of the settings in the dimension style panel: whose
+    /// they are, which is the current style.
+    pub fn settings_heading(&self) -> String {
+        format!("Settings of {}", self.drawing.dim_styles()[self.drawing.dim_current()].name)
+    }
+
     /// What the properties panel is showing the properties of: the
     /// selection, as its heading says it.
     pub fn prop_heading(&self) -> String {
@@ -446,8 +642,7 @@ impl App {
     /// now have it. The drawing stays where it is on the screen: the
     /// panel covers or uncovers its right-hand part.
     fn settle_layout(&mut self) {
-        let shown = self.commands.panel_shown(&self.drawing);
-        let next = Layout::with_layers(self.size.0, self.size.1, self.layout.scale, shown);
+        let next = self.layout_for(self.size.0, self.size.1);
         if next != self.layout {
             let wider = (next.drawing.w() - self.layout.drawing.w()) as f64;
             self.layout = next;
@@ -455,6 +650,15 @@ impl App {
             self.view.center.x += wider / 2.0 / self.view.scale;
         }
         self.layer_scroll = self.layer_first();
+        self.style_scroll = self.style_first();
+    }
+
+    /// Where the parts of a window of this size are, with the panels the
+    /// drawing and the commands now have shown.
+    fn layout_for(&self, w: usize, h: usize) -> Layout {
+        let column = self.commands.panel_shown(&self.drawing);
+        let styles = if self.commands.style_panel_shown(&self.drawing) { self.drawing.dim_styles().len() } else { 0 };
+        Layout::with_panels(w, h, self.layout.scale, column, styles)
     }
 
     /// The mouse position in the view's continuous pixels (the middle of the
@@ -583,6 +787,20 @@ impl App {
                             self.commands.layer_button(button, &mut self.drawing, &mut self.view);
                         }
                     }
+                    // One in the dimension style panel is the line of
+                    // dimstyle it stands for.
+                    Button::Left if self.layout.styles.contains(x, y) => {
+                        if let Some(row) = self.style_rows().into_iter().find(|row| row.row.contains(x, y)) {
+                            self.commands.style_click(row.style, &mut self.drawing, &mut self.view);
+                        } else if let Some((button, _)) = self.style_buttons().into_iter().find(|(_, rect)| rect.contains(x, y)) {
+                            self.commands.style_button(button, &mut self.drawing, &mut self.view);
+                        } else {
+                            let row = self.setting_rows().into_iter().find(|row| row.row.contains(x, y));
+                            if let Some((row, click)) = row.and_then(|row| Some((row, row.click_at(x, y)?))) {
+                                self.commands.setting_click(row.setting, click, &mut self.drawing, &mut self.view);
+                            }
+                        }
+                    }
                     // And one in the properties panel the properties
                     // command it stands for.
                     Button::Left if self.layout.props.contains(x, y) => {
@@ -636,6 +854,12 @@ impl App {
                     self.layer_scroll = (self.layer_first() as i64 + rows).max(0) as usize;
                     return Vec::new();
                 }
+                // Over the dimension style panel it scrolls the styles.
+                if self.mouse.is_some_and(|(x, y)| self.layout.styles.contains(x, y)) {
+                    let rows = (-notches * LAYER_WHEEL_ROWS).round() as i64;
+                    self.style_scroll = (self.style_first() as i64 + rows).max(0) as usize;
+                    return Vec::new();
+                }
                 // Over the properties panel it has nothing to move.
                 if self.mouse.is_some_and(|(x, y)| self.layout.props.contains(x, y)) {
                     return Vec::new();
@@ -646,7 +870,7 @@ impl App {
             Event::MouseLeave => self.mouse = None,
             Event::Resize { w, h } => {
                 self.size = (w, h);
-                self.layout = Layout::with_layers(w, h, self.layout.scale, self.commands.panel_shown(&self.drawing));
+                self.layout = self.layout_for(w, h);
                 self.view.resize(self.layout.drawing.w() as f64, self.layout.drawing.h() as f64);
             }
         }
@@ -1762,5 +1986,232 @@ mod tests {
         let end = px(&a, 10.0, 10.0);
         click(&mut a, Button::Left, end.0 + 3, end.1 - 3);
         assert_eq!(*said(&a).last().unwrap(), "line - first point: end 10,10");
+    }
+
+    #[test]
+    fn the_dimension_style_panel_is_under_the_layer_panel() {
+        // its heading, a row for each of two styles, the heading of the settings, the five
+        // settings and the buttons: ten rows of 22 pixels and the padding
+        let l = Layout::with_panels(1280, 800, 2, true, 2);
+        assert_eq!(l.layers, Rect::new(931, 0, 349, 248));
+        assert_eq!(l.styles, Rect::new(931, 248, 349, 226));
+        assert_eq!(l.props, Rect::new(931, 474, 349, 138));
+        let plain = Layout::with_layers(1280, 800, 2, true);
+        assert_eq!((l.drawing, l.panel, l.status), (plain.drawing, plain.panel, plain.status));
+        // no more than four styles have a row at once
+        assert_eq!([1, 4, 5, 9].map(|styles| Layout::with_panels(1280, 800, 2, true, styles).styles.h()), [204, 270, 270, 270]);
+        // with no style to list it has no height, and the column is as it was without it
+        assert_eq!(Layout::with_panels(1280, 800, 2, true, 0), plain);
+        assert_eq!(plain.styles, Rect::new(931, 474, 349, 0));
+        // it is part of the column: without the layer panel there is none of it
+        assert_eq!(Layout::with_panels(1280, 800, 2, false, 2), Layout::new(1280, 800, 2));
+        assert_eq!(Layout::new(1280, 800, 2).styles, Rect::new(1280, 612, 0, 0));
+        // a window too low for all three leaves out the properties panel first, then this
+        // one; the layer panel keeps its heading, three rows and its buttons
+        let high = |h: usize| {
+            let l = Layout::with_panels(1280, h, 2, true, 2);
+            (l.layers.h(), l.styles.h(), l.props.h())
+        };
+        assert_eq!(high(668), (116, 226, 138));
+        assert_eq!(high(667), (253, 226, 0));
+        assert_eq!(high(530), (116, 226, 0));
+        assert_eq!(high(529), (203, 0, 138));
+        assert_eq!(high(441), (253, 0, 0));
+    }
+
+    #[test]
+    fn the_dimension_style_panel_has_a_row_for_each_style_and_each_setting() {
+        let mut a = App::new(1280, 800, 2);
+        assert!(a.style_rows().is_empty() && a.setting_rows().is_empty() && a.style_buttons().is_empty(), "no panel, no rows");
+        assert_eq!(a.settings_heading_row(), None);
+        // a second style brings the panel, and the layer panel above it though there is one layer
+        typed(&mut a, "dimstyle new ISO");
+        assert_eq!(a.layout, Layout::with_panels(1280, 800, 2, true, 2));
+        let (panel, rows, settings, buttons) = (a.layout.styles, a.style_rows(), a.setting_rows(), a.style_buttons());
+        assert_eq!(rows.iter().map(|row| row.style).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(settings.iter().map(|row| row.setting).collect::<Vec<_>>(), Setting::ALL);
+        assert_eq!(buttons.iter().map(|(button, _)| button.label()).collect::<Vec<_>>(), ["New", "Rename", "Delete"]);
+        assert_eq!((a.style_heading(), a.settings_heading()), ("Dimension styles".to_string(), "Settings of Standard".to_string()));
+        // top to bottom: the heading, the styles, the settings' heading, the settings, the buttons
+        let heading = a.settings_heading_row().unwrap();
+        let tops: Vec<i32> = rows.iter().map(|row| row.row.y0).chain([heading.y0]).chain(settings.iter().map(|row| row.row.y0)).collect();
+        assert_eq!(tops, [274, 296, 318, 340, 362, 384, 406, 428]);
+        assert!(settings[4].row.y1 <= buttons[0].1.y0 && buttons[0].1.y1 <= panel.y1);
+        // every part is inside the panel, and the parts of a row lie side by side
+        for row in &rows {
+            assert!(panel.x0 < row.mark.x0 && row.mark.x1 == row.name.x0 && row.name.x1 < row.units.x0 && row.units.x1 <= panel.x1 - 6);
+            assert_eq!((row.name.w(), row.units.w()), (16 * 12, 10 * 12));
+        }
+        for row in &settings {
+            assert!(panel.x0 < row.label.x0 && row.label.x1 == row.back.x0 && row.back.x1 == row.value.x0);
+            assert!(row.value.x1 == row.on.x0 && row.on.x1 <= panel.x1 - 6);
+            // the longest value there is, inch fractional, has room
+            assert_eq!(row.value.w(), 15 * 12);
+            // what a click is on: the arrowheads, the value, and nothing on the label
+            assert_eq!(row.click_at(mid(row.back).0, mid(row.back).1), Some(SettingClick::Back));
+            assert_eq!(row.click_at(mid(row.value).0, mid(row.value).1), Some(SettingClick::Value));
+            assert_eq!(row.click_at(mid(row.on).0, mid(row.on).1), Some(SettingClick::On));
+            assert_eq!(row.click_at(mid(row.label).0, mid(row.label).1), None);
+        }
+        for pair in buttons.windows(2) {
+            assert!(pair[0].1.x1 < pair[1].1.x0);
+        }
+        assert!(buttons[2].1.x1 < panel.x1);
+        // a third style is one more row, taken from the layer panel
+        typed(&mut a, "dimstyle new INCH");
+        assert_eq!((a.layout.layers.h(), a.layout.styles.h(), a.style_rows().len()), (226, 248, 3));
+        // with one style left the panel is gone, and with it the column
+        typed(&mut a, "dimstyle delete ISO");
+        typed(&mut a, "dimstyle delete INCH");
+        assert_eq!(a.layout, Layout::new(1280, 800, 2));
+        // unless it is told to stay
+        typed(&mut a, "dimstyle panel on");
+        assert_eq!(a.layout, Layout::with_panels(1280, 800, 2, true, 1));
+        assert_eq!(a.style_rows().len(), 1);
+    }
+
+    #[test]
+    fn clicks_in_the_dimension_style_panel_set_and_change_styles() {
+        let mut a = App::new(1280, 800, 2);
+        typed(&mut a, "line 0,0 100,0");
+        typed(&mut a, "");
+        typed(&mut a, "dimstyle new ISO");
+        typed(&mut a, "dim 0,0 100,0 50,-20");
+        // a click on a style's row makes it the current one, wherever in the row it is
+        let iso = a.style_rows()[1];
+        click(&mut a, Button::Left, mid(iso.units).0, mid(iso.units).1);
+        assert_eq!((a.drawing.dim_current(), a.settings_heading()), (1, "Settings of ISO".to_string()));
+        assert_eq!(*said(&a).last().unwrap(), "Current dimension style: ISO. New dimensions are drawn in it: arrow 3, text 3.5, gap 1, 9 decimals, mm decimal.");
+        typed(&mut a, "dim 0,0 100,0 50,-40");
+        // the arrowheads beside a setting step it, and the dimension of the style follows
+        let settings = a.setting_rows();
+        let on = |a: &mut App, nth: usize, forward: bool| {
+            let at = mid(if forward { settings[nth].on } else { settings[nth].back });
+            click(a, Button::Left, at.0, at.1);
+        };
+        on(&mut a, 1, true);
+        on(&mut a, 1, true);
+        on(&mut a, 0, false);
+        on(&mut a, 3, false);
+        on(&mut a, 4, true);
+        assert_eq!(a.drawing.style_now().text(), "arrow 2.5, text 4.5, gap 1, to 1/256, mm fractional");
+        assert_eq!(*said(&a).last().unwrap(), "Style ISO: units mm fractional (it was mm decimal); its 1 dimension is redrawn. Lengths are written to the nearest 1/256. Only what is written changes: what it measures is as it was.");
+        assert_eq!((a.drawing.entities[2].style(), a.drawing.entities[1].style()), (Some(a.drawing.style_now()), Some(crate::dimstyle::Style::STANDARD)));
+        // a click on a value asks for it at the prompt; a click on a label is nothing
+        click(&mut a, Button::Left, mid(settings[2].label).0, mid(settings[2].label).1);
+        assert_eq!(a.commands.prompt(), "Command:");
+        click(&mut a, Button::Left, mid(settings[2].value).0, mid(settings[2].value).1);
+        assert_eq!(a.commands.prompt(), "dimstyle gap - space between the dimension line and the text in drawing units, 0 or more, such as 1:");
+        typed(&mut a, "0.5");
+        assert_eq!((a.drawing.style_now().gap, a.commands.prompt()), (0.5, "Command:"));
+        // New asks for a name; Rename and Delete for a row
+        let buttons = a.style_buttons();
+        click(&mut a, Button::Left, mid(buttons[0].1).0, mid(buttons[0].1).1);
+        assert_eq!(a.commands.prompt(), "dimstyle new - name of the new style, which starts as a copy of the current one:");
+        typed(&mut a, "BIG");
+        assert_eq!(a.style_rows().len(), 3);
+        // the panel has grown upwards by a row: its foot, and the buttons at it, are where they were
+        assert_eq!(a.style_buttons()[0].1, buttons[0].1);
+        click(&mut a, Button::Left, mid(buttons[1].1).0, mid(buttons[1].1).1);
+        let big = a.style_rows()[2];
+        click(&mut a, Button::Left, mid(big.name).0, mid(big.name).1);
+        assert_eq!(a.commands.prompt(), "dimstyle rename - its new name:");
+        typed(&mut a, "LARGE");
+        assert_eq!(a.drawing.dim_styles()[2].name, "LARGE");
+        click(&mut a, Button::Left, mid(buttons[2].1).0, mid(buttons[2].1).1);
+        let large = a.style_rows()[2];
+        click(&mut a, Button::Left, mid(large.name).0, mid(large.name).1);
+        assert_eq!((a.drawing.dim_styles().len(), a.commands.prompt()), (2, "Command:"));
+        assert_eq!(*said(&a).last().unwrap(), "Style LARGE deleted; 2 styles left.");
+        // the wheel over the panel does not zoom the drawing
+        let scale = a.view.scale;
+        a.handle(Event::MouseMove { x: mid(iso.name).0, y: mid(iso.name).1 });
+        a.handle(Event::Wheel { notches: 1.0 });
+        assert_eq!(a.view.scale, scale);
+        assert!(a.commands.log.iter().all(|line| line.kind != crate::commands::LogKind::Error));
+    }
+
+    #[test]
+    fn the_wheel_brings_more_than_four_styles_into_view() {
+        let mut a = App::new(1280, 800, 2);
+        for name in ["A1", "B2", "C3", "D4", "E5"] {
+            typed(&mut a, &format!("dimstyle new {name}"));
+        }
+        assert_eq!(a.layout.styles.h(), 270);
+        let listed = |a: &App| a.style_rows().iter().map(|row| a.drawing.dim_styles()[row.style].name.clone()).collect::<Vec<_>>();
+        assert_eq!((listed(&a), a.style_heading()), (vec!["Standard".to_string(), "A1".into(), "B2".into(), "C3".into()], "Dim styles 1 to 4 of 6".to_string()));
+        let at = mid(a.style_rows()[0].name);
+        a.handle(Event::MouseMove { x: at.0, y: at.1 });
+        a.handle(Event::Wheel { notches: -1.0 });
+        assert_eq!((listed(&a)[0].as_str(), a.style_heading()), ("A1", "Dim styles 2 to 5 of 6".to_string()));
+        a.handle(Event::Wheel { notches: -5.0 });
+        assert_eq!((listed(&a), a.style_heading()), (vec!["B2".to_string(), "C3".into(), "D4".into(), "E5".into()], "Dim styles 3 to 6 of 6".to_string()));
+        // a click is on the style its row now shows
+        click(&mut a, Button::Left, at.0, at.1);
+        assert_eq!(a.drawing.dim_styles()[a.drawing.dim_current()].name, "B2");
+        // the settings and the buttons are where they were: only the list moves
+        assert_eq!(a.setting_rows()[0].row.y0, a.style_rows()[3].row.y1 + 22);
+        a.handle(Event::Wheel { notches: 9.0 });
+        assert_eq!(listed(&a)[0], "Standard");
+        // with a style fewer the list is no longer scrolled past its end
+        a.handle(Event::Wheel { notches: -9.0 });
+        typed(&mut a, "dimstyle delete E5");
+        typed(&mut a, "dimstyle delete D4");
+        assert_eq!((listed(&a), a.style_heading()), (vec!["Standard".to_string(), "A1".into(), "B2".into(), "C3".into()], "Dimension styles".to_string()));
+    }
+
+    #[test]
+    fn a_text_is_typed_at_the_prompt_with_its_spaces_and_its_signs() {
+        let mut a = app();
+        typed(&mut a, "text 10,20 5 30");
+        assert_eq!(a.commands.prompt(), "text - the text:");
+        // typed a key at a time, a space is a character like any other, and so is a sign
+        for key in ["HOLE", " ", "\u{d8}", "8", " ", "\u{b1}", "0.1", " ", " ", "x"] {
+            a.handle(Event::Text(key.to_string()));
+        }
+        a.handle(Event::Backspace);
+        assert_eq!(a.input, "HOLE \u{d8}8 \u{b1}0.1  ");
+        // what is typed is shown where it will be written, before it is entered
+        let shown = a.commands.writing(&a.input, &a.drawing);
+        assert!(matches!(&shown, Some(Entity::Text { lines, .. }) if lines[0] == "HOLE \u{d8}8 \u{b1}0.1"), "{shown:?}");
+        assert!(a.drawing.entities.is_empty());
+        a.handle(Event::Enter);
+        assert_eq!(a.drawing.entities, shown.into_iter().collect::<Vec<_>>());
+        assert!(a.commands.idle() && a.input.is_empty());
+        assert_eq!(a.commands.log.last().unwrap().text, "Text \"HOLE \u{d8}8 \u{b1}0.1\", 5 high at 30\u{b0}, justified left: object 1.");
+        // Escape rubs out what is typed and leaves the command; nothing is written
+        typed(&mut a, "mtext 0,0 5 0");
+        a.handle(Event::Text("NOT THIS".to_string()));
+        a.handle(Event::Escape);
+        assert!(a.commands.idle() && a.input.is_empty());
+        assert_eq!(a.drawing.entities.len(), 1);
+    }
+
+    #[test]
+    fn the_note_of_a_leader_is_typed_at_the_prompt_with_its_spaces_and_its_signs() {
+        let mut a = app();
+        typed(&mut a, "circle 40,20 5");
+        typed(&mut a, "leader 40,30 50,35 56,35");
+        assert_eq!(a.commands.prompt(), "leader - the note:");
+        // typed a key at a time, a space is a character like any other, and so is a sign
+        for key in ["\u{d8}", "8", " ", "THRU", " ", "2", " ", "PLACES", " ", "x"] {
+            a.handle(Event::Text(key.to_string()));
+        }
+        a.handle(Event::Backspace);
+        assert_eq!(a.input, "\u{d8}8 THRU 2 PLACES ");
+        // the leader is shown with what is typed before it is entered, and is not in the drawing yet
+        let shown = a.commands.writing(&a.input, &a.drawing);
+        assert!(matches!(&shown, Some(Entity::Leader { text, points, .. }) if text == "\u{d8}8 THRU 2 PLACES" && points.len() == 3), "{shown:?}");
+        assert_eq!(a.drawing.entities.len(), 1);
+        a.handle(Event::Enter);
+        assert_eq!(a.drawing.entities[1..], shown.into_iter().collect::<Vec<_>>()[..]);
+        assert!(a.commands.idle() && a.input.is_empty());
+        assert_eq!(a.drawing.leader_on(1), Some(0));
+        // Escape rubs out what is typed and leaves the command; nothing is drawn
+        typed(&mut a, "leader 40,10 50,5 56,5");
+        a.handle(Event::Text("NOT THIS".to_string()));
+        a.handle(Event::Escape);
+        assert!(a.commands.idle() && a.input.is_empty());
+        assert_eq!(a.drawing.entities.len(), 2);
     }
 }

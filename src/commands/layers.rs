@@ -122,6 +122,20 @@ fn its(n: usize) -> String {
 }
 
 impl Commands {
+    /// A word given where the name of a layer is asked for that is the
+    /// name of none. Typed by itself it may be another command, which
+    /// then takes over. Typed after `layer` and its option on one line it
+    /// is meant for the name, whatever else it could be: `layer delete
+    /// HATCH` is about a layer, also when there is none of that name and
+    /// there is a command `hatch`.
+    fn name_or_command(&mut self, word: &str, complaint: &str, drawing: &mut Drawing) -> bool {
+        if self.line_start {
+            self.other_command_or(word, complaint, drawing)
+        } else {
+            self.refuse(format!("\"{word}\" {complaint}"))
+        }
+    }
+
     pub(super) fn layer_prompt(&self, ask: Ask) -> &'static str {
         match ask {
             Ask::Option => {
@@ -156,9 +170,10 @@ impl Commands {
     }
 
     /// Whether the layer panel is on the screen: as `layer panel` has set
-    /// it, or else whenever the drawing has a layer besides `0`.
+    /// it, or else whenever the drawing has a layer besides `0`, or the
+    /// dimension style panel, which is under it, is to be shown.
     pub fn panel_shown(&self, drawing: &Drawing) -> bool {
-        self.layer_panel.unwrap_or(drawing.layered())
+        self.layer_panel.unwrap_or(drawing.layered() || self.style_panel_shown(drawing))
     }
 
     /// `layer` typed: alone it lists the layers before it asks.
@@ -378,7 +393,7 @@ impl Commands {
                 None => {
                     let names: Vec<&str> = drawing.layers.iter().map(|layer| layer.name.as_str()).collect();
                     let complaint = format!("is not the name of a layer. The layers are: {}.", names.join(", "));
-                    self.other_command_or(word, &complaint, drawing)
+                    self.name_or_command(word, &complaint, drawing)
                 }
             },
             Ask::Color { layer: place, new, said } => {
@@ -495,7 +510,7 @@ impl Commands {
                 None => {
                     let names: Vec<&str> = drawing.layers.iter().map(|layer| layer.name.as_str()).collect();
                     let complaint = format!("is not the name of a layer for the objects to go on. The layers are: {}.", names.join(", "));
-                    self.other_command_or(word, &complaint, drawing)
+                    self.name_or_command(word, &complaint, drawing)
                 }
             },
             Ask::Panel => {
@@ -747,9 +762,10 @@ impl Commands {
                         if held == 1 { "it" } else { "them" }
                     ));
                 }
-                // The word after the name, unless another command starts
-                // there, is the layer the objects go on.
-                let named = self.next_word.as_deref().is_some_and(|next| drawing.find_layer(next).is_some() || super::lookup(next).is_none());
+                // The word after the name is the layer the objects go on.
+                // After a layer with nothing on it, which needs none,
+                // another command may start there instead.
+                let named = self.next_word.as_deref().is_some_and(|next| held > 0 || drawing.find_layer(next).is_some() || super::lookup(next).is_none());
                 if named || (held > 0 && clicked) {
                     if !named {
                         self.info(format!("Layer {name} has {} on it, and {} to go on another layer before it is deleted.", objects(held), if held == 1 { "it has" } else { "they have" }));
@@ -2040,5 +2056,35 @@ mod tests {
         assert_eq!(b.c.prompt(), "layer panel - on, off, or auto to show it when there is a layer besides 0:");
         b.run(&["auto", "layer delete A"]);
         assert!(!b.c.panel_shown(&b.d));
+    }
+
+    #[test]
+    fn a_word_after_an_option_on_its_line_is_the_name_of_a_layer_whatever_else_it_could_be() {
+        // hatch, text and line are commands; none of them is a layer here
+        let mut b = Bench::three();
+        let layers = "The layers are: 0, A, B, C.";
+        for (line, word) in [("layer set HATCH", "HATCH"), ("layer delete hatch", "hatch"), ("layer off TEXT", "TEXT"), ("la s line", "line")] {
+            assert_eq!(b.answer(&[line]), [format!("\"{word}\" is not the name of a layer. {layers}")], "{line}");
+            // the question stands, and nothing was started in its place
+            assert!(b.c.prompt().starts_with("layer "), "{line}: {}", b.c.prompt());
+            b.c.cancel();
+        }
+        // after a layer that has objects, the next word is the layer they go on
+        assert_eq!(b.answer(&["layer delete B HATCH"]), [format!("\"HATCH\" is not the name of a layer for the objects to go on. {layers}")]);
+        b.c.cancel();
+        assert_eq!(b.layers_of(), ["A", "B", "C"]);
+        // typed by itself where a name is asked for, the name of a command starts the command
+        b.run(&["layer set", "hatch"]);
+        assert_eq!(b.c.prompt(), "hatch - a point inside the area to rule with lines (or angle, spacing, solid, undo):");
+        b.c.cancel();
+        // and a layer of that name is a layer, on the line and by itself
+        assert_eq!(b.answer(&["layer new HATCH"]).len(), 1);
+        assert_eq!(b.answer(&["layer set HATCH"]), ["Current layer: HATCH. New shapes land on it."]);
+        assert_eq!(b.answer(&["layer set", "a"]), ["Current layer: A. New shapes land on it."]);
+        assert_eq!(b.answer(&["layer set", "hatch"]), ["Current layer: HATCH. New shapes land on it."]);
+        // after a layer with nothing on it, which needs no other, a command goes on the same line
+        b.run(&["layer set A", "layer new EMPTY", "layer delete EMPTY line"]);
+        assert_eq!(b.c.prompt(), "line - first point:");
+        assert!(b.d.find_layer("EMPTY").is_none());
     }
 }

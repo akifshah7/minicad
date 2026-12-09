@@ -40,6 +40,25 @@
 //! far apart they are, or for a centre, how many in all and the angle they
 //! fill (`array.rs`).
 //!
+//! `dim` asks for two points, or for a line, an arc or a side of a polyline
+//! to take them from, and then for the place of the dimension line
+//! (`dimension.rs`). Each of the two points is attached to the end, the
+//! corner or the centre it is on, and after every word and every click the
+//! dimensions are brought up to date with what they are attached to
+//! (`Drawing::follow`), so one follows its object through any edit.
+//!
+//! `stretch` asks for a box, a base point and a second point, and moves
+//! the ends, corners and centres that are in the box (`select::stretched`).
+//!
+//! `hatch` asks for a point and fills the area it is in, as far as what is
+//! drawn shuts it in (`region.rs`, `commands/hatches.rs`). The hatch is
+//! tied to the objects round it and, like the dimensions, is brought up
+//! to date with them after every word and every click.
+//!
+//! `leader` asks for a shape to put its arrow on, one or two more points
+//! and a note (`leader.rs`, `commands/leaders.rs`). The arrow is tied to
+//! the shape, and the leader goes along with it in the same way.
+//!
 //! Every object is on a layer. New shapes land on the current one; what an
 //! edit makes goes on the layer of what it was made from. An object on a
 //! layer that is off or frozen cannot be pointed at, and one on a locked
@@ -50,8 +69,11 @@
 use crate::array;
 use crate::coords::{number, parse_point};
 use crate::corner::{self, Cut};
-use crate::drawing::{Drawing, Entity, Filing, Vertex};
+use crate::dimension::{self, Measure};
+use crate::dimstyle::Style;
+use crate::drawing::{Curve, Drawing, Entity, Filing, Tie, Vertex};
 use crate::join;
+use crate::hatch::{self, Fill};
 use crate::geom::{
     Bounds, Point, arc_by_radius, arc_through, circle_through, fmt_exact, fmt_num, fmt_point, fmt_point_exact, fmt_sig,
     heading_at_end,
@@ -59,19 +81,26 @@ use crate::geom::{
 };
 use crate::linetype::{self, LineType};
 use crate::lineweight::{self, Lineweight};
-use crate::listing::describe;
+use crate::listing::{attached, describe};
 use crate::offset::{self, Reach};
 use crate::props::Own;
 use crate::select;
 use crate::snap::{self, Mode, Modes, Snap};
 use crate::split;
+use crate::text::Justify;
 use crate::track::{self, Aim, By, Step};
 use crate::trim;
 use crate::view::View;
 
+mod dims;
+mod dimstyles;
+mod hatches;
 mod layers;
+mod leaders;
 mod matching;
 mod props;
+mod texts;
+pub use dimstyles::{SettingClick, StyleButton};
 pub use layers::{LayerButton, PanelClick};
 pub use props::PropClick;
 
@@ -104,10 +133,32 @@ enum Cmd {
     Rectangle,
     Circle,
     Arc,
+    /// A dimension that measures across or up, or as it is told.
+    Dim,
+    /// A dimension that measures along the line between its two points.
+    DimAligned,
+    /// The radius of a circle or an arc.
+    DimRadius,
+    DimDiameter,
+    /// The angle between two lines.
+    DimAngular,
+    /// One line of text.
+    Text,
+    /// A note of several lines.
+    MText,
+    /// Changes a text that is there.
+    TextEdit,
+    /// Fills the area a point is in.
+    Hatch,
+    /// A line with an arrow on a shape and a note at its other end.
+    Leader,
     List,
     Select,
     Move,
     Copy,
+    Stretch,
+    Rotate,
+    Scale,
     Delete,
     Trim,
     Extend,
@@ -119,6 +170,7 @@ enum Cmd {
     Explode,
     Array,
     Layer,
+    DimStyle,
     Properties,
     /// Makes objects like another one in layer and properties.
     MatchProp,
@@ -148,6 +200,29 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("c", Cmd::Circle),
     ("arc", Cmd::Arc),
     ("a", Cmd::Arc),
+    ("dim", Cmd::Dim),
+    ("dimlinear", Cmd::Dim),
+    ("dli", Cmd::Dim),
+    ("dimaligned", Cmd::DimAligned),
+    ("dal", Cmd::DimAligned),
+    ("dimradius", Cmd::DimRadius),
+    ("dra", Cmd::DimRadius),
+    ("dimdiameter", Cmd::DimDiameter),
+    ("ddi", Cmd::DimDiameter),
+    ("dimangular", Cmd::DimAngular),
+    ("dan", Cmd::DimAngular),
+    ("text", Cmd::Text),
+    ("dt", Cmd::Text),
+    ("mtext", Cmd::MText),
+    ("mt", Cmd::MText),
+    ("textedit", Cmd::TextEdit),
+    ("ted", Cmd::TextEdit),
+    ("ed", Cmd::TextEdit),
+    ("hatch", Cmd::Hatch),
+    ("h", Cmd::Hatch),
+    ("bh", Cmd::Hatch),
+    ("leader", Cmd::Leader),
+    ("le", Cmd::Leader),
     ("list", Cmd::List),
     ("li", Cmd::List),
     ("select", Cmd::Select),
@@ -157,6 +232,12 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("copy", Cmd::Copy),
     ("co", Cmd::Copy),
     ("cp", Cmd::Copy),
+    ("stretch", Cmd::Stretch),
+    ("str", Cmd::Stretch),
+    ("rotate", Cmd::Rotate),
+    ("ro", Cmd::Rotate),
+    ("scale", Cmd::Scale),
+    ("sc", Cmd::Scale),
     ("delete", Cmd::Delete),
     ("del", Cmd::Delete),
     ("erase", Cmd::Delete),
@@ -180,6 +261,8 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("ar", Cmd::Array),
     ("layer", Cmd::Layer),
     ("la", Cmd::Layer),
+    ("dimstyle", Cmd::DimStyle),
+    ("dst", Cmd::DimStyle),
     ("properties", Cmd::Properties),
     ("props", Cmd::Properties),
     ("pr", Cmd::Properties),
@@ -218,6 +301,10 @@ fn lookup(word: &str) -> Option<Cmd> {
 enum Edit {
     Move,
     Copy,
+    /// The selection turned about a point.
+    Rotate,
+    /// The selection made so many times the size, about a point.
+    Scale,
     Delete,
     /// The selection is the boundaries; what is cut is pointed at after.
     Trim,
@@ -321,6 +408,35 @@ enum Active {
     /// Move or copy of the selection: a base point, then the point that
     /// base point is to go to.
     Shift { copy: bool, base: Option<Point> },
+    /// Stretch: the two corners of a box, then a base point and the point
+    /// that base point is to go to. What has an end, a corner or a centre
+    /// in the box has those moved.
+    Stretch { first: Option<Point>, area: Option<(Point, Point)>, base: Option<Point> },
+    /// Dimension: two points, or with `picking` an object to take them
+    /// from, then the place of the dimension line. `how` is what it
+    /// measures if that has been said; left unsaid, where the dimension
+    /// line is put decides between across and up. `ends` is the two points
+    /// once both are known, with what they are attached to if they came
+    /// from an object that was pointed at.
+    Dim { how: Option<Measure>, picking: bool, first: Option<Point>, ends: Option<(Point, Point, Option<[Option<Tie>; 2]>)> },
+    /// Radius dimension, or with `across` diameter: the circle, the arc or
+    /// the arc side of a polyline to measure, which is pointed at, then the
+    /// place of the text.
+    DimRound { across: bool, curve: Option<(Tie, Curve)> },
+    /// Leader: the shape its arrow is on, by its place in the drawing,
+    /// and the points given so far, the arrow point first. With `note`
+    /// the points are all given and the note is asked for.
+    Leader { on: Option<usize>, points: Vec<Point>, note: bool },
+    /// Angle dimension: two lines or straight sides, which are pointed at,
+    /// each kept in `lines` with what its two ends are attached to; or with
+    /// `by_points` the corner and a point on each side, kept in `points`.
+    /// Then the place of the arc, which says which of the four angles.
+    DimAngle { by_points: bool, lines: Vec<([Point; 2], [Option<Tie>; 2])>, points: Vec<Point> },
+    /// Rotate the selection: a base point, then the angle, typed or given
+    /// by a point in that direction from the base point.
+    Turn { base: Option<Point> },
+    /// Scale the selection: a base point, then the factor.
+    Resize { base: Option<Point> },
     /// Trim, or with `extend` extend: the selection is the boundaries, and
     /// each object pointed at is cut back to them or carried on to them.
     /// `done` holds what this run of the command has changed, oldest first.
@@ -343,6 +459,12 @@ enum Active {
     Array(Arrayed),
     /// Layer: one option, and what it needs.
     Layer(layers::Ask),
+    Style(dimstyles::Ask),
+    /// `text`, `mtext` or `textedit`: what it is asking for.
+    Text(texts::Ask),
+    /// `hatch`: what it is asking for, and how many hatches this run of
+    /// the command has added, which are the last objects of the drawing.
+    Hatch { ask: hatches::Ask, made: usize },
     /// Properties: which of them to change for the selection, and to what.
     Props(props::Ask),
     /// Match properties: the object to copy from, then the objects to make
@@ -433,9 +555,34 @@ pub struct Commands {
     /// The word of the typed line after the one being handled, if there
     /// is one.
     next_word: Option<String>,
+    /// The word being handled is the first of its typed line. A word
+    /// further along answers what the words before it asked: after
+    /// `layer delete`, `HATCH` is the name of a layer, not the command.
+    line_start: bool,
     /// Whether the layer panel is shown, if `layer panel` has said. Left
     /// to itself it is shown when the drawing has a layer besides `0`.
     pub layer_panel: Option<bool>,
+    /// Whether the dimension style panel is shown: as `dimstyle panel` has
+    /// set it, or `None` to show it whenever the drawing has a style
+    /// besides `Standard`.
+    pub style_panel: Option<bool>,
+    /// The settings of the current dimension style when the running
+    /// command began: what the dimension it is placing is shown in. No
+    /// style can change while a command that draws a dimension runs.
+    style_now: Style,
+    /// The height of the last text written or changed: what Enter gives
+    /// the next one.
+    text_high: f64,
+    /// How `hatch` fills the next area: solid, or with lines at an angle
+    /// and a spacing.
+    hatch_fill: Fill,
+    /// The angle and the spacing of the lines while the fill is solid,
+    /// for when lines are asked for again.
+    hatch_lines: (f64, f64),
+    /// The gaps the last point given to `hatch` was refused for.
+    hatch_gaps: Vec<(Point, Point)>,
+    /// The map `hatch` finds areas in, kept from one point to the next.
+    hatch_mapped: std::cell::RefCell<Option<hatches::Mapped>>,
     /// How things stood before the typed line being handled began to
     /// change layers, properties or the line type scale. Only ever set
     /// while such a line is handled: a mistake further along it puts all
@@ -445,12 +592,13 @@ pub struct Commands {
     effects: Vec<Effect>,
 }
 
-/// What a line of `layer`, `properties` or `ltscale` goes back to if it is
+/// What a line of `layer`, `properties`, `dimstyle` or `ltscale` goes back to if it is
 /// refused part of the way along.
 struct Kept {
     filing: Filing,
     selection: Vec<usize>,
-    panel: Option<bool>,
+    /// Whether the layer panel and the dimension style panel were shown.
+    panel: (Option<bool>, Option<bool>),
     /// What was being asked when the line began.
     back: Back,
     /// How many lines the history had.
@@ -463,22 +611,29 @@ struct Kept {
 enum Back {
     Idle,
     Layer(layers::Ask),
+    Style(dimstyles::Ask),
     Props(props::Ask),
 }
 
 /// Splits a typed line into words, first closing up spaces inside a point so
 /// that `10, 20` and `@ 50 < 30` are one word each.
+#[cfg(test)]
 fn words(line: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    words_at(line).into_iter().map(|(_, word)| word).collect()
+}
+
+/// The words of a typed line, as `words` has them, each with the place in
+/// the line where it begins: from there on the line can be taken as it was
+/// typed.
+fn words_at(line: &str) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = Vec::new();
     for word in line.split_whitespace() {
+        // A piece of `line` itself, so it knows where in the line it is.
+        let at = word.as_ptr() as usize - line.as_ptr() as usize;
         let joins = |c: char| c == ',' || c == '<';
         match out.last_mut() {
-            Some(prev)
-                if prev.ends_with(joins) || prev.ends_with('@') || word.starts_with(joins) =>
-            {
-                prev.push_str(word)
-            }
-            _ => out.push(word.to_string()),
+            Some((_, prev)) if prev.ends_with(joins) || prev.ends_with('@') || word.starts_with(joins) => prev.push_str(word),
+            _ => out.push((at, word.to_string())),
         }
     }
     out
@@ -593,7 +748,15 @@ impl Commands {
             resume: None,
             more_words: false,
             next_word: None,
+            line_start: true,
             layer_panel: None,
+            style_panel: None,
+            style_now: Style::STANDARD,
+            text_high: crate::text::HEIGHT,
+            hatch_fill: Fill::Lines { angle: hatch::ANGLE, spacing: hatch::SPACING },
+            hatch_lines: (hatch::ANGLE, hatch::SPACING),
+            hatch_gaps: Vec::new(),
+            hatch_mapped: std::cell::RefCell::new(None),
             kept: None,
             log: Vec::new(),
             effects: Vec::new(),
@@ -647,6 +810,10 @@ impl Commands {
                 (Some(Edit::Move), true) => "move - remove objects: click, drag, or type w, c, all, last, a (Enter when done):",
                 (Some(Edit::Copy), false) => "copy - select objects: click, drag, or type w, c, all, last, r (Enter when done):",
                 (Some(Edit::Copy), true) => "copy - remove objects: click, drag, or type w, c, all, last, a (Enter when done):",
+                (Some(Edit::Rotate), false) => "rotate - select objects: click, drag, or type w, c, all, last, r (Enter when done):",
+                (Some(Edit::Rotate), true) => "rotate - remove objects: click, drag, or type w, c, all, last, a (Enter when done):",
+                (Some(Edit::Scale), false) => "scale - select objects: click, drag, or type w, c, all, last, r (Enter when done):",
+                (Some(Edit::Scale), true) => "scale - remove objects: click, drag, or type w, c, all, last, a (Enter when done):",
                 (Some(Edit::Delete), false) => "delete - select objects: click, drag, or type w, c, all, last, r (Enter deletes):",
                 (Some(Edit::Delete), true) => "delete - remove objects: click, drag, or type w, c, all, last, a (Enter deletes):",
                 (Some(Edit::Trim), false) => "trim - select boundaries: click, drag, or type w, c, all, last, r (Enter when done):",
@@ -670,6 +837,39 @@ impl Commands {
             Active::Shift { copy: false, base: Some(_) } => "move - second point:",
             Active::Shift { copy: true, base: None } => "copy - base point:",
             Active::Shift { copy: true, base: Some(_) } => "copy - second point:",
+            Active::Stretch { first: None, .. } => "stretch - first corner of a box round the ends, corners and centers to move:",
+            Active::Stretch { area: None, .. } => "stretch - other corner:",
+            Active::Stretch { base: None, .. } => "stretch - base point:",
+            Active::Stretch { .. } => "stretch - second point:",
+            Active::Dim { picking: true, .. } => "dim - click the line, the arc or the side of a polyline to measure (or type a point on it):",
+            Active::Dim { ends: Some(_), how: None, .. } => {
+                "dim - where the dimension line goes: above or below for across, beside for up (or h, v, a):"
+            }
+            Active::Dim { ends: Some(_), how: Some(Measure::Level), .. } => "dim, level - where the dimension line goes (or v, a for aligned):",
+            Active::Dim { ends: Some(_), how: Some(Measure::Upright), .. } => "dim, upright - where the dimension line goes (or h, a for aligned):",
+            Active::Dim { ends: Some(_), how: Some(Measure::Aligned), .. } => "dim, aligned - where the dimension line goes (or h, v):",
+            Active::Dim { first: None, how: Some(Measure::Aligned), .. } => "dim, aligned - first point (Enter to point at a line or a side instead):",
+            Active::Dim { first: None, .. } => "dim - first point (Enter to point at a line or a side instead; a for aligned):",
+            Active::Dim { .. } => "dim - second point:",
+            Active::DimRound { across: false, curve: None } => "dimradius - click the arc or the circle to measure (or type a point on it):",
+            Active::DimRound { across: true, curve: None } => "dimdiameter - click the circle or the arc to measure (or type a point on it):",
+            Active::DimRound { across: false, .. } => "dimradius - where the text goes:",
+            Active::DimRound { across: true, .. } => "dimdiameter - where the text goes:",
+            Active::DimAngle { by_points: false, lines, .. } => match lines.len() {
+                0 => "dimangular - click the first line (or type a point on it; Enter for a corner and two points):",
+                1 => "dimangular - click the second line (or type a point on it):",
+                _ => "dimangular - where the arc goes: a point inside the one of the four angles to measure:",
+            },
+            Active::DimAngle { by_points: true, points, .. } => match points.len() {
+                0 => "dimangular - the corner of the angle:",
+                1 => "dimangular - a point on its first side:",
+                2 => "dimangular - a point on its second side:",
+                _ => "dimangular - where the arc goes: a point inside the one of the four angles to measure:",
+            },
+            Active::Turn { base: None } => "rotate - base point:",
+            Active::Turn { .. } => "rotate - angle in degrees, counterclockwise (or a point that way from the base point):",
+            Active::Resize { base: None } => "scale - base point:",
+            Active::Resize { .. } => "scale - factor, a number more than 0 such as 2 or 0.5:",
             Active::Fit { extend: false, done } if done.is_empty() => "trim - click the piece to cut off (or type a point on it; Enter ends):",
             Active::Fit { extend: false, .. } => "trim - click the piece to cut off (or type a point on it, undo; Enter ends):",
             Active::Fit { extend: true, done } if done.is_empty() => "extend - click near the end to carry on (or type a point near it; Enter ends):",
@@ -720,7 +920,11 @@ impl Commands {
                 "array - point of the objects that is carried round (Enter for the middle of them):"
             }
             Active::Layer(ask) => self.layer_prompt(*ask),
+            Active::Style(ask) => self.style_prompt(*ask),
             Active::Props(ask) => self.props_prompt(*ask),
+            Active::Text(ask) => self.text_prompt(*ask),
+            Active::Hatch { ask, .. } => self.hatch_prompt(*ask),
+            Active::Leader { points, note, .. } => Commands::leader_prompt(points.len(), *note),
             Active::Match(matching) => matching.prompt(),
             Active::Osnap { .. } => "osnap - snaps to keep on (end mid cen int per tan nea), or all, none, on, off:",
             Active::GridSnap => "snap - on, off, grid for the grid as shown, or a spacing such as 5:",
@@ -749,8 +953,16 @@ impl Commands {
             | Active::ZoomWindow { first }
             | Active::SelectBox { first, .. } => *first,
             Active::Circle { center, .. } | Active::ArcCenter { center, .. } => *center,
-            Active::Shift { base, .. } => *base,
+            Active::Shift { base, .. } | Active::Stretch { base, .. } | Active::Turn { base } | Active::Resize { base } => *base,
+            Active::Dim { first, ends: None, picking: false, .. } => *first,
+            Active::Dim { .. } | Active::DimRound { .. } => None,
+            Active::DimAngle { by_points: true, points, .. } if points.len() < 3 => points.last().copied(),
+            Active::DimAngle { .. } => None,
+            Active::Text(ask) => Commands::text_anchor(*ask),
+            Active::Leader { points, note: false, .. } => points.last().copied(),
             Active::Idle
+            | Active::Leader { .. }
+            | Active::Hatch { .. }
             | Active::List { .. }
             | Active::Select { .. }
             | Active::Fit { .. }
@@ -759,6 +971,7 @@ impl Commands {
             | Active::Break { .. }
             | Active::Array(_)
             | Active::Layer(_)
+            | Active::Style(_)
             | Active::Props(_)
             | Active::Match(_)
             | Active::Osnap { .. }
@@ -776,7 +989,14 @@ impl Commands {
     /// Whether the running command is asking for a point of the drawing,
     /// which a snap can supply. `list` and `select` pick objects and `zoom`
     /// looks around; none of them needs an exact point. `break` does once
-    /// it has its object: the place to break it at.
+    /// it has its object: the place to break it at. `dim` does for the two
+    /// points it measures between, not for where its line goes, and
+    /// `stretch` for its base and second points, not for its box.
+    /// `dimangular` does for a corner and the two points, `rotate` for its
+    /// base point and a point that gives its angle, `scale` for its base
+    /// point. `text` does for the point it is written from and for a point
+    /// that gives its height or its angle, `leader` for its arrow point
+    /// and the points after it.
     fn takes_snaps(&self) -> bool {
         matches!(
             self.active,
@@ -790,9 +1010,16 @@ impl Commands {
                 | Active::ArcCenter { .. }
                 | Active::ArcRadius { .. }
                 | Active::Shift { .. }
+                | Active::Stretch { area: Some(_), .. }
+                | Active::Dim { picking: false, ends: None, .. }
+                | Active::Turn { .. }
+                | Active::Resize { base: None }
                 | Active::Offset { how: Some(Reach::Through), picked: Some(_), .. }
                 | Active::Break { picked: Some(_), .. }
         ) || matches!(self.active, Active::Array(asked) if asked.wants_point())
+            || matches!(&self.active, Active::DimAngle { by_points: true, points, .. } if points.len() < 3)
+            || matches!(self.active, Active::Text(ask) if Commands::text_takes_point(ask))
+            || matches!(self.active, Active::Leader { note: false, .. })
     }
 
     /// The snap a click with the mouse at `cursor` would use: the point it
@@ -809,6 +1036,8 @@ impl Commands {
             // nearer is in reach, and a centre is no place to break the
             // circle at: for break, `cen` is used only when asked for.
             None if self.osnap_on && matches!(self.active, Active::Break { .. }) => self.osnap.without(Mode::Center),
+            // Nor is it on the circle, where the arrow of a leader lands.
+            None if self.osnap_on && self.leader_aims() => self.osnap.without(Mode::Center),
             None if self.osnap_on => self.osnap,
             None => return None,
         };
@@ -936,6 +1165,7 @@ impl Commands {
     /// take, and while it asks where to break it, the one taken.
     pub fn marked(&self, mouse: Option<Point>, drawing: &Drawing, view: &View) -> Vec<usize> {
         let seen = || mouse.and_then(|m| drawing.pick(m, self.pick_px / view.scale));
+        let measured = || mouse.and_then(|m| drawing.pick_to_measure(m, self.pick_px / view.scale));
         // A click on an object of a locked layer does nothing to it, so it
         // is not marked, except for `list`, which only reads.
         let under = || seen().filter(|&i| drawing.open(i));
@@ -943,6 +1173,13 @@ impl Commands {
             Active::List { shown } => shown.iter().copied().chain(seen()).filter(|&i| i < drawing.entities.len()).collect(),
             // `layer set` only reads the object too: its layer.
             Active::Layer(_) if self.layer_by_object() => seen().into_iter().collect(),
+            // And `dim`, which reads the two ends of what it is pointed at.
+            Active::Dim { picking: true, .. } | Active::DimRound { curve: None, .. } => measured().into_iter().collect(),
+            Active::DimAngle { by_points: false, lines, .. } if lines.len() < 2 => measured().into_iter().collect(),
+            // And `leader`, with the shape its arrow would land on, and
+            // then the one it is on.
+            Active::Leader { on: None, .. } => measured().filter(|&i| !drawing.entities[i].annotates()).into_iter().collect(),
+            Active::Leader { on: Some(index), .. } => Some(*index).filter(|&i| i < drawing.entities.len()).into_iter().collect(),
             // So does `match` with the object it copies from; after
             // that one it marks that one, and the one a click would change.
             Active::Match(matching) => match matching.source().filter(|&i| i < drawing.entities.len()) {
@@ -959,6 +1196,13 @@ impl Commands {
                 let first = first.map(|(index, _)| index).filter(|&i| i < drawing.entities.len());
                 first.into_iter().chain(under().filter(|&i| Some(i) != first)).collect()
             }
+            // `textedit` marks the text a click would take, and then the
+            // one it is changing.
+            Active::Text(texts::Ask::Pick) => {
+                let text = mouse.and_then(|m| drawing.pick_text(m, self.pick_px / view.scale));
+                text.filter(|&i| drawing.open(i)).into_iter().collect()
+            }
+            Active::Text(ask) => Commands::text_marked(*ask).filter(|&i| i < drawing.entities.len()).into_iter().collect(),
             _ => Vec::new(),
         }
     }
@@ -1112,6 +1356,10 @@ impl Commands {
                 self.info(format!("{} selected.", objects(self.selection.len())));
                 Active::Shift { copy: edit == Edit::Copy, base: None }
             }
+            Edit::Rotate | Edit::Scale => {
+                self.info(format!("{} selected.", objects(self.selection.len())));
+                if edit == Edit::Rotate { Active::Turn { base: None } } else { Active::Resize { base: None } }
+            }
             Edit::Delete => {
                 self.delete_selected(drawing);
                 Active::Idle
@@ -1251,7 +1499,7 @@ impl Commands {
     /// The object at place `index` is the one `break` is to break, unless
     /// it is one that cannot be broken.
     fn break_pick(&mut self, index: usize, drawing: &Drawing) -> bool {
-        if self.barred(index, drawing) {
+        if self.barred(index, drawing) || self.only_measures(index, "broken", drawing) {
             return false;
         }
         let Some(entity) = drawing.entities.get(index) else { return false };
@@ -1492,7 +1740,8 @@ impl Commands {
     /// either way the command goes back to asking for a first.
     fn corner_at(&mut self, index: usize, at: Point, drawing: &mut Drawing) -> bool {
         self.tidy(drawing);
-        if self.barred(index, drawing) {
+        let verb = if matches!(self.active, Active::Corner { chamfer: true, .. }) { "chamfered" } else { "filleted" };
+        if self.barred(index, drawing) || self.only_measures(index, verb, drawing) {
             return false;
         }
         let Active::Corner { size: Size::Known(cut), first, .. } = &mut self.active else { return false };
@@ -1749,6 +1998,8 @@ impl Commands {
                 false => drawing.add_filed(copy, filed[nth % filed.len()]),
             }
         }
+        // A dimension arrayed with what it measures measures each copy.
+        drawing.tie_copies(&self.selection, first - 1);
         let last = drawing.entities.len();
         self.info(if count == 1 {
             format!("{said}: the copy is object {last}.")
@@ -1801,6 +2052,7 @@ impl Commands {
         self.tidy(drawing);
         if matches!(self.active, Active::Idle) && !self.selection.is_empty() {
             self.delete_selected(drawing);
+            self.attach(drawing);
         }
     }
 
@@ -1816,6 +2068,8 @@ impl Commands {
                 let copied = select::moved(&drawing.entities[i], from, to);
                 drawing.add_like(copied, i);
             }
+            // A dimension copied with what it measures measures the copy.
+            drawing.tie_copies(&self.selection, first - 1);
             let last = drawing.entities.len();
             self.info(if first == last {
                 format!("Copied {count} by {by}: the copy is object {last}.")
@@ -1846,9 +2100,11 @@ impl Commands {
 
     /// What a click with the mouse at `mouse` would make of objects of the
     /// drawing, as part of the rubber band: the selection as it would lie
-    /// after the second point of a move or copy, the copy `offset` would
+    /// after the second point of a move or copy, what a stretch would make
+    /// of the objects that have a point in its box, the copy `offset` would
     /// make of the object it has been given, or the copies `array` would
     /// make round its centre with the mouse on the point that is carried.
+    /// While `hatch` asks, the outline of the area a click would hatch.
     pub fn carried(&self, mouse: Point, drawing: &Drawing) -> Vec<Entity> {
         match self.active {
             Active::Offset { how: Some(how), picked: Some(index), .. } => {
@@ -1858,10 +2114,19 @@ impl Commands {
             Active::Shift { base: Some(from), .. } if from != mouse => {
                 self.selection.iter().filter_map(|&i| drawing.entities.get(i)).map(|e| select::moved(e, from, mouse)).collect()
             }
+            Active::Stretch { area: Some((c1, c2)), base: Some(from), .. } if from != mouse => {
+                self.stretching(c1, c2, from, mouse, drawing).0.into_iter().map(|(_, made, _)| made).collect()
+            }
+            Active::Turn { base: Some(from) } if from != mouse => {
+                let chosen: Vec<Entity> = self.selection.iter().filter_map(|&i| drawing.entities.get(i)).cloned().collect();
+                array::turned(&chosen, from, from.angle_to(mouse))
+            }
             Active::Array(Arrayed::Round { center: Some(center), count: Some(count), fill: Some(fill), loose: true }) => {
                 let chosen: Vec<Entity> = self.selection.iter().filter_map(|&i| drawing.entities.get(i)).cloned().collect();
                 array::round(&chosen, center, count, fill, Some(mouse)).unwrap_or_default()
             }
+            // The area a click would hatch, by its outline.
+            Active::Hatch { .. } => self.hatch_shown(mouse, drawing).into_iter().collect(),
             _ => Vec::new(),
         }
     }
@@ -1870,6 +2135,7 @@ impl Commands {
     /// clicked now, together with any helper lines: the rubber band.
     pub fn preview(&self, mouse: Point) -> Vec<Entity> {
         let line = |a: Point, b: Point| Entity::Line { a, b };
+        let style = self.style_now;
         match &self.active {
             Active::Line { pts } => pts.last().map(|&p| line(p, mouse)).into_iter().collect(),
             Active::Polyline { verts, side, .. } => match (verts.last(), side) {
@@ -1886,7 +2152,36 @@ impl Commands {
                 vec![Entity::Circle { center, radius: a.dist(mouse) / 2.0 }, line(*a, mouse)]
             }
             Active::ArcRadius { start, end: None } => vec![line(*start, mouse)],
-            Active::Shift { base: Some(base), .. } => vec![line(*base, mouse)],
+            Active::Shift { base: Some(base), .. } | Active::Stretch { base: Some(base), .. } | Active::Turn { base: Some(base) } => {
+                vec![line(*base, mouse)]
+            }
+            Active::Stretch { first: Some(a), area: None, .. } => vec![rectangle(*a, mouse)],
+            // From the point of a text to the mouse: how high, or which way.
+            Active::Text(ask) => Commands::text_anchor(*ask).map(|at| line(at, mouse)).into_iter().collect(),
+            Active::Dim { first: Some(a), ends: None, picking: false, .. } => vec![line(*a, mouse)],
+            // The dimension as a click here would place it, if it would be one.
+            Active::Dim { ends: Some((a, b, _)), how, .. } => {
+                let kind = how.unwrap_or_else(|| dimension::across_or_up(*a, *b, mouse));
+                let reads = dimension::measure(*a, *b, kind) != 0.0;
+                reads.then(|| Entity::Dimension { a: *a, b: *b, at: mouse, kind, style }).into_iter().collect()
+            }
+            // The leader with its next point where a click would put it.
+            Active::Leader { .. } => self.leader_shown(mouse).into_iter().collect(),
+            Active::DimRound { across, curve: Some((_, curve)) } if curve.center != mouse => {
+                vec![Entity::Radial { center: curve.center, radius: curve.radius, at: mouse, across: *across, sweep: curve.sweep, style }]
+            }
+            // The angle a click here would measure, of the four there are.
+            Active::DimAngle { .. } => match (self.angle_asked(), &self.active) {
+                (Some((legs, _)), _) => {
+                    dimension::sector(legs, mouse).map(|back| Entity::Angular { legs, back, at: mouse, style }).into_iter().collect()
+                }
+                (None, Active::DimAngle { by_points: true, points, .. }) => match points[..] {
+                    [corner] => vec![line(corner, mouse)],
+                    [corner, first] => vec![line(corner, first), line(corner, mouse)],
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            },
             Active::ArcRadius { start, end: Some(end) } => match arc_of_radius(*start, *end, end.dist(mouse)) {
                 Ok(arc) => vec![arc, line(*end, mouse)],
                 // The mouse is too close to the end for an arc that size to reach.
@@ -1946,19 +2241,41 @@ impl Commands {
     pub fn submit(&mut self, line: &str, drawing: &mut Drawing, view: &mut View) -> Vec<Effect> {
         self.echo(line.trim());
         self.tidy(drawing);
-        let words = words(line);
+        let (starts, words): (Vec<usize>, Vec<String>) = words_at(line).into_iter().unzip();
         if words.is_empty() {
             self.enter(drawing);
+            self.attach(drawing);
         }
         self.kept = match self.active {
             Active::Layer(ask) => Some(self.keep(Back::Layer(ask), drawing)),
+            Active::Style(ask) => Some(self.keep(Back::Style(ask), drawing)),
             Active::Props(ask) => Some(self.keep(Back::Props(ask), drawing)),
             _ => None,
         };
         for (i, word) in words.iter().enumerate() {
+            // The words of a text are the rest of the line as it was
+            // typed, spaces and all: none of them is an option, a point or
+            // the name of a command.
+            if self.text_takes_line() {
+                self.more_words = false;
+                self.next_word = None;
+                self.text_line(&line[starts[i]..], drawing);
+                break;
+            }
+            // So is the note of a leader.
+            if self.leader_takes_line() {
+                self.more_words = false;
+                self.next_word = None;
+                self.leader_note(&line[starts[i]..], drawing);
+                self.attach(drawing);
+                break;
+            }
             self.more_words = i + 1 < words.len();
             self.next_word = words.get(i + 1).cloned();
+            self.line_start = i == 0;
             let taken = self.word(word, drawing, view);
+            // Whatever the word did to the drawing, the dimensions follow.
+            self.attach(drawing);
             // A word left over when `layer`, `properties` or `ltscale` has
             // had all it takes, and that is not another command, is a
             // mistake in the line as much as a wrong word in the middle.
@@ -2005,7 +2322,7 @@ impl Commands {
     /// How things stand now, for a line of `layer` or `properties` that is
     /// about to be handled to go back to.
     fn keep(&self, back: Back, drawing: &Drawing) -> Kept {
-        Kept { filing: drawing.filing(), selection: self.selection.clone(), panel: self.layer_panel, back, log: self.log.len() }
+        Kept { filing: drawing.filing(), selection: self.selection.clone(), panel: (self.layer_panel, self.style_panel), back, log: self.log.len() }
     }
 
     /// Puts layers, properties, the line type scale and the selection back
@@ -2013,18 +2330,20 @@ impl Commands {
     /// says in a few words what was undone, to end a complaint with. None
     /// if nothing had been changed.
     fn put_back(&mut self, kept: Kept, drawing: &mut Drawing) -> Option<String> {
-        if drawing.filing() == kept.filing && self.layer_panel == kept.panel {
+        if drawing.filing() == kept.filing && (self.layer_panel, self.style_panel) == kept.panel {
             return None;
         }
         let made: Vec<String> = kept.filing.made_since(drawing).into_iter().map(str::to_string).collect();
+        let styles: Vec<String> = kept.filing.styles_made_since(drawing).into_iter().map(str::to_string).collect();
         if !drawing.refile(kept.filing) {
             return None;
         }
         self.selection = kept.selection;
-        self.layer_panel = kept.panel;
+        (self.layer_panel, self.style_panel) = kept.panel;
         self.active = match kept.back {
             Back::Idle => Active::Idle,
             Back::Layer(ask) => Active::Layer(ask),
+            Back::Style(ask) => Active::Style(ask),
             Back::Props(ask) => Active::Props(ask),
         };
         let mut nth = 0;
@@ -2033,7 +2352,11 @@ impl Commands {
             nth <= kept.log || line.kind != LogKind::Info
         });
         Some(match made.as_slice() {
-            [] => "nothing was changed".to_string(),
+            [] => match styles.as_slice() {
+                [] => "nothing was changed".to_string(),
+                [name] => format!("no style {name} was made"),
+                names => format!("none of the styles {} was made", names.join(", ")),
+            },
             [name] => format!("no layer {name} was made"),
             names => format!("none of the layers {} was made", names.join(", ")),
         })
@@ -2044,6 +2367,12 @@ impl Commands {
     /// (the echo then names the snap), or the point ortho, a polar guide or
     /// the snap grid puts it on.
     pub fn click(&mut self, p: Point, drawing: &mut Drawing, view: &mut View) {
+        self.clicked(p, drawing, view);
+        // Whatever the click did to the drawing, the dimensions follow.
+        self.attach(drawing);
+    }
+
+    fn clicked(&mut self, p: Point, drawing: &mut Drawing, view: &mut View) {
         let wants_point = !matches!(
             self.active,
             Active::Idle
@@ -2057,11 +2386,16 @@ impl Commands {
                 | Active::LtScale
                 | Active::LwDisplay
                 | Active::Layer(_)
+                | Active::Style(_)
                 | Active::Props(_)
                 | Active::Select { .. }
                 | Active::Offset { how: None, .. }
                 | Active::Corner { size: Size::Asked { .. }, .. }
-        ) && !matches!(self.active, Active::Array(asked) if !asked.wants_point());
+                | Active::Resize { base: Some(_) }
+        ) && !matches!(self.active, Active::Array(asked) if !asked.wants_point())
+            && !matches!(self.active, Active::Text(ask) if ask != texts::Ask::Pick && !Commands::text_takes_point(ask))
+            && !matches!(self.active, Active::Hatch { ask: hatches::Ask::Angle | hatches::Ask::Spacing, .. })
+            && !matches!(self.active, Active::Leader { note: true, .. });
         // `match` is pointed at objects, one after another.
         if matches!(self.active, Active::Match(_)) {
             self.match_click(p, self.pick_px / view.scale, drawing);
@@ -2079,6 +2413,43 @@ impl Commands {
             return;
         }
         if !wants_point {
+            return;
+        }
+        // `textedit` is pointed at the text to change.
+        if matches!(self.active, Active::Text(texts::Ask::Pick)) {
+            self.echo(&fmt_point(p));
+            self.text_click(p, self.pick_px / view.scale, drawing);
+            return;
+        }
+        // `dim` after Enter is pointed at the object to measure.
+        if matches!(self.active, Active::Dim { picking: true, .. }) {
+            self.echo(&fmt_point(p));
+            match drawing.pick_to_measure(p, self.pick_px / view.scale) {
+                Some(index) => {
+                    self.dim_pick(index, p, drawing);
+                }
+                None => self.info("Nothing there."),
+            }
+            return;
+        }
+        // So are the dimensions of a radius, a diameter and an angle.
+        let round = matches!(self.active, Active::DimRound { curve: None, .. });
+        if round || matches!(&self.active, Active::DimAngle { by_points: false, lines, .. } if lines.len() < 2) {
+            self.echo(&fmt_point(p));
+            match drawing.pick_to_measure(p, self.pick_px / view.scale) {
+                Some(index) if round => {
+                    self.round_pick(index, p, drawing);
+                }
+                Some(index) => {
+                    self.angle_pick(index, p, drawing);
+                }
+                None => self.info("Nothing there."),
+            }
+            return;
+        }
+        // `leader` is pointed at the shape its arrow is to be on.
+        if self.leader_aims() {
+            self.leader_click(p, drawing, view);
             return;
         }
         // Fillet and chamfer are pointed at objects, as trim is: the one
@@ -2113,7 +2484,7 @@ impl Commands {
                 (None, _) => {
                     self.echo(&fmt_point(p));
                     match drawing.pick(p, self.pick_px / view.scale) {
-                        Some(index) if self.barred(index, drawing) => {}
+                        Some(index) if self.barred(index, drawing) || self.only_measures(index, "offset", drawing) => {}
                         Some(index) => self.active = Active::Offset { how: Some(how), picked: Some(index), made: self.offsets() },
                         None => self.info("Nothing there."),
                     }
@@ -2217,8 +2588,20 @@ impl Commands {
             }
             Active::GridSnap | Active::Ortho | Active::Polar | Active::LtScale | Active::LwDisplay => self.settle(),
             Active::Layer(ask) => self.layer_enter(ask, drawing),
+            Active::Style(ask) => self.style_enter(ask, drawing),
+            Active::Text(ask) => self.text_enter(ask, drawing),
+            Active::Hatch { ask, .. } => self.hatch_enter(ask),
+            Active::Leader { .. } => self.leader_enter(),
             Active::Props(_) => self.active = Active::Idle,
             Active::Match(_) => self.match_enter(),
+            // No first point: the object to measure is pointed at instead.
+            Active::Dim { how, picking: false, first: None, ends: None } => {
+                self.active = Active::Dim { how, picking: true, first: None, ends: None };
+            }
+            // No first line: the corner and a point on each side are given instead.
+            Active::DimAngle { by_points: false, ref lines, .. } if lines.is_empty() => {
+                self.active = Active::DimAngle { by_points: true, lines: Vec::new(), points: Vec::new() };
+            }
             // No second point: the break is at the first.
             Active::Break { picked: Some(index), first: Some(first), .. } => {
                 self.break_at(index, first, None, drawing);
@@ -2248,6 +2631,7 @@ impl Commands {
 
     fn start(&mut self, cmd: Cmd, drawing: &mut Drawing) {
         self.once = None;
+        self.style_now = drawing.style_now();
         // Another command taking over from osnap ends the choosing.
         if let Active::Osnap { named: true } = self.active {
             self.osnap_status();
@@ -2263,8 +2647,8 @@ impl Commands {
         // A line that changes layers, properties or the line type scale can
         // be taken back as a whole, from where the first of these began.
         let kept = match cmd {
-            Cmd::Layer | Cmd::Properties => true,
-            Cmd::LtScale => matches!(self.active, Active::Idle | Active::Layer(_) | Active::Props(_)),
+            Cmd::Layer | Cmd::Properties | Cmd::DimStyle => true,
+            Cmd::LtScale => matches!(self.active, Active::Idle | Active::Layer(_) | Active::Props(_) | Active::Style(_)),
             _ => false,
         };
         if !kept {
@@ -2287,6 +2671,7 @@ impl Commands {
             | Cmd::LtScale
             | Cmd::LwDisplay
             | Cmd::Layer
+            | Cmd::DimStyle
             | Cmd::Properties
             | Cmd::Snapshot
             | Cmd::Help
@@ -2302,6 +2687,22 @@ impl Commands {
             Cmd::Rectangle => Active::Rectangle { first: None },
             Cmd::Circle => Active::Circle { center: None, diameter: false },
             Cmd::Arc => Active::Arc3 { pts: Vec::new() },
+            Cmd::Dim => Active::Dim { how: None, picking: false, first: None, ends: None },
+            Cmd::DimAligned => Active::Dim { how: Some(Measure::Aligned), picking: false, first: None, ends: None },
+            Cmd::DimRadius => Active::DimRound { across: false, curve: None },
+            Cmd::DimDiameter => Active::DimRound { across: true, curve: None },
+            Cmd::DimAngular => Active::DimAngle { by_points: false, lines: Vec::new(), points: Vec::new() },
+            Cmd::Text => Active::Text(texts::Ask::Place { note: false, justify: Justify::Left }),
+            Cmd::MText => Active::Text(texts::Ask::Place { note: true, justify: Justify::Left }),
+            Cmd::TextEdit => self.textedit_start(drawing),
+            Cmd::Hatch => {
+                self.hatch_gaps.clear();
+                Active::Hatch { ask: hatches::Ask::Point, made: 0 }
+            }
+            Cmd::Leader => Active::Leader { on: None, points: Vec::new(), note: false },
+            Cmd::Stretch => Active::Stretch { first: None, area: None, base: None },
+            Cmd::Rotate => self.edit(Edit::Rotate, drawing),
+            Cmd::Scale => self.edit(Edit::Scale, drawing),
             Cmd::List => Active::List { shown: None },
             Cmd::Select => Active::Select { then: None, remove: false },
             Cmd::Move => self.edit(Edit::Move, drawing),
@@ -2360,15 +2761,16 @@ impl Commands {
                 Active::LwDisplay
             }
             Cmd::Layer => self.layer_start(drawing),
+            Cmd::DimStyle => self.style_start(drawing),
             Cmd::MatchProp => Active::Match(matching::Matching::new()),
             Cmd::Zoom => Active::Zoom,
             Cmd::Pan => Active::Pan,
             Cmd::Snapshot => Active::Snapshot,
             Cmd::Help => {
                 // Each line fits the default window, and all of them the panel.
-                self.info("Draw: line (l)  polyline (pl)  rectangle (rect)  circle (c)  arc (a)   See: list (li)  zoom (z)  pan (p)");
-                self.info("Edit: move (m) copy (co) delete (del) trim (tr) extend (ex) offset (o) fillet (f) chamfer (cha) break");
-                self.info("  join explode array layer (la) properties (pr) match (ma) ltscale lwt osnap snap ortho polar shot quit");
+                self.info("line (l) polyline rectangle circle arc text mtext hatch leader dim dra ddi dan See: list zoom pan shot");
+                self.info("Edit: textedit move (m) copy (co) rotate (ro) scale (sc) stretch delete trim extend offset (o) fillet");
+                self.info("chamfer break join explode array layer dimstyle properties match ltscale lwt osnap snap ortho polar quit");
                 self.info("Points: 10,20   @5,0 from the last point   @50<30 length<angle   50 the way the mouse points   or click");
                 self.info("Before a point or click, end mid cen int per tan nea takes that exact point of an object; none, no snap.");
                 self.info("select (sel), click, drag right: inside, left: touched; Shift drops. Enter/right-click ends, Esc cancels");
@@ -2450,6 +2852,58 @@ impl Commands {
                 if let Some(radius) = number(word) {
                     let (start, end) = (*start, *end);
                     return self.arc_radius(start, end, radius, drawing);
+                }
+            }
+            Active::Dim { how, picking, first, ends } => match lower {
+                "h" | "level" | "horizontal" => {
+                    *how = Some(Measure::Level);
+                    return true;
+                }
+                "v" | "upright" | "vertical" => {
+                    *how = Some(Measure::Upright);
+                    return true;
+                }
+                "a" | "aligned" => {
+                    *how = Some(Measure::Aligned);
+                    return true;
+                }
+                "o" | "object" if first.is_none() && ends.is_none() => {
+                    *picking = true;
+                    return true;
+                }
+                _ => {}
+            },
+            Active::DimAngle { by_points, lines, points } if lines.is_empty() && points.is_empty() && matches!(lower, "c" | "corner" | "p" | "points") => {
+                *by_points = true;
+                return true;
+            }
+            Active::Turn { base: Some(base) } => {
+                if let Some(degrees) = number(word) {
+                    let base = *base;
+                    return self.turn(base, degrees, drawing);
+                }
+            }
+            Active::Text(ask) => {
+                let ask = *ask;
+                if let Some(taken) = self.text_word(ask, word, drawing) {
+                    return taken;
+                }
+            }
+            Active::Hatch { ask, .. } => {
+                let ask = *ask;
+                if let Some(taken) = self.hatch_word(ask, word, drawing) {
+                    return taken;
+                }
+            }
+            Active::Leader { .. } => {
+                if let Some(taken) = self.leader_word(word) {
+                    return taken;
+                }
+            }
+            Active::Resize { base: Some(base) } => {
+                if let Some(factor) = number(word) {
+                    let base = *base;
+                    return self.resize(base, factor, drawing);
                 }
             }
             Active::List { .. } if lower == "last" => {
@@ -2589,6 +3043,10 @@ impl Commands {
                 let ask = *ask;
                 return self.layer_word(ask, word, drawing);
             }
+            Active::Style(ask) => {
+                let ask = *ask;
+                return self.style_word(ask, word, drawing);
+            }
             Active::Props(ask) => {
                 let ask = *ask;
                 return self.props_word(ask, word, drawing);
@@ -2641,7 +3099,9 @@ impl Commands {
         match parse_point(word) {
             Some(entry) => {
                 let from = match self.active {
-                    Active::ZoomWindow { first: Some(first) } | Active::SelectBox { first: Some(first), .. } => first,
+                    Active::ZoomWindow { first: Some(first) }
+                    | Active::SelectBox { first: Some(first), .. }
+                    | Active::Stretch { first: Some(first), area: None, .. } => first,
                     _ => self.last_point,
                 };
                 let p = entry.resolve(from);
@@ -2665,6 +3125,18 @@ impl Commands {
                         if let Active::Shift { copy, base: Some(base) } = self.active {
                             if entry.relative && base == from {
                                 return self.shift_by(copy, entry.offset, p, drawing);
+                            }
+                        }
+                        if let Active::Stretch { area: Some((c1, c2)), base: Some(base), .. } = self.active {
+                            if entry.relative && base == from {
+                                if entry.offset == Point::ORIGIN {
+                                    return self.refuse("That is the base point again, so nothing would move; give a different second point.");
+                                }
+                                let done = self.stretch(c1, c2, Point::ORIGIN, entry.offset, drawing);
+                                if done {
+                                    self.last_point = p;
+                                }
+                                return done;
                             }
                         }
                         self.point(p, drawing, view)
@@ -2706,6 +3178,24 @@ impl Commands {
                     Active::Corner { .. } | Active::Break { picked: None, .. } => {
                         "is not an object. Click one, or type a point on it such as 10,20, or undo."
                     }
+                    Active::Dim { picking: true, .. } => "is not an object. Click a line, an arc or a side of a polyline, or type a point on it such as 10,20.",
+                    Active::Dim { ends: Some(_), .. } => {
+                        "is not a place for the dimension line. Click, or type a point such as 10,20 or @0,-20, or h, v or a."
+                    }
+                    Active::DimRound { curve: None, .. } => "is not an object. Click a circle, an arc or an arc side of a polyline, or type a point on it such as 10,20.",
+                    Active::DimRound { .. } => "is not a place for the text. Click, or type a point such as 10,20 or @15,10.",
+                    Active::DimAngle { by_points: false, ref lines, .. } if lines.len() < 2 => {
+                        "is not an object. Click a line or a straight side of a polyline, or type a point on it such as 10,20."
+                    }
+                    Active::DimAngle { by_points: true, ref points, .. } if points.len() < 3 => NOT_A_POINT,
+                    Active::DimAngle { .. } => "is not a place for the arc. Click inside the angle to measure, or type a point such as 10,20 or @30<15.",
+                    Active::Turn { base: Some(_) } => {
+                        "is not an angle. Type a number of degrees such as 30 or -90, or a point in that direction from the base point."
+                    }
+                    Active::Resize { base: Some(_) } => "is not a scale factor. Type a number more than 0, such as 2 or 0.5.",
+                    Active::Text(ask) => Commands::text_complaint(ask),
+                    Active::Hatch { ask, .. } => Commands::hatch_complaint(ask),
+                    Active::Leader { ref points, .. } => Commands::leader_complaint(points.len()),
                     Active::Break { .. } => "is not a point. Type 10,20 or @5,0, or click; a snap word such as int or mid may come first.",
                     _ => NOT_A_POINT,
                 };
@@ -2917,7 +3407,7 @@ impl Commands {
                     (Some(how), Some(index)) => self.offset_to(index, how, p, drawing),
                     (Some(how), None) => {
                         match select::nearest(drawing, p) {
-                            Some((index, _)) if self.barred(index, drawing) => return false,
+                            Some((index, _)) if self.barred(index, drawing) || self.only_measures(index, "offset", drawing) => return false,
                             Some((index, _)) => self.active = Active::Offset { how: Some(how), picked: Some(index), made: self.offsets() },
                             None => self.info("Nothing is drawn yet."),
                         }
@@ -2970,6 +3460,127 @@ impl Commands {
                 }
                 _ => false,
             },
+            Active::Dim { how, picking, first, ends } => {
+                let (how, picking, begun, known) = (*how, *picking, *first, *ends);
+                match (picking, begun, known) {
+                    // A typed point means the object nearest to it, however
+                    // far, as it does for `select`.
+                    (true, ..) => {
+                        return match select::nearest_to_measure(drawing, p) {
+                            Some((index, _)) => self.dim_pick(index, p, drawing),
+                            None => {
+                                self.info("Nothing is drawn yet.");
+                                true
+                            }
+                        };
+                    }
+                    (false, _, Some((a, b, ties))) => self.dim_place(a, b, ties, how, p, drawing),
+                    (false, None, None) => {
+                        *first = Some(p);
+                        true
+                    }
+                    (false, Some(a), None) => {
+                        if a == p {
+                            return self.refuse(GIVEN_ALREADY);
+                        }
+                        *ends = Some((a, p, None));
+                        true
+                    }
+                }
+            }
+            Active::DimRound { across, curve } => {
+                let (across, curve) = (*across, *curve);
+                return match curve {
+                    Some((tie, curve)) => self.round_place(tie, curve, across, p, drawing),
+                    // A typed point means the object nearest to it, however far.
+                    None => match select::nearest_to_measure(drawing, p) {
+                        Some((index, _)) => self.round_pick(index, p, drawing),
+                        None => {
+                            self.info("Nothing is drawn yet.");
+                            true
+                        }
+                    },
+                };
+            }
+            Active::DimAngle { by_points, .. } => {
+                let by_points = *by_points;
+                return match self.angle_asked() {
+                    Some((legs, ties)) => self.angle_place(legs, ties, p, drawing),
+                    None if by_points => self.angle_point(p),
+                    None => match select::nearest_to_measure(drawing, p) {
+                        Some((index, _)) => self.angle_pick(index, p, drawing),
+                        None => {
+                            self.info("Nothing is drawn yet.");
+                            true
+                        }
+                    },
+                };
+            }
+            Active::Text(ask) => {
+                let ask = *ask;
+                return self.text_point(ask, p, drawing);
+            }
+            Active::Hatch { .. } => return self.hatch_point(p, drawing),
+            Active::Leader { .. } => return self.leader_point(p, drawing),
+            Active::Turn { base } => match *base {
+                None => {
+                    *base = Some(p);
+                    true
+                }
+                Some(from) => {
+                    if from == p {
+                        return self.refuse("That is the base point itself, which gives no direction; give another point, or type the angle.");
+                    }
+                    return self.turn(from, from.angle_to(p), drawing);
+                }
+            },
+            Active::Resize { base } => match *base {
+                None => {
+                    *base = Some(p);
+                    true
+                }
+                Some(_) => return self.refuse("A scale factor is a number, such as 2 or 0.5, not a point."),
+            },
+            Active::Stretch { first, area, base } => {
+                let (corner, span, from) = (*first, *area, *base);
+                match (corner, span, from) {
+                    (None, ..) => {
+                        *first = Some(p);
+                        // A corner of the box is no point of the drawing:
+                        // it does not move the point that @ starts from.
+                        return true;
+                    }
+                    (Some(a), None, _) => {
+                        if a == p {
+                            return self.refuse("Both corners are the same point.");
+                        }
+                        // What would move if the box were moved at all.
+                        let (changed, held, locked) = self.stretching(a, p, Point::ORIGIN, Point::new(1.0, 1.0), drawing);
+                        let span = format!("Box {} to {}", fmt_point(a), fmt_point(p));
+                        if changed.is_empty() {
+                            let why = match (held.is_empty(), locked) {
+                                (true, 0) => "no end, corner or center of an object is in it, so there is nothing to stretch".to_string(),
+                                (false, _) => "only one end of an arc is in it, and an arc is not stretched".to_string(),
+                                (true, locked) => format!("what is in it is on locked layers ({}), and is left alone", objects(locked)),
+                            };
+                            return self.refuse(format!("{span}: {why}. Give the other corner again."));
+                        }
+                        self.info(format!("{span}: {} with an end, a corner or a center in it.", objects(changed.len())));
+                        self.active = Active::Stretch { first: Some(a), area: Some((a, p)), base: None };
+                        return true;
+                    }
+                    (Some(_), Some(_), None) => {
+                        *base = Some(p);
+                        true
+                    }
+                    (Some(_), Some((c1, c2)), Some(from)) => {
+                        if from == p {
+                            return self.refuse("That is the base point again, so nothing would move; give a different second point.");
+                        }
+                        self.stretch(c1, c2, from, p, drawing)
+                    }
+                }
+            }
             Active::Shift { copy, base } => match *base {
                 None => {
                     *base = Some(p);
@@ -2986,6 +3597,7 @@ impl Commands {
             },
             Active::Idle
             | Active::Layer(_)
+            | Active::Style(_)
             | Active::Props(_)
             | Active::Match(_)
             | Active::Osnap { .. }
@@ -3020,11 +3632,16 @@ impl Commands {
             if own.any() {
                 more += &format!(", with its own {}", own.text());
             }
+            // And once there are styles, the one a dimension is drawn in.
+            if let Some(style) = drawing.style_of(index).filter(|_| drawing.styled()) {
+                more += &format!(", in style {}", drawing.dim_styles()[style].name);
+            }
             *head = head.replacen(':', &format!("{more}:"), 1);
         }
         // Of a broken line, how its dashes lie: they are the same at any zoom.
         let look = drawing.look(index);
-        if look.line_type != LineType::Continuous {
+        // A dimension or a text is drawn whole whatever its line type is.
+        if look.line_type != LineType::Continuous && !drawing.entities[index].annotates() {
             let entity = &drawing.entities[index];
             let how = match look.line_type.laid(entity.length(), entity.comes_round(), look.scale, self.drawn_width(look.weight)) {
                 Some(laid) => laid.text(),
@@ -3032,6 +3649,7 @@ impl Commands {
             };
             lines.push(format!("  line type {} at scale {}: {how}", look.line_type.name(), fmt_sig(look.scale, 6)));
         }
+        lines.extend(attached(drawing, index));
         for line in lines {
             self.info(line);
         }
@@ -3724,8 +4342,8 @@ mod tests {
         b.run(&["help"]);
         assert!(b.c.log.iter().any(|l| l.kind == LogKind::Info && l.text.contains("line (l)")));
         for name in [
-            "line", "polyline", "rectangle", "circle", "arc", "list", "select", "move", "copy", "delete", "trim", "extend", "offset", "fillet",
-            "chamfer", "break", "join", "explode", "array", "layer", "properties", "match", "ltscale", "lwt", "osnap", "snap", "ortho", "polar", "zoom", "pan", "shot", "help", "quit",
+            "line", "polyline", "rectangle", "circle", "arc", "text", "mtext", "textedit", "hatch", "leader", "dim", "list", "select", "move", "copy", "stretch", "delete", "trim", "extend", "offset", "fillet",
+            "chamfer", "break", "join", "explode", "array", "layer", "dimstyle", "properties", "match", "ltscale", "lwt", "osnap", "snap", "ortho", "polar", "zoom", "pan", "shot", "help", "quit",
         ] {
             assert!(lookup(name).is_some());
             assert!(b.c.log.iter().any(|l| l.text.contains(name)), "help does not mention {name}");

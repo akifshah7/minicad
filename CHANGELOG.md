@@ -3,6 +3,709 @@
 Newest first. Each entry names the commit that holds it. Work before the
 first entry is in the git history (`git log`).
 
+## 2026-12-09: the dimensions, text, hatching and leaders round wrapped up (`12718f2`)
+
+The round is the six entries below this one: linear and aligned
+dimensions with `stretch`; radius, diameter and angle dimensions with
+`rotate` and `scale`; dimension styles (those three in `12ff937`); text
+(`143d5f1`); hatching (`5a35a38`); and leaders (`12718f2`), committed
+with this entry. No code is changed here.
+
+### What the round added
+
+- Dimensions: `dim` across, up or aligned, `dimradius`, `dimdiameter`
+  and `dimangular`. The number is worked out from the drawing each time
+  it is drawn, and a dimension is attached to what it measures, so it
+  follows a move, a stretch, a trim or a scale.
+- Dimension styles: `dimstyle`, with arrow size, text height, gap,
+  decimals and units (millimetres or inches, decimal or fractional), and
+  a panel for them.
+- `stretch`, `rotate` and `scale`.
+- Text: a stroke font inside the drawing, `text`, `mtext` for a note of
+  several lines, and `textedit`.
+- Hatching: `hatch` finds the area a point is in, leaves holes clear,
+  rules it with lines or fills it, and stays tied to its boundary. An
+  area that is open is refused with its gaps named and ringed.
+- Leaders: `leader`, an arrow on a shape, one or two more points and a
+  note, in the current dimension style, tied to the shape so that the
+  leader and its note go where the shape goes.
+
+### Checked
+
+- The whole suite, run again at the end: 779 unit tests and 70
+  real-window tests pass, and the build gives no warning. Nothing failed,
+  so nothing was fixed. The round began at 535 and 46.
+- Each of the 62 scripts in `examples/` is played by a test (60 by the
+  window tests, `picking.cmd` and `hatch-stretched.cmd` by unit tests),
+  and each of the 17 `tests/drive_*.sh` is run by a window test. The
+  round began with 41 scripts and 11 drivers.
+- `FEATURES.md` against what the round built: each piece was ticked as
+  it was made (199 boxes ticked, 130 before the round), so no box
+  changed now.
+- Four of the open boxes tried in the program, to see that they are
+  open: `mirror` is no command; `dimangular` pointed at an arc is
+  refused; `undo` after a leader and after a `rotate` is no command; a
+  line of a script that begins with `#` is skipped where a text is asked
+  for.
+
+### Changed
+
+- Section 6 of `FEATURES.md` is headed `Dimensions, text, hatching and
+  leaders`; it was `Dimensions and text`.
+- Two sentences under Known limits in `DESIGN.md` were out of date and
+  are put right: `undo` is inside eleven commands, not only `line` and
+  `polyline`, and of `rotate`, `mirror` and `scale` only `mirror` is
+  missing.
+
+### Not done, now listed in `FEATURES.md`
+
+Listed already, each when its piece was made: the angle an arc spans
+and angles of more than 180 degrees; a leader note of several lines; the
+fill, angle or spacing of a hatch changed afterwards. With them, what
+the six entries below name under this heading.
+
+Newly listed, in twelve new boxes and one that was widened. Each of
+these was written down in `DESIGN.md` or in an entry below as a limit
+or a choice, and had no box:
+
+- Undo for `rotate`, `scale`, `stretch`, a dimension, a text, a
+  `textedit` and a change to a dimension style; a hatch is taken back
+  only until `hatch` ends, and a leader not at all once its note is
+  typed.
+- `help` with room for every command and its short name. Short names
+  were left out of its six lines four times in this round.
+- A dimension on a corner that two objects share follows the one drawn
+  first, and a width measured to the corner of two separate lines reads
+  less once `fillet` rounds that corner.
+- Dimensions are laid out again whenever they are drawn or pointed at:
+  5 ms a mouse move with 2000 of them.
+- Two arcs of one circle are not told apart when a radius or a diameter
+  looks for its arc after a join or an explode.
+- An angle with one of its lines deleted keeps the end on a shared
+  corner attached to the line that is left.
+- A unit for the drawing: a style in inches takes it to be in
+  millimetres.
+- A number is rounded from the 9 decimals `list` shows, not from the
+  whole measurement.
+- The dimension style panel leaves the layer panel rows for eight layers
+  where it had nineteen.
+- The style of a leader, with that of a dimension, in `match` and the
+  properties panel.
+- In a script, a text that begins with `#` or `!` has to be on the line
+  of its command.
+- A ruling that has grown past 5000 lines is drawn with every second or
+  third line.
+- An arrowhead is drawn its full length on a first stretch of a leader
+  that is shorter than it.
+
+## 2026-12-09: leaders (`12718f2`)
+
+### Added
+
+- `leader` (`le`): a note with an arrow to a shape. The shape is pointed
+  at, then the next point of the line is given, then one more or Enter,
+  then the note, which is the rest of the typed line as it is. `leader
+  49,-3 58,-12 62,-12 Ø8 THRU 2 PLACES` on one line does the same; with
+  one point after the arrow the word `note` goes on to the note. `undo`
+  takes a point back.
+- The arrow lands on the point of the shape's outline nearest the click
+  or the typed point. A snap in reach that is on a shape is taken
+  exactly. A typed point means the nearest line, arc, circle or
+  polyline, however far, past any text, dimension or hatching.
+- The leader is drawn in the current dimension style: the arrowhead as
+  long, the note as high and the gap before the note as wide as the
+  style says. It stays in that style, changes when the style does, and
+  `dimstyle put`, `dimstyle list` and `dimstyle delete` treat it as they
+  treat a dimension, counting it as a leader.
+- The note is level, beside the last point: to its right, or ending at
+  it when the line comes from the right.
+- While the shape is asked for, the one under the mouse is marked; then
+  the leader is shown dashed to the next point, and with its note while
+  that is typed.
+- The arrow is tied to the shape. Moved, scaled, rotated or stretched,
+  the shape takes the whole leader along by as much as the arrow point
+  went; a move takes it by the same amount to the digit. A trim or an
+  extend that leaves the spot leaves the leader; one that cuts the spot
+  away takes the arrow to the new end. Broken, exploded, joined or with
+  a corner rounded, the shape keeps its leader on the piece that has
+  the spot.
+- A leader moved on its own keeps its arrow on the shape and has the
+  rest where it was put, and says so. Copied or arrayed with its shape,
+  the copy is tied to the copy. When the shape is deleted the leader
+  stays as drawn, tied to nothing, and says so once.
+- `textedit` pointed at a leader, or started with one selected, asks for
+  the new words of its note.
+- `list` prints a leader with its note, its points, its length, the
+  sizes its style gives it, and the object its arrow is on.
+- `examples/leader.cmd` ([picture](docs/leader.png)): the hatched
+  bracket with a leader to the hole in its strap.
+  `examples/leader-moved.cmd` ([picture](docs/leader-moved.png)), played
+  after it: the hole moved 12 to the left, the leader with it.
+  `examples/leader-clicks.cmd` ([picture](docs/leader-clicks.png)): two
+  leaders drawn with the mouse, a bore moved, a third leader begun.
+  `examples/leader-refused.cmd`: nineteen refusals; exit status 1 on
+  purpose.
+
+### Changed
+
+- `help` names `leader`. To make room its first line no longer begins
+  with `Draw:`; the second still begins with `Edit:`.
+- `dimstyle put` with nothing it can change now says `only a dimension
+  or a leader has a style`, where it said `only a dimension has a
+  style`.
+- `textedit` pointed at an object that is neither a text nor a leader
+  says that it changes what `text` and `mtext` have written `and the
+  note of a leader`.
+
+### Decided on the way, and easy to change
+
+- An arrow has to be on a line, an arc, a circle or a polyline. A click
+  on a text, a dimension, a hatch or another leader, with no shape in
+  reach, is refused; a click on empty space says `Nothing there.`
+- A typed arrow point means the nearest shape however far, as a typed
+  point does for `dimradius`. Of two shapes equally near, the one drawn
+  later.
+- The whole leader goes along with its shape. It is not pulled out of
+  shape with the note left where it was.
+- The same holds for `stretch` when only the arrow point is in the box
+  with the side it is on: the note goes along. With a bend or the note
+  in the box and the shape out of it, those points move and the arrow
+  stays.
+- A leader moved alone keeps its arrow where it was on the shape. If it
+  is moved so that its arrow point is again on the shape (slid along a
+  side), the arrow is taken to be there.
+- The note is one line and always level; `rotate` leaves it level.
+  `scale` leaves the arrowhead and the note at the sizes of the style.
+- An arrowhead is drawn its full length also on a first stretch that is
+  shorter than it.
+- `textedit` on a leader changes the words and ends; the height is the
+  style's.
+
+### Not done, now listed in `FEATURES.md`
+
+- A note of several lines, a level stretch added by itself, other
+  arrowheads.
+- A leader that points at nothing or at a text; one tied again after its
+  shape was deleted.
+- An arrow that goes back when the trim that cut its spot away is
+  undone inside `trim`.
+- Leaders shown following in the dashed outline of a move or a stretch.
+
+### Inside
+
+- `leader.rs`: `Spot` (a side of a shape and how far along it),
+  `nearest`, `at`, `shift` (a shape moved as a whole, and by how much),
+  `went` (where the spot is once the shape has changed), `fault`.
+- `dimension::leader_layout`, `leader_text_at`.
+- `Entity::Leader { points, text, style }`; `Entity::is_leader`;
+  `annotates`, `style` and `restyle` cover it. `Drawing::tie_leader`,
+  `leader_on`, `leader_notes`; `follow` brings leaders up to date after
+  hatches (`follow_leaders`); `tie_copies` ties a copy to the copy of
+  its shape.
+- `commands/leaders.rs`: `Cmd::Leader`, `Active::Leader`.
+- `Drawing::pick_text` takes leaders too, for `textedit`.
+- `tests/drive_leader.sh`.
+- 779 unit tests and 70 real-window tests, up from 747 and 66.
+
+## 2026-12-09: hatching (`5a35a38`)
+
+### Added
+
+- `hatch` (`h`, `bh`): a point, clicked or typed, and the area it is in
+  is hatched; then the next, until Enter. `hatch lines angle 135 spacing
+  2 30,3` on one line does the same.
+- The area is found from the point: as far as the lines, arcs, circles
+  and polylines that can be seen shut it in. They may cross, touch or
+  meet end to end and may run on past where they meet. Whatever is
+  closed inside the area is left clear, with all that is inside it.
+- `solid` fills the area in; `lines` rules it, at the angle `angle`
+  gives and as far apart as `spacing` gives, measured square to the
+  lines. What is set stays set: lines at 45 degrees, 3 apart, to begin
+  with. `undo` takes back the last hatch of this run.
+- Before a click, the outline of the area the mouse is in is shown
+  dashed, holes and all.
+- A hatch is tied to the objects its outline runs along and is worked
+  out again from them after every word and click. A hole scaled or
+  moved, an outline stretched, trimmed or extended: the hatch follows.
+  Moved, rotated or scaled with its boundary it goes along (`rotate`
+  turns its lines, `scale` spreads them); copied or arrayed with it, the
+  copy is tied to the copies. A boundary exploded, joined, broken or
+  filleted keeps its hatch.
+- An area that is not closed is refused, and the message gives each gap:
+  how wide, and from the end of which object to what. The gaps are
+  ringed in red in the drawing until the next point or the end of the
+  command.
+- `list` prints a hatch with its fill, its area, how many sides and
+  holes its outline has, how many lines it is drawn as, and what it is
+  tied to.
+- `examples/hatch.cmd` ([picture](docs/hatch.png)): the bracket with its
+  strap ruled round the hole of diameter 8 and the part under the leg
+  filled in. `examples/hatch-scaled.cmd`
+  ([picture](docs/hatch-scaled.png)), played after it: the hole scaled
+  to 10. `examples/hatch-stretched.cmd`
+  ([picture](docs/hatch-stretched.png)), after that: the strap pulled
+  out by 12. `examples/hatch-clicks.cmd`
+  ([picture](docs/hatch-clicks.png)): three areas hatched with the
+  mouse. `examples/hatch-refused.cmd` ([picture](docs/hatch-gap.png)):
+  eighteen refusals, the last a gap that is ringed; exit status 1 on
+  purpose.
+
+### Changed
+
+- A word that follows `layer` and its option on one line is the name of
+  a layer, whatever else it could be. `layer delete HATCH`, with no
+  layer of that name, used to say so; since `hatch` became a command it
+  would have started that command instead. The same goes for the layer
+  the objects of a deleted layer go on: after a layer that has objects,
+  the next word of the line is that layer. Typed by itself at the
+  prompt, the name of a command still starts the command.
+  `examples/layers-housekeeping.cmd` says what it said.
+- A click within reach of a hatch and of another object means the other
+  object, and a typed point as near to both does too.
+- `help` names `hatch`. To make room its first line no longer gives the
+  short names of `circle` and `arc` (`c`, `a`), which work as before.
+
+### Decided on the way, and easy to change
+
+- A hatch whose boundary is opened is left as it is drawn and stays tied:
+  it follows again once the same objects shut an area in, so `undo`
+  inside `trim` gives it back. Only when an object of its outline is
+  deleted is it tied to nothing for good.
+- A hole deleted is filled. A hole moved out of the area is no hole,
+  and is one again when it is moved back.
+- A hatch moved, rotated or scaled without its boundary stays in the
+  boundary and says so; its lines go along, turn or spread.
+- An object drawn inside a hatched area afterwards is not a hole in it.
+- The lines are laid out from 0,0, so that hatches side by side line up.
+- An area that has a hatch of the same fill already is refused; one of
+  another fill is hatched over it.
+- A ruling of more than 5000 lines across its area is refused.
+- Two ends nearer than a billionth of the size of the drawing meet.
+- Hatches are drawn first, under everything else. A selected solid one
+  is tinted, not painted in the selection colour.
+- A window takes a hatch when its whole area is inside; a crossing box
+  takes a ruled one where a line of it is and a solid one anywhere in it.
+- `stretch` moves a hatch whole when all of it is in the box, and
+  otherwise leaves it to follow its boundary.
+
+### Not done, now listed in `FEATURES.md`
+
+- Changing the fill, angle or spacing of a hatch that is there.
+- Named patterns, crossed lines, dashed lines; an origin for the lines.
+- An area given by its objects; a hatch that takes in what is drawn in
+  it later, or is tied again after an object of its outline is deleted.
+- Text and dimensions kept clear of the lines of a hatch.
+
+### Inside
+
+- `region.rs`: `Map::of` cuts the shapes where they meet and walks the
+  areas; `Area` (`loops` of `Piece`s, `size`, `holds`, `objects`);
+  `Map::area_at`, `Map::gaps`.
+- `hatch.rs`: `Fill`, `outline`, `Scan` (where a level line crosses the
+  outlines), `inside`, `inner_point`, `strokes`, `lines_across`, `area`,
+  `holes`.
+- `Entity::Hatch { loops, fill, origin }`; `Entity::is_hatch`;
+  `annotates` covers it. `Drawing::outlines`, `add_hatch`,
+  `boundary_of`, `hatch_waits`, `hatch_notes`; `follow` brings hatches
+  up to date before dimensions (`follow_hatches`, `area_again`).
+- `commands/hatches.rs`: `Cmd::Hatch`, `Active::Hatch`;
+  `Commands::hatch_gaps`; the map is kept between points and made again
+  when the drawing differs.
+- `render.rs`: `fill_area`, the ring round a gap; hatches drawn before
+  the other objects.
+- `tests/drive_hatch.sh`.
+- 747 unit tests and 66 real-window tests, up from 694 and 62.
+
+## 2026-12-09: text (`143d5f1`)
+
+### Added
+
+- `text` (`dt`): one line of text. It asks for the point it is written
+  from, its height, the angle it reads at and then the text, and all of
+  it fits on one line: `text 10,20 3.5 45 SLOT 4 WIDE`. Once the angle is
+  known the rest of the typed line is the text as it was typed, spaces
+  and all; no word of it is an option, a point or a command.
+- `left`, `centre` or `right` before the point says which point of the
+  baseline it is. The height and the angle can be pointed out: a point
+  as far from the first as the text is high, and a point the way it
+  reads, so two clicks on the ends of a line lay a label along it. Enter
+  gives the height of the last text and no angle.
+- `mtext` (`mt`): a note of several lines, one for each line typed,
+  ended by Enter on an empty line. It is in the drawing from its first
+  line on. Lines are 1.6 heights apart and justified about the point.
+- `°`, `Ø` and `±`, typed as they are or as `%%d`, `%%c` and `%%p`. `ø`,
+  `⌀` and `º` are taken for the signs they are typed for.
+- The font of the drawing has the capitals, the small letters, the
+  digits and the signs of a keyboard, in strokes, each as wide as it is.
+  A character it has not got is refused by name.
+- While it is typed, a text is shown dashed where it will be written.
+- `textedit` (`ted`, `ed`): a text is pointed at (or is the one object
+  selected), then `text` or `line 2` and new words, `add` and a line,
+  `remove 2`, `height 5`, `angle 30` or `angle` and a point, `left`,
+  `centre` or `right`, one after another until Enter.
+- A text is selected, moved, copied, rotated, scaled, stretched,
+  arrayed, deleted, listed, put on a layer and given properties like any
+  object. `rotate` adds to its angle and `scale` multiplies its height.
+- `list` prints a text with what it says, its point, justification,
+  height, angle and width, and a note with a line for each of its own.
+- `examples/text.cmd` ([picture](docs/text.png)): the bracket with a
+  label written level over its slot and turned 45 degrees with the leg,
+  and a note of five lines that is moved, scaled and changed.
+  `examples/text-clicks.cmd` ([picture](docs/text-clicks.png)): a label
+  laid along a line and a note placed with the mouse, and both changed.
+  `examples/text-refused.cmd`: twenty-two refusals, exit status 1 on
+  purpose.
+
+### Changed
+
+- `help` names `text`, `mtext` and `textedit`. To make room its first two
+  lines no longer give the short names of `polyline`, `rectangle`, `trim`
+  and `extend` (`pl`, `rec`, `tr`, `ex`), which work as before and are in
+  the table of `README.md`.
+- The window's own font has `±`, `ø` and `º`.
+- The messages that refuse to break, offset, fillet or chamfer a
+  dimension have one for a text beside them.
+
+### Decided on the way, and easy to change
+
+- A text of one line and a note are one kind of object: a line added to
+  a text makes a note of it.
+- The height is that of a capital. Lines of a note are 1.6 heights
+  apart.
+- A text turned half way round is upside down: it is not turned back to
+  read from the left as the number of a dimension is.
+- Enter with no text typed is refused and the command keeps asking; Esc
+  leaves. For a note Enter ends it once it has a line.
+- `textedit` refuses a change that changes nothing (the same words, the
+  same height), as `rotate` refuses a turn of nothing.
+- In `textedit`, `line` is the option, not the command `line`: any other
+  command name typed there ends `textedit` and starts that command.
+- A typed point given to `textedit` means the text nearest to it,
+  however far, so that a script does not depend on the zoom.
+- A window takes a text when what is written is inside it; a click finds
+  it anywhere on one of its lines, a third of the height below the
+  baseline included.
+
+### Not done, now listed in `FEATURES.md`
+
+- The old words put in the command line by `textedit` to be corrected.
+- An empty line in a note, a note wrapped to a width, top and middle
+  justification.
+- Other fonts, accents, text styles.
+- A snap onto the point of a text; its height and angle in the
+  properties panel and in `match`; a note exploded into lines.
+
+### Inside
+
+- `stroke.rs`: the glyphs, moved from `dimension.rs` and written as
+  strings of points read once into a table; `has`, `width`, `write`. The
+  digits and the signs dimensions use are stroke for stroke as they
+  were.
+- `text.rs`: `Justify`, `Layout`, `layout`, `line_point`, `width`,
+  `typed` (the codes), `fault`, `height_fault`, `turned`.
+- `Entity::Text { at, height, angle, justify, lines }`; `Entity::is_text`,
+  `annotates`, `written`, `strokes`; `Drawing::pick_text`. `annotates`
+  takes the place of `is_dimension` where a dimension and a text are
+  treated alike: snaps, line types, what a dimension command passes
+  over.
+- `commands/texts.rs`: `Cmd::Text`, `MText`, `TextEdit`, `Active::Text`;
+  `Commands::writing`. `submit` hands the rest of a line to a command
+  that asks for the words of a text (`words_at`, `text_takes_line`).
+- `tests/drive_text.sh`.
+- 694 unit tests and 62 real-window tests, up from 665 and 58.
+
+## 2026-12-09: dimension styles (`12ff937`)
+
+### Added
+
+- Dimension styles. A style has a name and five settings: the length of
+  the arrowheads, the height of the text, the gap between the dimension
+  line and the text, a number of decimals, and units, which are
+  millimetres or inches and decimal or fractional. Every dimension is
+  drawn in one. `Standard` is always there and is how dimensions were
+  drawn until now: arrow 3, text 3.5, gap 1, 9 decimals, mm decimal.
+- `dimstyle` (`dst`), one option to a line as with `layer`: `new` and a
+  name makes a copy of the current style; `set` says which style new
+  dimensions are drawn in; `arrow`, `text`, `gap`, `decimals` and `units`
+  take the name of a style and a value; `rename`; `delete`, with the
+  style its dimensions take if it has any; `put` draws the selected
+  dimensions in a style; `panel on`, `off` or `auto`; `list`. Alone it
+  lists the styles and asks.
+- A style changed is given at once to every dimension drawn in it, and
+  the report says how many. A copy of a dimension is in the style of the
+  original.
+- Rounding is in the writing only. A dimension measures what its points
+  say each time it is drawn; its style rounds that to write it, a half
+  going up, in decimal on the number as `list` shows it. With more
+  decimals again the number is what it was. `list` gives both when they
+  differ: `reads 56.9 (measures 56.911688245)`.
+- Inches: the length divided by 25.4, with `"` after it. Fractions: a
+  whole number and a fraction in its lowest terms, to the nearest of as
+  many halvings as the style has decimals, so 4 is sixteenths: `2 5/8"`.
+  An angle is in decimal degrees in every style.
+- The dimension style panel, under the layer panel once the drawing has
+  a style besides `Standard`: a row for each style, which a click makes
+  the current one; the five settings of the current style, each between
+  arrowheads that step it and with a value that is asked for when
+  clicked; and the buttons New, Rename and Delete. Each click is the
+  line of `dimstyle` it stands for.
+- `list` names the style of a dimension once there is more than one
+  style: `object 20 of 20, on layer DIMS, in style INCH: ...`.
+- `examples/dimstyle.cmd` ([picture](docs/dimstyle.png)): the bracket
+  dimensioned side by side in a style of millimetres to one decimal and
+  a style of inches as fractions to a sixteenth with larger text and
+  arrowheads; then the hole of each is scaled by 1.6 and the slotted leg
+  of each rotated 15° further, as in `examples/dims-bracket.cmd`, and the
+  dimensions follow in both styles: `Ø8` and `Ø5/16"`, `45°` and `45°`.
+  `examples/dimstyle-clicks.cmd`
+  ([picture](docs/dimstyle-clicks.png)): the panel worked by clicks.
+  `examples/dimstyle-refused.cmd`: twenty-three refusals, exit status 1
+  on purpose.
+
+### Changed
+
+- The layer panel is shown when the drawing has a dimension style
+  besides `Standard`, as well as when it has a layer besides `0`: the
+  dimension style panel is part of its column. `layer panel off` hides
+  both.
+- With the dimension style panel shown the layer panel is that much
+  lower: at 1280 by 800 and three styles it has rows for eight layers
+  where it had nineteen.
+- `help` names `dimstyle` on its third line, which has lost its indent
+  and the short name of `layer` to make room.
+- The messages of a radius or an angle that has come loose give what it
+  reads as its style writes it.
+
+### Decided on the way, and easy to change
+
+- The drawing is taken to be in millimetres, so a style in inches
+  divides by 25.4.
+- "Gap" is the space between the dimension line and the text. The
+  offsets of the extension lines are the same in every style.
+- In a fractional style the decimals count halvings, as AutoCAD's
+  precision does: one setting, not two.
+- Zeros at the end of a number are not written, as before.
+- A new style is not made the current one: `dimstyle set` does that, as
+  `layer set` does for a new layer.
+- After a name that cannot be, `dimstyle new` and `dimstyle rename` end;
+  `layer new` asks again. Asked again, the next line of a script would
+  be taken for the name.
+- A change to a style redraws its dimensions on a locked layer like any
+  others: it is the style that is changed, not the objects.
+
+### Not done, now listed in `FEATURES.md`
+
+- A setting of its own for one dimension; `match` and the properties
+  panel for the style of a dimension.
+- Zeros kept at the end, decimals of their own for angles, feet and
+  inches, tolerances.
+- The offsets of the extension lines as settings, and a scale for a
+  whole style.
+
+### Inside
+
+- `dimstyle.rs`: `Style`, `Named`, `Setting`, `Unit`, `Form`;
+  `Style::length`, `degrees`, `stepped`, `text`; `size_fault`,
+  `decimals_named`, `unit_named`, `name_fault`.
+- The three dimension entities have a field `style`, a copy of the
+  settings of their style with its number; `Entity::style`, `restyle`,
+  `measures`. Every function of `dimension.rs` that writes a number or
+  lays out a dimension takes the style; the constants `TEXT_HEIGHT` and
+  `ARROW` are gone. The strokes gained a space, `/` and `"`.
+- `Drawing`: `dim_styles`, `dim_current`, `style_now`, `styled`,
+  `find_style`, `style_of`, `drawn_in`, `add_style`, `set_dim_current`,
+  `rename_style`, `set_style`, `put_in_style`, `remove_style`. `Filing`
+  holds the styles and the settings of each dimension, so a refused line
+  puts them back.
+- `commands/dimstyles.rs`: `Cmd::DimStyle`, `Active::Style`,
+  `style_click`, `setting_click`, `style_button`; `Commands::preview`
+  shows a dimension in the style that was current when its command
+  began.
+- `app.rs`: `Layout::with_panels` and `Layout::styles`; `style_rows`,
+  `setting_rows`, `style_buttons`. `render.rs`: `draw_styles`, and
+  `draw_button` shared with the layer panel. `listing::reading`.
+- `tests/drive_dimstyle.sh`.
+- 665 unit tests and 58 real-window tests, up from 622 and 54.
+
+## 2026-12-09: radius, diameter and angle dimensions, rotate and scale (`12ff937`)
+
+### Added
+
+- `dimradius` (`dra`) and `dimdiameter` (`ddi`): a circle, an arc or an
+  arc side of a polyline is pointed at, then the text is placed. The
+  number has `R` or `Ø` before it. The line lies along the way from the
+  centre to the text: outside the circle a radius runs from the circle to
+  the text and a diameter right across it; inside, a radius runs from the
+  centre. An arc is carried on to an arrowhead that lies past its end.
+- `dimangular` (`dan`): two lines or straight sides of polylines are
+  pointed at, then the arc is placed, and the place says which of the
+  four angles between them is measured. After Enter, or `c`, a corner
+  and a point on each side are given instead. The number is in degrees,
+  to 9 decimals, with `°` after it, outside the middle of the arc.
+- Both stay attached. A radius or a diameter is tied to the circle or arc
+  itself and reads its radius as it now is; after a join, an explode or
+  another rounded corner it goes to the arc with the same centre and
+  radius; when that is deleted it stays, reads what it read, and the
+  report says so. An angle is tied by four points, two on each line, by
+  the rules the points of `dim` have, and remembers which of the four
+  angles it is by the way along each line from the corner.
+- Lines made parallel after the angle was drawn leave the dimension its
+  number, 0° or 180°, without an arc, until they are no longer parallel.
+- The text of a radius goes along with its circle and stays outside it
+  when the circle grows; the arc of an angle stays as far from the corner
+  and as far round in proportion.
+- `rotate` (`ro`): the selection turned about a base point by a typed
+  angle, or by a point in that direction, shown dashed before the click.
+  `scale` (`sc`): the selection made so many times the size about a base
+  point. Both ask what to act on first if nothing is selected.
+- `list` on these says what they read, their centre or corner, and what
+  they are attached to.
+- `examples/dims-bracket.cmd` ([picture](docs/dims-bracket.png)): a
+  slotted bracket with a radius, a diameter and an angle, and a copy of
+  it whose hole is scaled and whose leg is rotated, with the dimensions
+  following: Ø5 becomes Ø8 and 30° becomes 45°.
+  `examples/dims-bracket-clicks.cmd`
+  ([picture](docs/dims-bracket-clicks.png)): the same kinds by clicks.
+  `examples/dims-bracket-refused.cmd`: twelve refusals, exit status 1 on
+  purpose.
+
+### Changed
+
+- `dim` pointed at a circle now names `dimradius` and `dimdiameter` in
+  its refusal, where it said they were not built.
+- When `dim` asks for an object, a click on a spot where a dimension lies
+  on something that can be measured takes that, and so does a typed point
+  that is on both. Before, the dimension was taken and refused.
+- `help` names `dra`, `ddi`, `dan`, `rotate` and `scale`. To make room in
+  its six lines, `list`, `zoom`, `pan`, `delete`, `fillet`, `chamfer`,
+  `properties` and `match` are shown without their short names, and
+  `chamfer` is on the third line.
+- The window's font has `Ø`.
+- What is kept beside a dimension has room for four ties where it had
+  two, and keeps the dimension as it was last brought up to date in place
+  of three points (`Hold`); `Drawing::ties` gives four.
+- The test that plays every example alone expects layers from
+  `dims-bracket.cmd` too.
+
+### Decided on the way, and easy to change
+
+- An angle is one of the four between two lines, a corner and two points
+  included: never more than 180 degrees.
+- A radius or a diameter is a kind of dimension of its own, tied to a
+  whole circle or arc, and not two points: the number is the object's own
+  radius, and stays right when the object is scaled.
+- Deleting one of two lines that share a corner leaves the corner end of
+  the angle attached to the line that is left, by the rule for points.
+- `rotate` and `scale` refuse a turn of nothing and a factor of 1.
+
+### Not done, now listed in `FEATURES.md`
+
+- The angle an arc spans, and angles of more than 180 degrees.
+- A centre mark, level text on a bent line, a number moved along its arc.
+- `mirror`; `rotate` and `scale` by reference.
+- A dimension style, as before.
+
+### Inside
+
+- `Entity::Radial`, `Entity::Angular`, `Curve`, `On::Round`, `On::Side`;
+  `Entity::drawn`, `reads`, `is_dimension`, `curve_on`, `curves`.
+- `Drawing::follow` for the three kinds, `curve_now`, `text_after`,
+  `arc_after`, `tie_to_curve`, `pick_to_measure`;
+  `select::nearest_to_measure`.
+- `dimension.rs`: `round_layout`, `angle_layout`, `corner`, `sector`,
+  `angle`, `arc_of`, `place_in_angle`, `placed_in_angle`, and the strokes
+  of `R`, `Ø` and `°`.
+- `array::turned`, `array::scaled`; `intersect::crossing` is public.
+- `commands/dims.rs`: `round_pick`, `round_place`, `angle_pick`,
+  `angle_point`, `angle_place`, `turn`, `resize`; `Cmd::DimRadius`,
+  `DimDiameter`, `DimAngular`, `Rotate`, `Scale`; `Active::DimRound`,
+  `DimAngle`, `Turn`, `Resize`; `Edit::Rotate`, `Edit::Scale`.
+- `tests/drive_dim_angles.sh`.
+- 622 unit tests and 54 real-window tests, up from 580 and 50.
+
+## 2026-12-09: linear and aligned dimensions, and stretch (`12ff937`)
+
+### Added
+
+- `dim` (`dli`, `dimlinear`): two points, then where the dimension line
+  goes. Put above or below the points it measures across, beside them
+  up; `h`, `v` and `a` say level, upright or aligned instead, at any
+  prompt. `dal` (`dimaligned`) starts aligned. After Enter at the first
+  prompt, or `o`, a line, an arc or a side of a polyline is pointed at
+  and its two ends are measured.
+- The number is not stored: it is the distance between the two points
+  whenever the dimension is drawn or listed, to 9 decimals with no zeros
+  at the end, and across and up it is taken in decimal.
+- A dimension stays attached. Each point is tied to the end, corner or
+  centre it is exactly on, of an object that is known by a number it
+  keeps for good and not by its place in the drawing. After every word
+  and click each tie is looked up again: the point goes where its end,
+  corner or centre went; stays, on the piece that has it, after a break,
+  a trim through the middle, an explode or a join; goes to the nearer new
+  corner, and of two equally near to the one that keeps the number, when
+  its corner is rounded or cut off; and comes loose, with a report and
+  the dimension left where it is, when what it was on is deleted and
+  nothing else is on the spot.
+- The dimension line goes along with a shape that is moved, selected or
+  not, and stays where it was put when the shape is only stretched; an
+  aligned one stays as far beside its two points as it was.
+- A dimension copied or arrayed with what it measures is attached to the
+  copies. Turned a quarter in an array, across becomes up.
+- `list` on a dimension says what it reads, its points, its dimension
+  line and what each point is attached to, or that it is free.
+- `stretch` (`str`): the two corners of a box, a base point and a second
+  point. Ends, corners and centres in the box move; an arc with one end
+  in it is left and named; what is locked is left and counted. What would
+  move is shown dashed.
+- `examples/dims.cmd` ([picture](docs/dims.png)): a plate with four
+  dimensions, and a copy of it moved and stretched with its dimensions
+  following. `examples/dims-clicks.cmd`
+  ([picture](docs/dims-clicks.png)): the same kind of thing by clicks.
+  `examples/dims-refused.cmd`: ten refusals, exit status 1 on purpose.
+
+### Changed
+
+- `help` names `dim` and `stretch`. To make room, `break` is on its third
+  line, `shot` is on the first and `quit` ends the third, the first line
+  has one space between commands, and `rectangle` is shown with its short
+  name `rec`.
+- The test that plays every example alone now expects layers from
+  `dims.cmd` as well as from `layers.cmd`: it puts its dimensions on one.
+
+### Decided on the way, and easy to change
+
+- Deleting what a dimension is on leaves the dimension, with that point
+  free, and says so. It does not delete the dimension: there is no undo
+  for `delete`, and nothing that was not selected is removed.
+- A point is attached wherever it is exactly on an end, a corner or a
+  centre, typed points included; a typed point is still never moved.
+- The number has up to 9 decimals, as `list` has for a length. The number
+  of decimals belongs to a dimension style, which is not built.
+- `stretch` has no one-letter name: `s` is an option of `polyline`, and
+  typed in the middle of a polyline it must go on being refused there
+  and not start another command.
+
+### Not done, now listed in `FEATURES.md`
+
+- Radius, diameter and angle dimensions; a style; letters for `text`.
+- Points attached to the middle of a side or to a crossing, and a way to
+  attach a free point again.
+- Dimensions shown following in the dashed outline of a move before the
+  click.
+- `stretch` of an arc by one end, or acting on the selection.
+
+### Inside
+
+- `Entity::Dimension`, `src/dimension.rs` (`Measure`, `measure`, `feet`,
+  `across_or_up`, `layout`, the digits).
+- `Drawing`: `ids`, `holds` (`Tie`, `On`, and the points as last brought
+  up to date), `tie_at`, `tie_to`, `tie_copies`, `follow`, `line_after`.
+- `select::stretched`; `src/commands/dims.rs` (`attach`, `dim_pick`,
+  `dim_place`, `stretch`); `Cmd::Dim`, `Cmd::DimAligned`, `Cmd::Stretch`,
+  `Active::Dim`, `Active::Stretch`.
+- `listing::attached`; `tests/drive_dims.sh`.
+- 580 unit tests and 50 real-window tests, up from 535 and 46.
+
 ## 2026-12-09: the layers round wrapped up
 
 The round is the seven entries below this one: layers (`20b454b`), line

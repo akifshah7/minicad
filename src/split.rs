@@ -171,7 +171,8 @@ fn real(piece: &Entity) -> bool {
 pub fn split(entity: &Entity, first: Point, second: Option<Point>) -> Result<Change, Why> {
     let tol = rounding(entity);
     match *entity {
-        Entity::Polyline { .. } => Err(Why::Outline),
+        // A dimension or a text is refused by the command before it asks here.
+        Entity::Polyline { .. } | Entity::Dimension { .. } | Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Hatch { .. } | Entity::Leader { .. } => Err(Why::Outline),
         Entity::Circle { center, radius } => {
             let one = on_circle(center, radius, first, tol).ok_or(Why::Center(first))?;
             let Some(second) = second else { return Err(Why::Whole) };

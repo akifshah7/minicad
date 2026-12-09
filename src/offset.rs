@@ -180,6 +180,8 @@ pub fn offset(entity: &Entity, how: Reach, toward: Point) -> Result<Made, Why> {
             plain(shape, (wide - radius).abs())
         }
         Entity::Polyline { verts, closed } => outline(entity, verts, *closed, how, toward, on),
+        // A dimension, a text or a hatch is not an outline; the command says so before it asks here.
+        Entity::Dimension { .. } | Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Hatch { .. } | Entity::Leader { .. } => Err(Why::NoShape),
     }
 }
 

@@ -4,9 +4,11 @@
 use crate::app::{App, LOG_LINES, SelectionBox};
 use crate::canvas::{Canvas, Dash, Rect, mix, text_width};
 use crate::commands::LogKind;
-use crate::drawing::Entity;
+use crate::dimstyle::{Form, Style, Unit};
+use crate::drawing::{Entity, Vertex};
 use crate::font;
 use crate::geom::{Point, fmt_exact, fmt_num, fmt_sig};
+use crate::hatch::{self, Fill, Scan};
 use crate::linetype::LineType;
 use crate::props::{BYLAYER, Prop, Summary, VARIES};
 use crate::snap::Mode;
@@ -40,6 +42,11 @@ pub const SNAP: u32 = 0xff6ad5;
 /// The polar guide with its angle, and the dot on the grid point a click
 /// would go to.
 pub const GUIDE: u32 = 0x58e0a8;
+/// A gap in an outline that `hatch` was asked to fill: the ring round it
+/// and the line across it.
+pub const GAP: u32 = 0xff4040;
+/// The least radius of the ring round a gap, in pixels at a UI scale of 1.
+pub const GAP_RING: f64 = 14.0;
 pub const PANEL: u32 = 0x0e1013;
 pub const PANEL_EDGE: u32 = 0x39414a;
 pub const PROMPT_ROW: u32 = 0x1b1f24;
@@ -136,7 +143,36 @@ fn draw_stroke(c: &mut Canvas, view: &View, area: Rect, shape: &Entity, width: f
         Entity::Arc { center, radius, start, end, .. } => {
             c.arc(screen(*center), radius * view.scale, Some((*start, *end)), width, color, dash);
         }
-        Entity::Polyline { .. } => {}
+        Entity::Polyline { .. }
+        | Entity::Dimension { .. }
+        | Entity::Radial { .. }
+        | Entity::Angular { .. }
+        | Entity::Text { .. }
+        | Entity::Hatch { .. }
+        | Entity::Leader { .. } => {}
+    }
+}
+
+/// The area inside the outlines filled in, a row of pixels at a time: a
+/// pixel is filled when its middle is in the area. With `alpha` under 1
+/// the colour is laid over what is there, thinly.
+fn fill_area(c: &mut Canvas, view: &View, area: Rect, loops: &[Vec<Vertex>], color: u32, alpha: f64) {
+    let scan = Scan::of(loops, Point::ORIGIN, 0.0);
+    if scan.high < scan.low {
+        return;
+    }
+    let top = (view.to_screen(Point::new(0.0, scan.high)).1.floor() as i32).max(0);
+    let bottom = (view.to_screen(Point::new(0.0, scan.low)).1.ceil() as i32).min(area.h());
+    for row in top..bottom {
+        let y = view.to_world(0.0, row as f64 + 0.5).y;
+        for pair in scan.cross(y).chunks_exact(2) {
+            let (from, to) = (view.to_screen(Point::new(pair[0], y)).0, view.to_screen(Point::new(pair[1], y)).0);
+            let (first, last) = ((from - 0.5).ceil().max(0.0) as i32, ((to - 0.5).floor().min(area.w() as f64)) as i32);
+            if last >= first {
+                let span = Rect { x0: area.x0 + first, y0: area.y0 + row, x1: area.x0 + last + 1, y1: area.y0 + row + 1 };
+                if alpha < 1.0 { c.tint_rect(span, color, alpha) } else { c.fill_rect(span, color) }
+            }
+        }
     }
 }
 
@@ -164,6 +200,43 @@ fn draw_entity(c: &mut Canvas, view: &View, area: Rect, entity: &Entity, width: 
                 run += side.length() * view.scale;
             }
         }
+        // A dimension, a leader or a text is drawn whole whatever its
+        // layer's line type is: dashes would break up its characters. What
+        // a click would make is dashed like the rest of the rubber band.
+        Entity::Dimension { .. } | Entity::Radial { .. } | Entity::Angular { .. } | Entity::Text { .. } | Entity::Leader { .. } => {
+            let dash = match broken {
+                Broken::Evenly(dash) => Some(dash),
+                _ => None,
+            };
+            for (from, to) in entity.strokes().unwrap_or_default() {
+                draw_stroke(c, view, area, &Entity::Line { a: from, b: to }, width, color, dash);
+            }
+        }
+        // A hatch is its area filled in, or the lines it is ruled with,
+        // whole like the strokes of a dimension. As something a click
+        // would make it is the outline of its area, dashed.
+        Entity::Hatch { loops, fill, .. } => match (broken, fill) {
+            (Broken::Evenly(dash), _) => {
+                for side in hatch::sides(loops) {
+                    draw_stroke(c, view, area, &side, width, color, Some(dash));
+                }
+            }
+            (_, Fill::Solid) => fill_area(c, view, area, loops, color, 1.0),
+            (_, Fill::Lines { .. }) => {
+                for (from, to) in entity.strokes().unwrap_or_default() {
+                    draw_stroke(c, view, area, &Entity::Line { a: from, b: to }, width, color, None);
+                }
+            }
+        },
+    }
+}
+
+/// An object in the colour of what is selected or marked, over the
+/// drawing. A solid hatch is tinted, so that what lies on it still shows.
+fn draw_lit(c: &mut Canvas, view: &View, area: Rect, entity: &Entity, width: f64, color: u32, broken: Broken) {
+    match entity {
+        Entity::Hatch { loops, fill: Fill::Solid, .. } => fill_area(c, view, area, loops, color, 0.5),
+        _ => draw_entity(c, view, area, entity, width, color, broken),
     }
 }
 
@@ -276,7 +349,10 @@ fn draw_drawing_area(c: &mut Canvas, app: &App) {
         let look = app.drawing.look(index);
         Broken::As(look.line_type, width(index), look.scale)
     };
-    for (index, entity) in app.drawing.entities.iter().enumerate().filter(|(index, _)| seen(index)) {
+    // Hatches first, whatever their place in the drawing, so that a solid
+    // one lies under the outlines round it and under what is written on it.
+    let all = || app.drawing.entities.iter().enumerate().filter(|(index, _)| seen(index));
+    for (index, entity) in all().filter(|(_, entity)| entity.is_hatch()).chain(all().filter(|(_, entity)| !entity.is_hatch())) {
         let look = app.drawing.look(index);
         draw_entity(c, view, area, entity, width(index), look.color, broken(index));
     }
@@ -289,10 +365,10 @@ fn draw_drawing_area(c: &mut Canvas, app: &App) {
     // otherwise, over the same dashes.
     let wider = |index: usize| width(index) + 1.0;
     for &index in app.commands.selection().iter().filter(|index| **index < app.drawing.entities.len() && seen(index)) {
-        draw_entity(c, view, area, &app.drawing.entities[index], wider(index), SELECTED, broken(index));
+        draw_lit(c, view, area, &app.drawing.entities[index], wider(index), SELECTED, broken(index));
     }
     for index in app.marked() {
-        draw_entity(c, view, area, &app.drawing.entities[index], wider(index), MARKED, broken(index));
+        draw_lit(c, view, area, &app.drawing.entities[index], wider(index), MARKED, broken(index));
     }
     // What a click would cut off is marked; what it would add is dashed,
     // like anything else a click would draw.
@@ -300,6 +376,25 @@ fn draw_drawing_area(c: &mut Canvas, app: &App) {
         Some((piece, false)) => draw_entity(c, view, area, &piece, 2.0, MARKED, Broken::No),
         Some((piece, true)) => draw_entity(c, view, area, &piece, 1.0, PREVIEW, RUBBER_BAND),
         None => {}
+    }
+    // The words of a text show where they will be written as they are
+    // typed, dashed like anything else that is not in the drawing yet.
+    if let Some(text) = app.commands.writing(&app.input, &app.drawing) {
+        draw_entity(c, view, area, &text, 1.0, PREVIEW, RUBBER_BAND);
+    }
+    // The gaps `hatch` has found in an outline: each ringed, large enough
+    // to see at any zoom, with a line across it.
+    for &(from, to) in app.commands.hatch_gaps() {
+        let s = app.layout.scale as f64;
+        let screen = |p: Point| {
+            let (x, y) = view.to_screen(p);
+            (area.x0 as f64 + x, area.y0 as f64 + y)
+        };
+        let (a, b) = (screen(from), screen(to));
+        let middle = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+        let radius = ((a.0 - b.0).hypot(a.1 - b.1) / 2.0 + 6.0 * s).max(GAP_RING * s);
+        c.line(a, b, 2.0 * s, GAP, None);
+        c.arc(middle, radius, None, 2.0 * s, GAP, None);
     }
 
     if let (Some((mx, my)), Some(aim)) = (app.mouse_in_drawing(), app.aim()) {
@@ -501,20 +596,90 @@ fn draw_layers(c: &mut Canvas, app: &App) {
     // being asked is lit until it is answered.
     let lit = app.commands.layer_button_lit();
     for (button, rect) in app.layer_buttons() {
-        let on = lit == Some(button);
-        let (edge, ink) = if on { (TEXT_PROMPT, TEXT_INPUT) } else { (PANEL_EDGE, TEXT_STATUS) };
-        // The box clears the tallest and the deepest letters by a pixel.
-        let frame = Rect { y0: rect.y0 + 1, y1: rect.y1 - 1, ..rect };
-        if on {
-            c.fill_rect(frame, PROMPT_ROW);
+        draw_button(c, rect, button.label(), lit == Some(button), text_y(rect.y0), s);
+    }
+    c.clear_clip();
+}
+
+/// A button of a panel: its label in a box, lit while the question it
+/// asks is waiting for its answer.
+fn draw_button(c: &mut Canvas, rect: Rect, label: &str, on: bool, text_y: i32, s: i32) {
+    let (edge, ink) = if on { (TEXT_PROMPT, TEXT_INPUT) } else { (PANEL_EDGE, TEXT_STATUS) };
+    // The box clears the tallest and the deepest letters by a pixel.
+    let frame = Rect { y0: rect.y0 + 1, y1: rect.y1 - 1, ..rect };
+    if on {
+        c.fill_rect(frame, PROMPT_ROW);
+    }
+    c.hline(frame.x0, frame.x1, frame.y0, edge);
+    c.hline(frame.x0, frame.x1, frame.y1 - 1, edge);
+    c.vline(frame.x0, frame.y0, frame.y1, edge);
+    c.vline(frame.x1 - 1, frame.y0, frame.y1, edge);
+    let x = (rect.x0 + rect.x1 - label.len() as i32 * font::ADVANCE as i32 * s) / 2 + s / 2;
+    c.text(x, text_y, label, ink, s);
+}
+
+/// What a style writes lengths in, in the few letters its row has room for.
+pub fn style_units(style: &Style) -> &'static str {
+    match (style.unit, style.form) {
+        (Unit::Mm, Form::Decimal) => "mm",
+        (Unit::Mm, Form::Fractional) => "mm frac",
+        (Unit::Inch, Form::Decimal) => "inch",
+        (Unit::Inch, Form::Fractional) => "inch frac",
+    }
+}
+
+/// The dimension style panel: one row for each style, with the mark of
+/// the current one, its name and what it writes lengths in; under them the
+/// five settings of the current style, each between the arrowheads that
+/// step it down and up; and the buttons at the foot.
+fn draw_styles(c: &mut Canvas, app: &App) {
+    let l = app.layout;
+    let (area, s) = (l.styles, l.scale);
+    let Some(settings) = app.settings_heading_row() else { return };
+    c.set_clip(area);
+    c.fill_rect(area, PANEL);
+    c.vline(area.x0, area.y0, area.y1, PANEL_EDGE);
+    c.hline(area.x0, area.x1, area.y0, PANEL_EDGE);
+    let text_y = |row_top: i32| row_top + (l.line_h - font::GLYPH_H as i32 * s) / 2;
+    let top = area.y0 + l.pad / 2 + 1;
+    let left = area.x0 + 1 + l.pad;
+    c.text(left, text_y(top), &app.style_heading(), TEXT_STATUS_DIM, s);
+    c.hline(area.x0 + 1, area.x1, top + l.line_h - 1, PANEL_EDGE);
+    let styles = app.drawing.dim_styles();
+    for row in app.style_rows() {
+        let named = &styles[row.style];
+        let current = row.style == app.drawing.dim_current();
+        if current {
+            c.fill_rect(Rect { y1: row.row.y1 - 1, ..row.row }, PROMPT_ROW);
+            // An arrowhead pointing at the style new dimensions are drawn in.
+            let (x, mid) = (row.mark.x0, (row.mark.y0 + row.mark.y1) / 2);
+            for step in 0..3 * s {
+                c.vline(x + step, mid - (3 * s - step), mid + (3 * s - step) + 1, TEXT_PROMPT);
+            }
         }
-        c.hline(frame.x0, frame.x1, frame.y0, edge);
-        c.hline(frame.x0, frame.x1, frame.y1 - 1, edge);
-        c.vline(frame.x0, frame.y0, frame.y1, edge);
-        c.vline(frame.x1 - 1, frame.y0, frame.y1, edge);
-        let label = button.label();
-        let x = (rect.x0 + rect.x1 - label.len() as i32 * font::ADVANCE as i32 * s) / 2 + s / 2;
-        c.text(x, text_y(rect.y0), label, ink, s);
+        let color = if current { TEXT_INPUT } else { TEXT_STATUS };
+        c.text(row.name.x0, text_y(row.row.y0), head(&named.name, row.name.w(), s), color, s);
+        c.text(row.units.x0, text_y(row.row.y0), style_units(&named.style), TEXT_STATUS_DIM, s);
+    }
+    // The settings are those of the current style, whichever rows are in view.
+    c.hline(area.x0 + 1, area.x1, settings.y0 - 1, PANEL_EDGE);
+    c.text(left, text_y(settings.y0), head(&app.settings_heading(), area.x1 - l.pad - left, s), TEXT_STATUS_DIM, s);
+    c.hline(area.x0 + 1, area.x1, settings.y1 - 1, PANEL_EDGE);
+    let style = app.drawing.style_now();
+    let asked = app.commands.style_setting_lit(&app.drawing);
+    for row in app.setting_rows() {
+        // The setting whose value is being asked for is lit until it is given.
+        if asked == Some(row.setting) {
+            c.fill_rect(Rect { y1: row.row.y1 - 1, ..row.row }, PROMPT_ROW);
+        }
+        c.text(row.label.x0, text_y(row.row.y0), row.setting.label(), TEXT_STATUS_DIM, s);
+        c.text(row.value.x0, text_y(row.row.y0), head(&style.shown(row.setting), row.value.w(), s), TEXT_INPUT, s);
+        draw_arrowhead(c, row.back, false, MORE_MARK, s);
+        draw_arrowhead(c, row.on, true, MORE_MARK, s);
+    }
+    let lit = app.commands.style_button_lit();
+    for (button, rect) in app.style_buttons() {
+        draw_button(c, rect, button.label(), lit == Some(button), text_y(rect.y0), s);
     }
     c.clear_clip();
 }
@@ -701,6 +866,7 @@ fn draw_status(c: &mut Canvas, app: &App) {
 pub fn render(app: &App, c: &mut Canvas) {
     draw_drawing_area(c, app);
     draw_layers(c, app);
+    draw_styles(c, app);
     draw_props(c, app);
     draw_panel(c, app);
     draw_status(c, app);
@@ -2546,5 +2712,464 @@ mod tests {
         assert_eq!(count(&c, name, TEXT_INPUT), letters("ABCDEFGHIJKLMNOP", TEXT_INPUT));
         assert_eq!(count(&c, row.on, TEXT_INPUT), 0, "and stops short of the arrowhead");
         assert_eq!(count(&c, row.on, MORE_MARK), 48);
+    }
+
+    #[test]
+    fn a_dimension_is_drawn_with_its_lines_its_arrowheads_and_its_number() {
+        let mut app = app_at_4px();
+        typed(&mut app, "line 10.125,30.125 60.125,30.125");
+        typed(&mut app, "");
+        let bare = count(&drawn(&app), app.layout.drawing, ENTITY);
+        typed(&mut app, "dim 10.125,30.125 60.125,30.125 @0,-10");
+        let c = drawn(&app);
+        // the dimension line, 10 below the line: row 397 from column 40 to 240
+        for x in [41, 100, 200, 239] {
+            assert_eq!(c.get(x, 397), ENTITY, "{x}");
+        }
+        assert_ne!(c.get(30, 397), ENTITY);
+        assert_ne!(c.get(250, 397), ENTITY);
+        // an extension line down from each end: 1 unit clear of the line, 1.5 past the dimension line
+        for x in [40, 240] {
+            assert_eq!(c.get(x, 380), ENTITY, "{x}");
+            assert_eq!(c.get(x, 402), ENTITY, "{x}");
+            assert_ne!(c.get(x, 359), ENTITY, "the gap at {x}");
+            assert_ne!(c.get(x, 406), ENTITY, "{x}");
+        }
+        // an arrowhead inside each end, 12 pixels long and 4 across at its back
+        for (back, tip) in [(52, 42), (228, 238)] {
+            assert_eq!(count(&c, Rect::new(back, 394, 1, 7), ENTITY), 5, "the back of the arrowhead at column {back}");
+            assert_eq!(count(&c, Rect::new(tip, 394, 1, 7), ENTITY), 1, "near its tip at column {tip}");
+        }
+        // the number, 50, over the middle: 3.5 units high, 1 above the line
+        let number = Rect::new(128, 379, 26, 15);
+        let digits = count(&c, number, ENTITY);
+        assert!((40..=80).contains(&digits), "{digits}");
+        assert_eq!(count(&c, Rect::new(60, 375, 60, 20), ENTITY), 0, "nothing beside the number");
+        assert_eq!(count(&c, Rect::new(160, 375, 60, 20), ENTITY), 0);
+        assert_eq!(count(&c, Rect::new(128, 365, 26, 12), ENTITY), 0, "nor above it");
+        let all = count(&c, app.layout.drawing, ENTITY);
+        assert!(all > bare + 200 + 2 * 40 + digits, "{all} against {bare}");
+
+        // selected, all of it is in the colour of the selection
+        typed(&mut app, "select last");
+        typed(&mut app, "");
+        let c = drawn(&app);
+        assert_eq!(c.get(100, 397), SELECTED);
+        assert_eq!(c.get(40, 380), SELECTED);
+        assert!(count(&c, number, SELECTED) >= digits);
+    }
+
+    #[test]
+    fn a_dimension_being_placed_is_shown_dashed_where_a_click_would_put_it() {
+        let mut app = app_at_4px();
+        typed(&mut app, "line 10.125,30.125 60.125,30.125");
+        typed(&mut app, "");
+        typed(&mut app, "dim 10.125,30.125 60.125,30.125");
+        assert_eq!(count(&drawn(&app), app.layout.drawing, PREVIEW), 0);
+        // the mouse 10 units below the line
+        app.handle(Event::MouseMove { x: 140, y: 397 });
+        let c = drawn(&app);
+        let line = count(&c, Rect::new(56, 397, 170, 1), PREVIEW);
+        assert!((55..=95).contains(&line), "{line} dashed pixels along the dimension line");
+        assert!(count(&c, Rect::new(120, 379, 40, 15), PREVIEW) > 20, "and the number it would read");
+        assert_eq!(count(&c, app.layout.drawing, ENTITY), count(&drawn(&app_with_line()), app.layout.drawing, ENTITY), "nothing is drawn yet");
+        // told to measure up, where there is nothing to: no dimension is shown
+        typed(&mut app, "v");
+        assert_eq!(count(&drawn(&app), Rect::new(0, 0, 800, 390), PREVIEW), 0);
+        typed(&mut app, "h");
+        // the click below makes it
+        app.handle(Event::MouseDown { button: Button::Left, x: 140, y: 397, shift: false });
+        assert_eq!(app.drawing.entities.len(), 2);
+        // with the mouse still on it, it is what a click would select
+        assert_eq!(drawn(&app).get(100, 397), MARKED);
+        app.handle(Event::MouseMove { x: 400, y: 100 });
+        assert_eq!(drawn(&app).get(100, 397), ENTITY);
+    }
+
+    /// How many pixels of `r` are not what they are in `before`.
+    fn changed(c: &Canvas, before: &Canvas, r: Rect) -> usize {
+        let mut n = 0;
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                n += (c.get(x, y) != before.get(x, y)) as usize;
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn a_diameter_is_drawn_across_its_circle_with_the_diameter_sign_before_its_number() {
+        let mut app = app_at_4px();
+        // a hole 80 pixels across about pixel 200,237
+        typed(&mut app, "circle 50.125,60.125 10");
+        let before = drawn(&app);
+        typed(&mut app, "dimdiameter 60.125,60.125 @30,0");
+        let c = drawn(&app);
+        // the line: right across the hole on row 237 and on to the end of the text
+        for x in [165, 200, 236, 260, 300, 330] {
+            assert_eq!(c.get(x, 237), ENTITY, "{x}");
+        }
+        assert_ne!(c.get(150, 237), ENTITY);
+        assert_ne!(c.get(345, 237), ENTITY);
+        // an arrowhead inside each side of the hole, 12 pixels long
+        for (back, tip) in [(172, 162), (228, 238)] {
+            assert_eq!(count(&c, Rect::new(back, 234, 1, 7), ENTITY), 5, "the back of the arrowhead at column {back}");
+            assert_eq!(count(&c, Rect::new(tip, 234, 1, 7), ENTITY), 1, "near its tip at column {tip}");
+        }
+        // the text, 35 pixels wide over column 320 and 14 high above row 233: the diameter
+        // sign, a ring with a stroke through its middle, and 20, whose zero has nothing in it
+        let sign = changed(&c, &before, Rect::new(302, 218, 11, 16));
+        assert!((50..=110).contains(&sign), "{sign} pixels of the diameter sign");
+        assert_ne!(c.get(307, 226), before.get(307, 226), "the stroke through the middle of the sign");
+        assert_eq!(c.get(333, 226), before.get(333, 226), "the middle of the zero");
+        assert!(changed(&c, &before, Rect::new(315, 218, 24, 16)) > 40, "the two digits");
+        assert_eq!(changed(&c, &before, Rect::new(250, 215, 45, 18)), 0, "nothing beside the text");
+        assert_eq!(changed(&c, &before, Rect::new(300, 200, 45, 15)), 0, "nor above it");
+    }
+
+    #[test]
+    fn an_angle_is_drawn_as_an_arc_with_the_degree_sign_after_its_number() {
+        let mut app = app_at_4px();
+        // two lines from pixel 400,397: 240 pixels to the right and 160 up
+        typed(&mut app, "line 160.125,20.125 100.125,20.125 100.125,60.125");
+        typed(&mut app, "");
+        let before = drawn(&app);
+        typed(&mut app, "dimangular 130,20.125 100.125,40 @30<45");
+        let c = drawn(&app);
+        assert_eq!(app.drawing.entities[2].reads().unwrap(), "90\u{b0}");
+        // the arc, 120 pixels from the corner, meets the level line on column 520 and the
+        // upright one on row 277, and is half way between them at 45 degrees
+        assert!(changed(&c, &before, Rect::new(516, 380, 8, 12)) > 6, "the arc and its arrowhead at the level line");
+        assert!(changed(&c, &before, Rect::new(400, 274, 12, 8)) > 6, "and at the upright one");
+        assert!(changed(&c, &before, Rect::new(482, 310, 6, 6)) > 3, "the middle of the arc");
+        assert_eq!(changed(&c, &before, Rect::new(410, 310, 50, 70)), 0, "nothing between the arc and the corner");
+        // the number is outside the arc, along it, and after it comes the degree sign: a
+        // ring 5 pixels across with nothing in its middle
+        let ring = changed(&c, &before, Rect::new(501, 306, 9, 9));
+        assert!((8..=40).contains(&ring), "{ring} pixels of the degree sign");
+        assert_eq!(c.get(505, 310), before.get(505, 310), "the middle of the degree sign");
+        assert!(changed(&c, &before, Rect::new(484, 290, 30, 30)) > 50, "the number");
+        assert_eq!(changed(&c, &before, Rect::new(530, 250, 100, 100)), 0, "nothing further out");
+    }
+
+    fn app_with_line() -> App {
+        let mut app = app_at_4px();
+        typed(&mut app, "line 10.125,30.125 60.125,30.125");
+        typed(&mut app, "");
+        app
+    }
+
+    #[test]
+    fn the_dimension_style_panel_shows_the_styles_and_the_settings_of_the_current_one() {
+        let mut app = App::new(1280, 800, 2);
+        let without = drawn(&app);
+        typed(&mut app, "dimstyle new ISO");
+        typed(&mut app, "dimstyle set ISO");
+        let c = drawn(&app);
+        let (panel, rows, settings) = (app.layout.styles, app.style_rows(), app.setting_rows());
+        // the panel's own ground, with a line down its left and along its top
+        assert_eq!(count(&c, Rect { x1: panel.x0 + 1, ..panel }, PANEL_EDGE), panel.h() as usize);
+        assert_eq!(count(&c, Rect { y1: panel.y0 + 1, ..panel }, PANEL_EDGE), panel.w() as usize);
+        assert_eq!(count(&c, panel, BACKGROUND), 0);
+        assert!(count(&c, panel, PANEL) > (panel.w() * panel.h()) as usize * 3 / 4);
+        // both headings in the dim grey of a heading
+        let heading = Rect { y0: panel.y0 + 1, y1: rows[0].row.y0 - 1, ..panel };
+        assert!(count(&c, heading, TEXT_STATUS_DIM) > 150 && count(&c, app.settings_heading_row().unwrap(), TEXT_STATUS_DIM) > 150);
+        // the current style has the mark and its name bright; the other neither
+        assert_eq!((count(&c, rows[1].mark, TEXT_PROMPT), count(&c, rows[0].row, TEXT_PROMPT)), (48, 0));
+        assert!(count(&c, rows[1].name, TEXT_INPUT) > 30 && count(&c, rows[1].name, TEXT_STATUS) == 0);
+        assert!(count(&c, rows[0].name, TEXT_STATUS) > 80 && count(&c, rows[0].name, TEXT_INPUT) == 0);
+        assert!(count(&c, rows[0].units, TEXT_STATUS_DIM) > 20, "mm");
+        // each setting: what it is, its value bright between two arrowheads
+        for row in &settings {
+            assert!(count(&c, row.label, TEXT_STATUS_DIM) > 30, "{:?}", row.setting);
+            assert!(count(&c, row.value, TEXT_INPUT) > 8, "{:?}", row.setting);
+            assert_eq!((count(&c, row.back, MORE_MARK), count(&c, row.on, MORE_MARK)), (48, 48), "{:?}", row.setting);
+            assert_eq!(count(&c, row.row, PROMPT_ROW), 0, "{:?}", row.setting);
+        }
+        // a setting changed is written anew in its own row and nowhere else in the panel
+        typed(&mut app, "dimstyle units ISO inch fractional");
+        let after = drawn(&app);
+        let units = settings[4].row;
+        assert!(changed(&after, &c, units) > 100);
+        assert_eq!(changed(&after, &c, Rect { y1: units.y0, y0: settings[0].row.y0, ..panel }), changed(&after, &c, settings[3].row));
+        assert!(changed(&after, &c, settings[3].row) > 20, "the decimals now say what fraction they stand for");
+        assert!(changed(&after, &c, rows[1].units) > 50, "and the row of the style says inch frac");
+        assert_eq!(changed(&after, &c, rows[0].row), 0);
+        // while a value is asked for its row is lit, and no other
+        typed(&mut app, "dimstyle gap ISO");
+        let asking = drawn(&app);
+        for row in &settings {
+            assert_eq!(count(&asking, row.row, PROMPT_ROW) > 1000, row.setting == crate::dimstyle::Setting::Gap, "{:?}", row.setting);
+        }
+        typed(&mut app, "2");
+        assert_eq!(count(&drawn(&app), settings[2].row, PROMPT_ROW), 0);
+        // the settings shown are those of the current style: Standard's after a click on it
+        typed(&mut app, "dimstyle set Standard");
+        let c = drawn(&app);
+        assert_eq!((count(&c, rows[0].mark, TEXT_PROMPT), count(&c, rows[1].mark, TEXT_PROMPT)), (48, 0));
+        assert!(changed(&c, &after, settings[4].row) > 100, "mm decimal again");
+        // the buttons, lit while they ask
+        let buttons = app.style_buttons();
+        for (button, rect) in &buttons {
+            assert!(text_width(button.label(), 2) <= rect.w() - 4, "{} fits its box", button.label());
+            assert!(count(&c, *rect, TEXT_STATUS) > 20 * button.label().len(), "{} is written", button.label());
+            assert_eq!(count(&c, *rect, TEXT_PROMPT), 0);
+        }
+        typed(&mut app, "dimstyle rename");
+        let c = drawn(&app);
+        for (button, rect) in &buttons {
+            assert_eq!(count(&c, *rect, TEXT_PROMPT) > 0, button.label() == "Rename", "{}", button.label());
+        }
+        typed(&mut app, "ISO");
+        typed(&mut app, "ISO-25");
+        // nothing of it is outside its place: with the one style it began with, the window is as it was
+        typed(&mut app, "dimstyle delete ISO-25");
+        let c = drawn(&app);
+        let all = Rect { x0: 0, y0: 0, x1: app.layout.panel.x1, y1: app.layout.drawing.y1 };
+        assert_eq!(changed(&c, &without, all), 0);
+    }
+
+    #[test]
+    fn dimensions_are_drawn_in_the_sizes_of_their_style() {
+        let mut app = App::new(1280, 800, 2);
+        typed(&mut app, "line 0,0 100,0");
+        typed(&mut app, "");
+        typed(&mut app, "dim 0,0 100,0 50,-20");
+        typed(&mut app, "dimstyle new BIG");
+        typed(&mut app, "dimstyle set BIG");
+        typed(&mut app, "dim 0,0 100,0 50,-50");
+        typed(&mut app, "zoom extents");
+        let before = drawn(&app);
+        // the strip of the drawing area between two levels of the drawing
+        let strip = |app: &App, low: f64, high: f64| {
+            let area = app.layout.drawing;
+            Rect { y0: pixel_of(app, 0.0, high).1 + 1, y1: pixel_of(app, 0.0, low).1, ..area }
+        };
+        // both numbers are 3.5 high, from 1 above their dimension lines
+        let ink = |c: &Canvas, r: Rect| (r.w() * r.h()) as usize - count(c, r, BACKGROUND) - count(c, r, GRID);
+        typed(&mut app, "dimstyle text BIG 9");
+        let after = drawn(&app);
+        // the number of the lower dimension reaches up to 10 above its line, where there was nothing
+        let above = strip(&app, -45.0, -40.5);
+        assert!(changed(&after, &before, above) > 40, "{}", changed(&after, &before, above));
+        // and the upper dimension, in the other style, is as it was, with all above it
+        let upper = strip(&app, -25.0, 10.0);
+        assert_eq!(changed(&after, &before, upper), 0);
+        // longer arrowheads: more of them beside the ends of the dimension line
+        typed(&mut app, "dimstyle arrow BIG 12");
+        let longer = drawn(&app);
+        let line = strip(&app, -53.0, -47.0);
+        assert!(ink(&longer, line) > ink(&after, line) + 60, "{} {}", ink(&longer, line), ink(&after, line));
+        assert_eq!(changed(&longer, &after, upper), 0);
+        // rounding rewrites the number and moves nothing else
+        typed(&mut app, "dimstyle text Standard 3.5");
+        typed(&mut app, "select 0,0");
+        typed(&mut app, "");
+        typed(&mut app, "scale 0,0 1.004");
+        typed(&mut app, "select none");
+        assert_eq!(app.drawing.entities[1].reads().unwrap(), "100.4");
+        typed(&mut app, "dimstyle decimals Standard 0");
+        assert_eq!(app.drawing.entities[1].reads().unwrap(), "100");
+        assert_eq!(app.drawing.entities[1].measures(), Some(100.4));
+    }
+
+    #[test]
+    fn a_text_is_drawn_in_strokes_whole_whatever_its_line_type_and_dashed_while_it_is_typed() {
+        let mut app = app_at_4px();
+        // an L six high from 50.125,30.125: its upright on column 200 from row 333 down to
+        // row 357, where its foot runs to column 216
+        typed(&mut app, "text 50.125,30.125 6 0 L");
+        let c = drawn(&app);
+        let (upright, foot) = (Rect::new(200, 333, 1, 25), Rect::new(200, 357, 17, 1));
+        let (up, along) = (count(&c, upright, ENTITY), count(&c, foot, ENTITY));
+        assert!((23..=25).contains(&up) && (15..=17).contains(&along), "{up} {along}");
+        // and nothing else: the corner is in both
+        assert_eq!(count(&c, app.layout.drawing, ENTITY), up + along - 1);
+
+        // on a layer of dashes it is drawn whole, in the colour of the layer
+        typed(&mut app, "layer new A red 0.25 hidden");
+        typed(&mut app, "select last");
+        typed(&mut app, "properties layer A");
+        typed(&mut app, "select none");
+        // (a line of 0.25 mm ends a pixel sooner than a hairline does)
+        let c = drawn(&app);
+        assert!(count(&c, upright, RED) >= up - 1 && count(&c, foot, RED) >= along - 1, "{} {}", count(&c, upright, RED), count(&c, foot, RED));
+
+        // selected, it is in the colour of the selection
+        typed(&mut app, "select 51,32");
+        typed(&mut app, "");
+        assert_eq!(app.commands.selection(), [0]);
+        assert!(count(&drawn(&app), upright, SELECTED) >= up - 1);
+        typed(&mut app, "select none");
+
+        // the words of the next one show where they will be written while they are typed:
+        // dashed, in the colour of the rubber band, with the mouse nowhere near
+        typed(&mut app, "text 100.125,30.125 6 0");
+        let before = drawn(&app);
+        app.handle(Event::Text("L".to_string()));
+        let c = drawn(&app);
+        let (upright, foot) = (Rect::new(400, 333, 1, 25), Rect::new(400, 357, 17, 1));
+        // (the corner is in both)
+        let shown = count(&c, upright, PREVIEW) + count(&c, foot, PREVIEW) - (c.get(400, 357) == PREVIEW) as usize;
+        assert!(shown >= 15 && shown < up + along - 1, "{shown} pixels of the L that is being typed");
+        assert_eq!(count(&c, app.layout.drawing, PREVIEW), shown);
+        assert_eq!(count(&before, app.layout.drawing, PREVIEW), 0);
+        // rubbed out again, it is gone; entered, it is drawn
+        app.handle(Event::Backspace);
+        assert_eq!(count(&drawn(&app), app.layout.drawing, PREVIEW), 0);
+        typed(&mut app, "L");
+        let c = drawn(&app);
+        assert_eq!((count(&c, upright, ENTITY), count(&c, foot, ENTITY), count(&c, app.layout.drawing, PREVIEW)), (up, along, 0));
+    }
+
+    #[test]
+    fn a_solid_hatch_is_filled_under_its_outline_and_a_ruled_one_drawn_line_by_line() {
+        // a plate from 20,20 to 60,50 on a red layer, with a hole of radius 5 in its middle:
+        // columns 80 to 240, rows 278 to 398, the hole 20 pixels in radius about 160,338
+        let mut app = app_at_4px();
+        typed(&mut app, "layer new A red 0.25");
+        typed(&mut app, "layer set A");
+        typed(&mut app, "rectangle 20,20 60,50");
+        typed(&mut app, "circle 40,35 5");
+        typed(&mut app, "layer set 0");
+        let plate = Rect::new(81, 279, 158, 118);
+        assert_eq!(count(&drawn(&app), plate, ENTITY), 0);
+        typed(&mut app, "hatch solid 25,25");
+        typed(&mut app, "");
+        let c = drawn(&app);
+        // every pixel inside the outline but those of the hole and its edge
+        let filled = count(&c, plate, ENTITY);
+        let hole = std::f64::consts::PI * 400.0;
+        assert!((filled as f64 - (158.0 * 118.0 - hole)).abs() < 150.0, "{filled} pixels filled");
+        assert_eq!((c.get(100, 300), c.get(230, 390)), (ENTITY, ENTITY));
+        assert_ne!(c.get(160, 338), ENTITY);
+        assert_ne!(c.get(170, 345), ENTITY);
+        // nothing of it outside the plate
+        assert_eq!(count(&c, app.layout.drawing, ENTITY), count(&c, Rect::new(78, 276, 164, 124), ENTITY));
+        // the outline and the hole, drawn before the hatch, lie on top of it in their red
+        // (the edge of the hole is smoothed into the fill on one side and the background on the other)
+        let reddish = |x: i32, y: i32| (c.get(x, y) >> 16) > 200 && ((c.get(x, y) >> 8) & 0xff) < 200;
+        let ring = (313..363).flat_map(|y| (135..185).map(move |x| (x, y))).filter(|&(x, y)| reddish(x, y)).count();
+        let edge = count(&c, Rect::new(78, 290, 5, 90), RED);
+        assert!(edge >= 85 && ring >= 100, "{edge} {ring}");
+
+        // selected, it is tinted with the colour of the selection, and the outline under the
+        // tint still shows, in its red tinted as much
+        typed(&mut app, "select 25,25");
+        typed(&mut app, "");
+        assert_eq!(app.commands.selection(), [2]);
+        let c = drawn(&app);
+        assert_eq!(c.get(100, 300), mix(ENTITY, SELECTED, 0.5));
+        assert!(count(&c, Rect::new(78, 290, 5, 90), mix(RED, SELECTED, 0.5)) >= 85);
+        typed(&mut app, "select none");
+
+        // a ruled one beside it: upright lines 10 apart, at x = 80, 90 and 100, on columns
+        // 320, 360 and 400, from the bottom of its plate to the top
+        typed(&mut app, "rectangle 70,20 110,50");
+        typed(&mut app, "hatch lines angle 90 spacing 10 75,25");
+        typed(&mut app, "");
+        let c = drawn(&app);
+        let across = |row: i32| (285..436).filter(|&x| c.get(x, row) == ENTITY).collect::<Vec<_>>();
+        for row in [290, 338, 390] {
+            let columns = across(row);
+            assert_eq!(columns.len(), 3, "row {row}: {columns:?}");
+            for (column, at) in columns.iter().zip([320, 360, 400]) {
+                assert!((column - at).abs() <= 1, "row {row}: {columns:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn hatch_shows_the_area_a_click_would_take_and_rings_a_gap_it_finds() {
+        let mut app = app_at_4px();
+        typed(&mut app, "rectangle 20,20 60,50");
+        // four lines round a square, the last stopping 2 short: the gap is from 70,20 to 70,22
+        typed(&mut app, "line 70,20 110,20 110,50 70,50 70,22");
+        typed(&mut app, "");
+        typed(&mut app, "hatch");
+        let drawing = app.layout.drawing;
+        assert_eq!(count(&drawn(&app), drawing, PREVIEW), 0);
+        // the mouse in the plate: its outline dashed in the colour of the rubber band
+        app.handle(Event::MouseMove { x: 160, y: 338 });
+        let c = drawn(&app);
+        let shown = count(&c, drawing, PREVIEW);
+        assert!((250..=450).contains(&shown), "{shown} pixels of the outline a click would hatch");
+        assert_eq!(count(&c, Rect::new(85, 283, 150, 110), PREVIEW), 0);
+        // in the square that does not close, and outside both: nothing to show
+        for (x, y) in [(360, 338), (30, 30)] {
+            app.handle(Event::MouseMove { x, y });
+            assert_eq!(count(&drawn(&app), drawing, PREVIEW), 0);
+        }
+        assert_eq!(count(&drawn(&app), drawing, GAP), 0);
+        // a point in the square: refused, and the gap ringed about 280,394 on the screen,
+        // 14 pixels at the least in radius at this size of window, which doubles everything
+        typed(&mut app, "90,35");
+        let c = drawn(&app);
+        let ring = Rect::new(280 - 34, 394 - 34, 68, 68);
+        let ringed = count(&c, ring, GAP);
+        assert!(ringed > 500, "{ringed} pixels of the ring");
+        assert_eq!(count(&c, drawing, GAP), ringed);
+        // the middle of the ring is the gap itself, with a line across it; the ring is clear of it
+        assert_eq!(c.get(280, 394), GAP);
+        assert_ne!(c.get(280 + 15, 394), GAP);
+        // the next point takes the ring away, and so does leaving the command
+        typed(&mut app, "25,25");
+        assert_eq!(count(&drawn(&app), drawing, GAP), 0);
+        typed(&mut app, "90,35");
+        assert!(count(&drawn(&app), drawing, GAP) > 500);
+        app.handle(Event::Escape);
+        assert_eq!(count(&drawn(&app), drawing, GAP), 0);
+    }
+
+    #[test]
+    fn a_leader_is_drawn_with_its_line_its_arrowhead_and_its_note_and_dashed_while_its_note_is_typed() {
+        let mut app = app_at_4px();
+        // a level line, and a leader from 40.125,10.125 on it straight up to 40.125,40.125
+        // and across to 60.125,40.125, with its note 6 high: column 160 from row 437 up to
+        // row 317, and that row on to column 240
+        typed(&mut app, "line 20.125,10.125 80.125,10.125");
+        typed(&mut app, "");
+        typed(&mut app, "dimstyle text Standard 6");
+        typed(&mut app, "leader 40.125,10.125 40.125,40.125 60.125,40.125");
+        assert_eq!(app.commands.prompt(), "leader - the note:");
+        let (upright, level) = (Rect::new(160, 318, 1, 100), Rect::new(161, 317, 79, 1));
+        // the points are given and the note is not: the line is shown dashed, with the
+        // mouse nowhere near, and nothing of it is drawn yet
+        let c = drawn(&app);
+        let (up, along) = (count(&c, upright, PREVIEW), count(&c, level, PREVIEW));
+        assert!((40..=75).contains(&up) && (30..=60).contains(&along), "{up} {along}");
+        assert_eq!(count(&c, upright, ENTITY) + count(&c, level, ENTITY), 0);
+        // the note as it is typed: an L from a gap past the end of the line, half its
+        // height below it, so its upright is on column 244 from row 305 down to row 329
+        app.handle(Event::Text("L".to_string()));
+        let c = drawn(&app);
+        let (stem, foot) = (Rect::new(244, 305, 1, 25), Rect::new(245, 329, 16, 1));
+        let shown = count(&c, stem, PREVIEW) + count(&c, foot, PREVIEW);
+        assert!((15..40).contains(&shown), "{shown} pixels of the L that is being typed");
+        // entered, all of it is drawn whole
+        app.handle(Event::Enter);
+        assert!(app.commands.idle());
+        let c = drawn(&app);
+        assert_eq!(count(&c, app.layout.drawing, PREVIEW), 0);
+        assert_eq!((count(&c, upright, ENTITY), count(&c, level, ENTITY)), (100, 79));
+        let written = (count(&c, stem, ENTITY), count(&c, foot, ENTITY));
+        assert!((23..=25).contains(&written.0) && (15..=16).contains(&written.1), "{written:?}");
+        // the arrowhead: its tip on the line, its back 3 up the leader, half a unit to each
+        // side, so 12 rows up it is 2 pixels either side of the column and nearer the tip less
+        assert!(count(&c, Rect::new(158, 425, 5, 1), ENTITY) >= 4, "{}", count(&c, Rect::new(158, 425, 5, 1), ENTITY));
+        assert_eq!(count(&c, Rect::new(150, 424, 7, 3), ENTITY) + count(&c, Rect::new(164, 424, 7, 3), ENTITY), 0);
+        assert_eq!(count(&c, Rect::new(150, 400, 10, 20), ENTITY) + count(&c, Rect::new(161, 400, 10, 20), ENTITY), 0);
+        // on a layer of dashes it is drawn whole, in the colour of the layer, and selected in that of the selection
+        typed(&mut app, "layer new A red 0.25 hidden");
+        typed(&mut app, "select 50,40.125");
+        typed(&mut app, "properties layer A");
+        typed(&mut app, "select none");
+        let c = drawn(&app);
+        assert!(count(&c, upright, RED) >= 98 && count(&c, level, RED) >= 77, "{} {}", count(&c, upright, RED), count(&c, level, RED));
+        typed(&mut app, "select 50,40.125");
+        typed(&mut app, "");
+        assert_eq!(app.commands.selection(), [1]);
+        assert!(count(&drawn(&app), level, SELECTED) >= 77);
     }
 }
