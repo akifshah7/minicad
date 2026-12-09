@@ -1,12 +1,14 @@
 //! Draws the whole window into a canvas: grid, axes, drawing, rubber band,
 //! crosshair, command panel and status bar.
 
-use crate::app::{App, LOG_LINES};
+use crate::app::{App, LOG_LINES, SelectionBox};
 use crate::canvas::{Canvas, Dash, Rect, mix, text_width};
 use crate::commands::LogKind;
 use crate::drawing::Entity;
 use crate::font;
-use crate::geom::{Point, fmt_num, fmt_sig};
+use crate::geom::{Point, fmt_exact, fmt_num, fmt_sig};
+use crate::snap::Mode;
+use crate::track::By;
 use crate::view::{MIN_GRID_PX, View, grid_value};
 
 pub const BACKGROUND: u32 = 0x15181c;
@@ -15,9 +17,25 @@ pub const AXIS_X: u32 = 0xa04848;
 pub const AXIS_Y: u32 = 0x4a9a58;
 pub const ENTITY: u32 = 0xf0f0f0;
 pub const PREVIEW: u32 = 0xf2c14e;
-/// The object `list` described last and the one a click would pick.
+/// The object `list` described last, the one a click would pick, and those
+/// the selection box being dragged would take.
 pub const MARKED: u32 = 0x39d0ff;
+/// The objects selected.
+pub const SELECTED: u32 = 0xff9838;
+/// A selection window, which takes what is wholly inside it: its edge, and
+/// thinly over what it covers.
+pub const WINDOW_BOX: u32 = 0x5b9dff;
+/// A crossing box, which takes whatever it touches: its dashed edge, and
+/// thinly over what it covers.
+pub const CROSSING_BOX: u32 = 0x8fdc5a;
+/// How much of a selection box's colour lies over what it covers.
+pub const BOX_TINT: f64 = 0.14;
 pub const CROSSHAIR: u32 = 0xc8d0d8;
+/// The marker on the point an object snap will give, and its name.
+pub const SNAP: u32 = 0xff6ad5;
+/// The polar guide with its angle, and the dot on the grid point a click
+/// would go to.
+pub const GUIDE: u32 = 0x58e0a8;
 pub const PANEL: u32 = 0x0e1013;
 pub const PANEL_EDGE: u32 = 0x39414a;
 pub const PROMPT_ROW: u32 = 0x1b1f24;
@@ -101,6 +119,95 @@ fn draw_entity(c: &mut Canvas, view: &View, area: Rect, entity: &Entity, width: 
     }
 }
 
+/// Half the width and height of a snap marker, in pixels.
+pub fn marker_half(scale: i32) -> f64 {
+    5.0 * scale as f64
+}
+
+/// The marker for a snap of kind `mode` around `at`, the snapped point in
+/// continuous pixels. Each kind has a shape of its own: a square for an
+/// end, a triangle for a middle, a circle for a centre, a cross for an
+/// intersection, a square corner for a perpendicular, a circle under a line
+/// for a tangent and an hourglass for nearest.
+fn draw_marker(c: &mut Canvas, at: (f64, f64), mode: Mode, scale: i32) {
+    let h = marker_half(scale);
+    let width = scale as f64;
+    // Centred on the middle of the pixel the point falls in, so that level
+    // and upright strokes come out even on both sides.
+    let (x, y) = (at.0.floor() + 0.5, at.1.floor() + 0.5);
+    let strokes: &[[f64; 4]] = match mode {
+        Mode::End => &[[-1.0, -1.0, 1.0, -1.0], [1.0, -1.0, 1.0, 1.0], [1.0, 1.0, -1.0, 1.0], [-1.0, 1.0, -1.0, -1.0]],
+        Mode::Mid => &[[-1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.0, -1.0], [0.0, -1.0, -1.0, 1.0]],
+        Mode::Center => &[],
+        Mode::Intersection => &[[-1.0, -1.0, 1.0, 1.0], [-1.0, 1.0, 1.0, -1.0]],
+        Mode::Perpendicular => &[[-1.0, -1.0, -1.0, 1.0], [-1.0, 1.0, 1.0, 1.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+        Mode::Tangent => &[[-1.0, -1.0, 1.0, -1.0]],
+        Mode::Nearest => &[[-1.0, -1.0, 1.0, -1.0], [1.0, -1.0, -1.0, 1.0], [-1.0, 1.0, 1.0, 1.0], [1.0, 1.0, -1.0, -1.0]],
+    };
+    for s in strokes {
+        c.line((x + s[0] * h, y + s[1] * h), (x + s[2] * h, y + s[3] * h), width, SNAP, None);
+    }
+    match mode {
+        Mode::Center => c.arc((x, y), h, None, width, SNAP, None),
+        // The circle hangs from the middle of the line across the top.
+        Mode::Tangent => c.arc((x, y - 0.1 * h), 0.9 * h, None, width, SNAP, None),
+        _ => {}
+    }
+}
+
+/// Text beside the point at `at` (continuous pixels), `gap` pixels below
+/// and to the right of it, or on the other side where it would run off the
+/// drawing area.
+fn draw_label(c: &mut Canvas, area: Rect, at: (f64, f64), gap: i32, text: &str, color: u32, scale: i32) {
+    let (x, y) = (pixel(at.0), pixel(at.1));
+    let (w, h) = (text_width(text, scale), font::GLYPH_H as i32 * scale);
+    let left = if x + gap + w <= area.x1 { x + gap } else { x - gap - w };
+    let top = if y + gap + h <= area.y1 { y + gap - h / 2 } else { y - gap - h / 2 };
+    c.text(left, top, text, color, scale);
+}
+
+/// The marker and, beside it, the name of the snap.
+fn draw_snap(c: &mut Canvas, area: Rect, at: (f64, f64), mode: Mode, scale: i32) {
+    draw_marker(c, at, mode, scale);
+    draw_label(c, area, at, marker_half(scale) as i32 + 3 * scale, mode.name(), SNAP, scale);
+}
+
+/// What a selection box is called beside the mouse.
+pub fn box_label(span: &SelectionBox) -> &'static str {
+    match (span.crossing, span.remove) {
+        (false, false) => "window",
+        (true, false) => "crossing",
+        (false, true) => "window, dropping",
+        (true, true) => "crossing, dropping",
+    }
+}
+
+/// A selection box: a window with a solid edge, a crossing box with a
+/// dashed one, each thinly filled with its colour and named at the corner
+/// the mouse is on.
+fn draw_selection_box(c: &mut Canvas, view: &View, area: Rect, span: &SelectionBox, scale: i32) {
+    let screen = |p: Point| {
+        let (x, y) = view.to_screen(p);
+        (area.x0 as f64 + x, area.y0 as f64 + y)
+    };
+    let (from, to) = (screen(span.from), screen(span.to));
+    let (color, dash) =
+        if span.crossing { (CROSSING_BOX, Some(Dash { on: 6.0, off: 4.0 })) } else { (WINDOW_BOX, None) };
+    let (x0, x1) = (pixel(from.0.min(to.0)), pixel(from.0.max(to.0)));
+    let (y0, y1) = (pixel(from.1.min(to.1)), pixel(from.1.max(to.1)));
+    c.tint_rect(Rect { x0, y0, x1: x1 + 1, y1: y1 + 1 }, color, BOX_TINT);
+    let corners = [from, (to.0, from.1), to, (from.0, to.1)];
+    for i in 0..4 {
+        c.line(corners[i], corners[(i + 1) % 4], 1.0, color, dash);
+    }
+    draw_label(c, area, to, 8 * scale, box_label(span), color, scale);
+}
+
+/// The angle of a polar guide as its label shows it: `45°`, `22.5°`.
+pub fn guide_label(deg: f64) -> String {
+    format!("{}\u{b0}", fmt_exact(deg))
+}
+
 fn draw_drawing_area(c: &mut Canvas, app: &App) {
     let area = app.layout.drawing;
     let view = &app.view;
@@ -112,19 +219,55 @@ fn draw_drawing_area(c: &mut Canvas, app: &App) {
     for entity in &app.drawing.entities {
         draw_entity(c, view, area, entity, 1.0, ENTITY, None);
     }
-    for index in app.commands.marked(app.mouse_world(), &app.drawing, view) {
+    // The box goes under what is selected and what it would take, so that
+    // those keep their own colours inside it.
+    if let Some(span) = app.selection_box() {
+        draw_selection_box(c, view, area, &span, app.layout.scale);
+    }
+    for entity in app.commands.selection().iter().filter_map(|&index| app.drawing.entities.get(index)) {
+        draw_entity(c, view, area, entity, 2.0, SELECTED, None);
+    }
+    for index in app.marked() {
         draw_entity(c, view, area, &app.drawing.entities[index], 2.0, MARKED, None);
     }
 
-    if let (Some((mx, my)), Some(mouse)) = (app.mouse_in_drawing(), app.mouse_world()) {
+    if let (Some((mx, my)), Some(aim)) = (app.mouse_in_drawing(), app.aim()) {
+        let s = app.layout.scale;
+        let screen = |p: Point| {
+            let (x, y) = view.to_screen(p);
+            (area.x0 as f64 + x, area.y0 as f64 + y)
+        };
         let m = (area.x0 as f64 + mx, area.y0 as f64 + my);
-        for shape in app.commands.preview(mouse) {
-            draw_entity(c, view, area, &shape, 1.0, PREVIEW, Some(Dash { on: 6.0, off: 4.0 }));
+        // The polar guide the mouse is near: a short-dashed line from the last
+        // point of the command out past the edge of the view.
+        if let (By::Polar(deg), Some(from)) = (aim.by, app.commands.anchor()) {
+            let far = from.dist(view.center) + (view.w + view.h) / view.scale;
+            c.line(screen(from), screen(from.polar(far, deg)), 1.0, GUIDE, Some(Dash { on: 4.0, off: 4.0 }));
         }
-        let arm = 10 * app.layout.scale;
+        // The rubber band goes to the point a click would give, which is
+        // not the mouse when a snap, ortho, a guide or the grid has a say.
+        let carried = app.commands.carried(aim.point, &app.drawing);
+        for shape in app.commands.preview(aim.point).iter().chain(&carried) {
+            draw_entity(c, view, area, shape, 1.0, PREVIEW, Some(Dash { on: 6.0, off: 4.0 }));
+        }
+        let arm = 10 * s;
         let (x, y) = (pixel(m.0), pixel(m.1));
         c.hline(x - arm, x + arm + 1, y, CROSSHAIR);
         c.vline(x, y - arm, y + arm + 1, CROSSHAIR);
+        let at = screen(aim.point);
+        match aim.by {
+            By::Object(mode) => draw_snap(c, area, at, mode, s),
+            By::Polar(deg) => {
+                // A small cross on the point, and the angle of the guide.
+                let (px, py, arm) = (at.0.floor() + 0.5, at.1.floor() + 0.5, 4.0 * s as f64);
+                c.line((px - arm, py - arm), (px + arm, py + arm), s as f64, GUIDE, None);
+                c.line((px - arm, py + arm), (px + arm, py - arm), s as f64, GUIDE, None);
+                draw_label(c, area, at, 8 * s, &guide_label(deg), GUIDE, s);
+            }
+            // A dot on the grid point.
+            By::Grid => c.fill_rect(Rect::new(pixel(at.0) - s, pixel(at.1) - s, 2 * s + 1, 2 * s + 1), GUIDE),
+            By::Ortho(_) | By::Mouse => {}
+        }
     }
     c.clear_clip();
 }
@@ -185,7 +328,11 @@ fn draw_panel(c: &mut Canvas, app: &App) {
     let row_top = top + LOG_LINES * l.line_h;
     c.fill_rect(Rect { x0: panel.x0, y0: row_top - s, x1: panel.x1, y1: panel.y1 }, PROMPT_ROW);
     let prompt = app.commands.prompt();
-    let after_prompt = c.text(left, row_top + s, prompt, TEXT_PROMPT, s) + font::ADVANCE as i32 * s;
+    let mut after_prompt = c.text(left, row_top + s, prompt, TEXT_PROMPT, s) + font::ADVANCE as i32 * s;
+    // A snap typed for the next point stays in sight until the point is given.
+    if let Some(snap) = app.commands.armed() {
+        after_prompt = c.text(after_prompt, row_top + s, snap, SNAP, s) + font::ADVANCE as i32 * s;
+    }
     // Leave room for the caret; a long entry shows its end.
     let room = panel.x1 - l.pad - after_prompt - font::ADVANCE as i32 * s;
     let caret = c.text(after_prompt, row_top + s, tail(&app.input, room, s), TEXT_INPUT, s);
@@ -193,12 +340,16 @@ fn draw_panel(c: &mut Canvas, app: &App) {
     c.clear_clip();
 }
 
-/// The coordinate readout: where the mouse is and, while a command has a
-/// point to measure from, how far and in what direction the mouse is from it.
+/// The coordinate readout: the point a click would give (where an object
+/// snap, ortho, a polar guide or the snap grid puts it, otherwise the one
+/// under the mouse) and,
+/// while a command has a point to measure from, how far and in what
+/// direction that is from it.
 pub fn readout(app: &App) -> String {
-    let Some(p) = app.mouse_world() else {
+    let Some(mouse) = app.mouse_world() else {
         return "X ---  Y ---".to_string();
     };
+    let p = app.aim().map_or(mouse, |aim| aim.point);
     let mut text = format!("X {:.4}  Y {:.4}", p.x, p.y);
     if let Some(from) = app.commands.anchor() {
         text += &format!("    length {:.4}  angle {:.4}\u{b0}", from.dist(p), from.angle_to(p));
@@ -212,15 +363,45 @@ pub fn grid_label(view: &View) -> String {
     fmt_num(grid_value(1, exp), (-exp).max(0) as usize)
 }
 
+/// The aids that are not as a new drawing has them: object snaps off, grid
+/// snap with its spacing, ortho, polar tracking with its step.
+pub fn status_flags(app: &App) -> String {
+    let c = &app.commands;
+    let mut flags: Vec<String> = Vec::new();
+    if !c.osnap_on {
+        flags.push("osnap off".to_string());
+    }
+    if c.grid_snap {
+        flags.push(match c.grid_step {
+            Some(step) => format!("snap {}", fmt_exact(step.size())),
+            None => "snap grid".to_string(),
+        });
+    }
+    if c.ortho {
+        flags.push("ortho".to_string());
+    }
+    if c.polar {
+        flags.push(format!("polar {}", guide_label(c.polar_step.size())));
+    }
+    flags.join("   ")
+}
+
 /// The right-hand end of the status bar: how many objects the drawing has
-/// (a polyline counts once), the grid spacing and the zoom.
+/// (a polyline counts once), the grid spacing, the zoom and the aids that
+/// are switched from how they start.
 pub fn status_summary(app: &App) -> String {
     let count = app.drawing.entities.len();
+    let flags = status_flags(app);
+    let selected = match app.commands.selection().len() {
+        0 => String::new(),
+        n => format!(" ({n} selected)"),
+    };
     format!(
-        "{count} {}   grid {}   zoom {} px/unit",
+        "{count} {}{selected}   grid {}   zoom {} px/unit{}{flags}",
         if count == 1 { "object" } else { "objects" },
         grid_label(&app.view),
-        fmt_sig(app.view.scale, 4)
+        fmt_sig(app.view.scale, 4),
+        if flags.is_empty() { "" } else { "   " },
     )
 }
 
@@ -231,11 +412,14 @@ fn draw_status(c: &mut Canvas, app: &App) {
     c.fill_rect(bar, STATUS);
     let y = bar.y0 + l.pad / 2 + s;
     let left = readout(app);
-    let right = status_summary(app);
-    let right_x = bar.x1 - l.pad - text_width(&right, s);
-    // In a narrow window the readout comes first.
-    if bar.x0 + l.pad + text_width(&left, s) + 2 * l.pad <= right_x {
-        c.text(right_x, y, &right, TEXT_STATUS_DIM, s);
+    // In a narrow window the readout comes first; then the aids that are
+    // switched, which change what a click does; then the rest.
+    for right in [status_summary(app), status_flags(app)] {
+        let right_x = bar.x1 - l.pad - text_width(&right, s);
+        if bar.x0 + l.pad + text_width(&left, s) + 2 * l.pad <= right_x {
+            c.text(right_x, y, &right, TEXT_STATUS_DIM, s);
+            break;
+        }
     }
     c.text(bar.x0 + l.pad, y, head(&left, bar.w() - 2 * l.pad, s), TEXT_STATUS, s);
     c.clear_clip();
@@ -476,7 +660,7 @@ mod tests {
         app.handle(Event::MouseMove { x: 400, y: 238 });
         // 30 units straight up from the center: the radius a click would give
         assert_eq!(readout(&app), "X 100.1250  Y 59.8750    length 30.0000  angle 90.0000\u{b0}");
-        app.handle(Event::MouseDown { button: Button::Left, x: 400, y: 238 });
+        app.handle(Event::MouseDown { button: Button::Left, x: 400, y: 238, shift: false });
         assert_eq!(app.drawing.entities, [Entity::Circle { center: Point::new(100.125, 29.875), radius: 30.0 }]);
         assert_eq!(readout(&app), "X 100.1250  Y 59.8750");
     }
@@ -524,7 +708,7 @@ mod tests {
         assert_eq!(count(&c, area, PREVIEW), 0, "no rubber band outside a command");
 
         typed(&mut app, "line");
-        app.handle(Event::MouseDown { button: Button::Left, x: 300, y: 200 });
+        app.handle(Event::MouseDown { button: Button::Left, x: 300, y: 200, shift: false });
         app.handle(Event::MouseMove { x: 500, y: 200 });
         let c = drawn(&app);
         let band = count(&c, Rect::new(301, 200, 178, 1), PREVIEW);
@@ -638,7 +822,8 @@ mod tests {
         typed(&mut app, "circle 50.125,30.125 20");
         typed(&mut app, "line 100.125,10.125 150.125,10.125");
         typed(&mut app, "");
-        // the mouse on the line, outside list: nothing is marked
+        // the mouse on the line while a point is asked for: nothing is marked
+        typed(&mut app, "circle");
         app.handle(Event::MouseMove { x: 500, y: 437 });
         assert_eq!(count(&drawn(&app), area, MARKED), 0);
         typed(&mut app, "list");
@@ -656,7 +841,7 @@ mod tests {
         assert_eq!(count(&drawn(&app), area, MARKED), 0);
         // click the circle: it stays marked wherever the mouse goes next
         app.handle(Event::MouseMove { x: 280, y: 357 });
-        app.handle(Event::MouseDown { button: Button::Left, x: 280, y: 357 });
+        app.handle(Event::MouseDown { button: Button::Left, x: 280, y: 357, shift: false });
         app.handle(Event::MouseMove { x: 700, y: 100 });
         let listed = drawn(&app);
         assert_eq!(listed.get(120, 357), MARKED);
@@ -715,5 +900,396 @@ mod tests {
             let mut c = Canvas::new(w, h);
             render(&app, &mut c);
         }
+    }
+
+    /// A level line, a circle, and an upright line crossed by a level one,
+    /// all on pixel centres: ends at pixels 200,357 and 360,357 and the
+    /// middle between them at 280,357; the centre at 200,197, radius 40
+    /// pixels; the crossing at 600,357.
+    fn snap_scene() -> App {
+        let mut app = app_at_4px();
+        typed(&mut app, "line 50.125,30.125 90.125,30.125");
+        app.handle(Event::Enter);
+        typed(&mut app, "circle 50.125,70.125 10");
+        typed(&mut app, "line 150.125,20.125 150.125,60.125");
+        app.handle(Event::Enter);
+        typed(&mut app, "line 130.125,30.125 160.125,30.125");
+        app.handle(Event::Enter);
+        app
+    }
+
+    /// The pixels of exactly the marker colour within 12 pixels of `(x, y)`,
+    /// as offsets from it. The name beside the marker starts further out.
+    fn marker(c: &Canvas, x: i32, y: i32) -> Vec<(i32, i32)> {
+        let mut found = Vec::new();
+        for dy in -12..=12 {
+            for dx in -12..=12 {
+                if c.get(x + dx, y + dy) == SNAP {
+                    found.push((dx, dy));
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn each_snap_shows_a_marker_of_its_own_on_the_snapped_point() {
+        // What is typed after the scene is drawn, where the mouse then is, the snap expected, the pixel
+        // its point is on, and pixels that only this marker's level and upright strokes or circle light.
+        let cases: [(&str, (i32, i32), Mode, (i32, i32), &[(i32, i32)]); 7] = [
+            ("line", (204, 361), Mode::End, (200, 357), &[(-10, 0), (10, 0), (0, -10), (0, 10), (-10, -10), (10, 10)]),
+            ("line", (283, 360), Mode::Mid, (280, 357), &[(0, 10), (-10, 10), (10, 10)]),
+            ("line", (203, 199), Mode::Center, (200, 197), &[(10, 0), (-10, 0), (0, -10), (0, 10)]),
+            ("line", (603, 354), Mode::Intersection, (600, 357), &[(0, 0), (5, 5), (-5, 5), (5, -5), (-5, -5)]),
+            ("line 60.125,50.125 per", (250, 359), Mode::Perpendicular, (240, 357), &[(-10, -10), (-10, 0), (-10, 10), (0, 10), (10, 10), (-5, 0), (0, 5)]),
+            ("line 60.125,90.125 tan", (238, 199), Mode::Tangent, (240, 197), &[(-10, -10), (0, -10), (10, -10), (0, 8)]),
+            ("line nea", (300, 355), Mode::Nearest, (300, 357), &[(-10, -10), (0, -10), (10, -10), (-10, 10), (0, 10), (10, 10), (0, 0)]),
+        ];
+        let mut shapes: Vec<Vec<(i32, i32)>> = Vec::new();
+        for (command, mouse, mode, at, lit) in cases {
+            let mut app = snap_scene();
+            let area = app.layout.drawing;
+            // with no command asking for a point there is no marker, wherever the mouse is
+            app.handle(Event::MouseMove { x: mouse.0, y: mouse.1 });
+            assert_eq!(count(&drawn(&app), area, SNAP), 0, "{mode:?}");
+            typed(&mut app, command);
+            let snap = app.snap().unwrap_or_else(|| panic!("no snap for {mode:?}"));
+            assert_eq!(snap.mode, mode);
+            // the snapped point is the middle of the pixel the marker is centred on
+            assert_eq!(app.view.to_screen(snap.point), (at.0 as f64 + 0.5, at.1 as f64 + 0.5), "{mode:?}");
+            let c = drawn(&app);
+            let shape = marker(&c, at.0, at.1);
+            for offset in lit {
+                assert!(shape.contains(offset), "{mode:?} marker has nothing at {offset:?}: {shape:?}");
+            }
+            assert!(shape.iter().all(|&(dx, dy)| dx.abs() <= 11 && dy.abs() <= 11), "{mode:?} marker is too big: {shape:?}");
+            // its name is beside it, below and to the right
+            let name = Rect::new(at.0 + 16, at.1 + 7, 3 * 12, 18);
+            assert!(count(&c, name, SNAP) > 40, "{mode:?} is not named");
+            assert_eq!(count(&c, area, SNAP), shape.len() + count(&c, name, SNAP), "{mode:?}: marker colour elsewhere");
+            // out of reach of everything the marker goes
+            app.handle(Event::MouseMove { x: 700, y: 100 });
+            assert_eq!(app.snap(), None);
+            assert_eq!(count(&drawn(&app), area, SNAP), 0, "{mode:?}");
+            shapes.push(shape);
+        }
+        for (i, a) in shapes.iter().enumerate() {
+            for b in &shapes[i + 1..] {
+                assert_ne!(a, b, "two snaps share a marker");
+            }
+        }
+    }
+
+    #[test]
+    fn the_name_of_a_snap_keeps_inside_the_drawing_area() {
+        // an end 8 pixels from the right edge and 6 from the bottom of the 800 x 478 drawing area
+        let mut app = app_at_4px();
+        typed(&mut app, "line 150.125,20.125 198.125,1.625");
+        app.handle(Event::Enter);
+        typed(&mut app, "line");
+        app.handle(Event::MouseMove { x: 790, y: 470 });
+        assert_eq!(app.snap().map(|s| app.view.to_screen(s.point)), Some((792.5, 471.5)));
+        let c = drawn(&app);
+        assert!(count(&c, Rect::new(792 - 16 - 36, 471 - 16 - 9, 36, 18), SNAP) > 40, "the name is above and to the left");
+        assert_eq!(count(&c, app.layout.panel, SNAP), 0);
+    }
+
+    #[test]
+    fn the_rubber_band_and_the_readout_go_to_the_snapped_point_not_the_mouse() {
+        // The picture left of column 330: the rubber band from pixel 200,237 runs through it, and the
+        // crosshair, the marker and its name, all around column 360, stay out of it.
+        let left_part = |app: &App| {
+            let c = drawn(app);
+            let mut px = Vec::new();
+            for y in 0..app.layout.drawing.y1 {
+                for x in 0..330 {
+                    px.push(c.get(x, y));
+                }
+            }
+            px
+        };
+        let mut app = snap_scene();
+        let before = left_part(&app);
+        typed(&mut app, "line 50.125,60.125");
+        // 4 pixels right of and above the end of the level line at pixel 360,357
+        app.handle(Event::MouseMove { x: 364, y: 353 });
+        assert_eq!(readout(&app), "X 90.1250  Y 30.1250    length 50.0000  angle 323.1301\u{b0}");
+        let snapped = left_part(&app);
+        // the same rubber band as with the mouse exactly on that end and nothing snapping
+        app.commands.osnap_on = false;
+        assert_eq!(readout(&app), "X 91.1250  Y 31.1250    length 50.2195  angle 324.7276\u{b0}");
+        let loose = left_part(&app);
+        app.handle(Event::MouseMove { x: 360, y: 357 });
+        assert_eq!(readout(&app), "X 90.1250  Y 30.1250    length 50.0000  angle 323.1301\u{b0}");
+        let exact = left_part(&app);
+        assert!(exact.iter().zip(&before).filter(|(a, b)| a != b).count() > 150, "the rubber band is in this part");
+        assert!(snapped == exact, "the rubber band does not end on the snapped point");
+        assert!(loose != exact);
+    }
+
+    #[test]
+    fn a_snap_typed_for_the_next_point_is_shown_after_the_prompt() {
+        let mut app = snap_scene();
+        let panel = app.layout.panel;
+        typed(&mut app, "line");
+        assert_eq!(count(&drawn(&app), panel, SNAP), 0);
+        typed(&mut app, "end");
+        let waiting = count(&drawn(&app), panel, SNAP);
+        assert!(waiting > 80, "{waiting}");
+        // the point given, it goes
+        typed(&mut app, "50,30");
+        assert_eq!(count(&drawn(&app), panel, SNAP), 0);
+        typed(&mut app, "none");
+        assert!(count(&drawn(&app), panel, SNAP) > 80);
+        app.handle(Event::Escape);
+        assert_eq!(count(&drawn(&app), panel, SNAP), 0);
+    }
+
+    #[test]
+    fn the_status_bar_says_when_object_snaps_are_off() {
+        let mut app = App::new(800, 600, 2);
+        typed(&mut app, "osnap off");
+        assert_eq!(status_summary(&app), "0 objects   grid 10   zoom 4 px/unit   osnap off");
+        typed(&mut app, "osnap on");
+        assert_eq!(status_summary(&app), "0 objects   grid 10   zoom 4 px/unit");
+    }
+
+    #[test]
+    fn the_polar_guide_runs_from_the_last_point_past_the_mouse_with_its_angle_beside_it() {
+        let mut app = app_at_4px();
+        let area = app.layout.drawing;
+        typed(&mut app, "polar 45");
+        // the last point is the middle of pixel 200,357
+        typed(&mut app, "line 50.125,30.125");
+        // between guides there is none
+        app.handle(Event::MouseMove { x: 400, y: 300 });
+        assert_eq!(app.aim().map(|aim| aim.by), Some(By::Mouse));
+        assert_eq!(count(&drawn(&app), area, GUIDE), 0);
+        // 104 pixels across and 100 up: 3 pixels off the 45 degree guide, which runs through the
+        // middles of the pixels up the diagonal
+        app.handle(Event::MouseMove { x: 304, y: 257 });
+        assert_eq!(app.aim().map(|aim| aim.by), Some(By::Polar(45.0)));
+        assert!(readout(&app).ends_with("angle 45.0000\u{b0}"), "{}", readout(&app));
+        let c = drawn(&app);
+        // dashed from the last point on past the mouse to the top edge: beyond the cross, where no
+        // rubber band covers it, each dash and gap is 5.7 pixels up the diagonal and lights 2 of them
+        let on_guide = |from: i32, to: i32| (from..to).filter(|k| c.get(200 + k, 357 - k) == GUIDE).count();
+        let past_the_mouse = on_guide(120, 355);
+        assert!((75..=95).contains(&past_the_mouse), "{past_the_mouse} guide pixels past the mouse");
+        assert!(on_guide(340, 357) > 0, "the guide reaches the edge of the drawing area");
+        // the cross on the point a click would give: the foot of the mouse on the guide, 102 pixels
+        // across and up, the middle of pixel 302,255
+        for (dx, dy) in [(0, 0), (4, 4), (-4, 4), (4, -4), (-4, -4)] {
+            assert_eq!(c.get(302 + dx, 255 + dy), GUIDE, "{dx},{dy}");
+        }
+        // and the angle, below and to the right of it
+        let label = Rect::new(302 + 16, 255 + 7, 3 * 12, 18);
+        assert!(count(&c, label, GUIDE) > 40);
+        // the rubber band runs up the same diagonal to that point
+        assert_ne!(c.get(250, 307), BACKGROUND);
+        // nothing of it outside the drawing area, and Escape takes it away
+        assert_eq!(count(&c, app.layout.panel, GUIDE) + count(&c, app.layout.status, GUIDE), 0);
+        app.handle(Event::Escape);
+        assert_eq!(count(&drawn(&app), area, GUIDE), 0);
+    }
+
+    #[test]
+    fn a_level_polar_guide_and_a_step_that_is_not_whole() {
+        let mut app = app_at_4px();
+        typed(&mut app, "polar 22.5");
+        typed(&mut app, "line 50.125,30.125");
+        // 300 pixels across and 3 down: on the guide at 0 degrees, along pixel row 357
+        app.handle(Event::MouseMove { x: 500, y: 360 });
+        assert_eq!(app.aim(), Some(crate::track::Aim { point: Point::new(125.125, 30.125), by: By::Polar(0.0) }));
+        let c = drawn(&app);
+        let past_the_mouse = count(&c, Rect::new(530, 357, 270, 1), GUIDE);
+        // dashes of 4 pixels with soft ends, 4 apart: 3 pixels in every 8 at full strength
+        assert!((95..=107).contains(&past_the_mouse), "{past_the_mouse}");
+        assert_eq!(guide_label(0.0), "0\u{b0}");
+        // up at 22.5 degrees: 240 across, 99.4 up
+        app.handle(Event::MouseMove { x: 440, y: 258 });
+        assert_eq!(app.aim().map(|aim| aim.by), Some(By::Polar(22.5)));
+        assert_eq!(guide_label(22.5), "22.5\u{b0}");
+        assert!(readout(&app).ends_with("angle 22.5000\u{b0}"), "{}", readout(&app));
+    }
+
+    #[test]
+    fn grid_snap_shows_a_dot_on_the_grid_point_a_click_would_go_to() {
+        let mut app = app_at_4px();
+        let area = app.layout.drawing;
+        typed(&mut app, "snap 5");
+        // nothing asking for a point: no dot
+        app.handle(Event::MouseMove { x: 210, y: 350 });
+        assert_eq!(count(&drawn(&app), area, GUIDE), 0);
+        typed(&mut app, "line");
+        // the mouse is at 52.6,32; the grid point 55,30 is on the corner of pixel 220,358
+        assert_eq!(app.aim(), Some(crate::track::Aim { point: Point::new(55.0, 30.0), by: By::Grid }));
+        assert_eq!(readout(&app), "X 55.0000  Y 30.0000");
+        let c = drawn(&app);
+        assert_eq!(count(&c, area, GUIDE), 25);
+        assert_eq!(count(&c, Rect::new(218, 356, 5, 5), GUIDE), 25);
+        // the rubber band of the next point starts on the grid point and ends on one
+        app.handle(Event::MouseDown { button: Button::Left, x: 210, y: 350, shift: false });
+        app.handle(Event::MouseMove { x: 395, y: 301 });
+        assert_eq!(readout(&app), "X 100.0000  Y 45.0000    length 47.4342  angle 18.4349\u{b0}");
+    }
+
+    #[test]
+    fn the_status_bar_names_the_aids_that_are_on() {
+        let mut app = App::new(800, 600, 2);
+        assert_eq!(status_flags(&app), "");
+        typed(&mut app, "snap 2.5");
+        typed(&mut app, "ortho on");
+        assert_eq!(status_flags(&app), "snap 2.5   ortho");
+        typed(&mut app, "polar 22.5");
+        assert_eq!(status_flags(&app), "snap 2.5   polar 22.5\u{b0}");
+        typed(&mut app, "osnap off");
+        typed(&mut app, "snap grid");
+        assert_eq!(status_summary(&app), "0 objects   grid 10   zoom 4 px/unit   osnap off   snap grid   polar 22.5\u{b0}");
+        typed(&mut app, "snap off");
+        typed(&mut app, "polar off");
+        typed(&mut app, "osnap on");
+        assert_eq!(status_summary(&app), "0 objects   grid 10   zoom 4 px/unit");
+
+        // While a line is drawn the readout leaves no room for all of that in a window 800 wide;
+        // the aids that are on are kept, since they change what a click does.
+        let dim = |app: &App| count(&drawn(app), app.layout.status, TEXT_STATUS_DIM);
+        typed(&mut app, "line 0,0");
+        app.handle(Event::MouseMove { x: 400, y: 200 });
+        assert_eq!(dim(&app), 0);
+        typed(&mut app, "ortho on");
+        let flags_only = dim(&app);
+        assert!(flags_only > 40, "{flags_only}");
+        app.handle(Event::MouseMove { x: 400, y: 500 });
+        assert!(dim(&app) > 4 * flags_only, "with the readout short the whole summary is back");
+    }
+
+    /// A circle 80 pixels round pixel 200,357, a line along row 437 from
+    /// column 400 to 600, and a rectangle over columns 440 to 560 and rows
+    /// 237 to 317.
+    fn three_shapes() -> App {
+        let mut app = app_at_4px();
+        typed(&mut app, "circle 50.125,30.125 20");
+        typed(&mut app, "line 100.125,10.125 150.125,10.125");
+        typed(&mut app, "");
+        typed(&mut app, "rect 110.125,40.125 @30,20");
+        app
+    }
+
+    #[test]
+    fn selected_objects_are_drawn_in_a_colour_of_their_own() {
+        let mut app = three_shapes();
+        let area = app.layout.drawing;
+        assert_eq!(count(&drawn(&app), area, SELECTED), 0);
+        assert!(status_summary(&app).starts_with("3 objects   grid"));
+        typed(&mut app, "select 150.125,10.125");
+        typed(&mut app, "");
+        let c = drawn(&app);
+        assert_eq!(c.get(450, 437), SELECTED);
+        assert_eq!(c.get(280, 357), ENTITY, "the circle is not selected");
+        assert_eq!(c.get(500, 317), ENTITY, "nor the rectangle");
+        // 200 pixels long and 2 wide: one row of the full colour between two fainter ones
+        let lit = count(&c, area, SELECTED);
+        assert!((195..=205).contains(&lit), "{lit}");
+        assert!(status_summary(&app).starts_with("3 objects (1 selected)   grid"), "{}", status_summary(&app));
+        // it stays so while another command runs
+        typed(&mut app, "circle 5,5");
+        assert_eq!(drawn(&app).get(450, 437), SELECTED);
+        app.handle(Event::Escape);
+        // with the mouse on it, it is marked as what a click would pick, like any other
+        app.handle(Event::MouseMove { x: 500, y: 437 });
+        assert_eq!(drawn(&app).get(450, 437), MARKED);
+        app.handle(Event::MouseMove { x: 500, y: 100 });
+        // Escape lets go of it
+        app.handle(Event::Escape);
+        assert_eq!(count(&drawn(&app), area, SELECTED), 0);
+    }
+
+    #[test]
+    fn a_selection_box_is_drawn_while_it_is_dragged() {
+        let mut app = three_shapes();
+        let area = app.layout.drawing;
+        let plain = drawn(&app);
+        assert_eq!(count(&plain, area, WINDOW_BOX) + count(&plain, area, CROSSING_BOX), 0);
+
+        // left to right round the rectangle: a window
+        app.handle(Event::MouseMove { x: 420, y: 220 });
+        app.handle(Event::MouseDown { button: Button::Left, x: 420, y: 220, shift: false });
+        app.handle(Event::MouseMove { x: 580, y: 330 });
+        let c = drawn(&app);
+        // a solid edge (the crosshair covers the corner at the mouse) ...
+        for x in 421..580 {
+            assert_eq!(c.get(x, 220), WINDOW_BOX, "top edge at {x}");
+        }
+        for y in 221..305 {
+            assert_eq!(c.get(420, y), WINDOW_BOX, "left edge at {y}");
+            assert_eq!(c.get(580, y), WINDOW_BOX, "right edge at {y}");
+        }
+        // ... its colour thinly over what it covers, and nothing changed outside it
+        for (x, y) in [(430, 230), (500, 280), (571, 325)] {
+            assert_eq!(c.get(x, y), mix(plain.get(x, y), WINDOW_BOX, BOX_TINT), "{x},{y}");
+            assert_ne!(c.get(x, y), plain.get(x, y));
+        }
+        for (x, y) in [(410, 280), (500, 210), (500, 345), (280, 357), (450, 437)] {
+            assert_eq!(c.get(x, y), plain.get(x, y), "{x},{y}");
+        }
+        // the rectangle it would take is marked, in the full colour; the line is not
+        assert_eq!(c.get(500, 237), MARKED);
+        assert_eq!(c.get(440, 280), MARKED);
+        assert_eq!(c.get(450, 437), ENTITY);
+        // its name below and to the right of the mouse
+        assert_eq!(box_label(&app.selection_box().unwrap()), "window");
+        let named = count(&c, Rect::new(590, 335, 90, 30), WINDOW_BOX);
+        assert!(named > 60, "{named}");
+        // let go: the box is gone and the rectangle is selected
+        app.handle(Event::MouseUp { button: Button::Left });
+        let c = drawn(&app);
+        assert_eq!(count(&c, area, WINDOW_BOX), 0);
+        assert_eq!(c.get(500, 237), SELECTED);
+
+        // right to left over the line: a crossing box, with a dashed edge
+        app.handle(Event::MouseMove { x: 650, y: 400 });
+        app.handle(Event::MouseDown { button: Button::Left, x: 650, y: 400, shift: true });
+        app.handle(Event::MouseMove { x: 350, y: 460 });
+        let c = drawn(&app);
+        let edge = count(&c, Rect::new(380, 400, 260, 1), CROSSING_BOX);
+        assert!((130..=180).contains(&edge), "{edge} of 260 pixels of a dashed edge");
+        assert_eq!(count(&c, area, WINDOW_BOX), 0);
+        assert_eq!(c.get(500, 420), mix(plain.get(500, 420), CROSSING_BOX, BOX_TINT));
+        assert_eq!(c.get(500, 437), MARKED, "the line it touches");
+        assert_eq!(c.get(500, 237), SELECTED, "what is selected stays so");
+        assert_eq!(box_label(&app.selection_box().unwrap()), "crossing, dropping");
+        // Escape takes the box away
+        app.handle(Event::Escape);
+        assert_eq!(count(&drawn(&app), area, CROSSING_BOX), 0);
+    }
+
+    #[test]
+    fn move_shows_the_selection_where_a_click_would_put_it() {
+        let mut app = three_shapes();
+        let area = app.layout.drawing;
+        typed(&mut app, "select 150.125,10.125");
+        typed(&mut app, "move");
+        app.handle(Event::MouseMove { x: 300, y: 137 });
+        assert_eq!(count(&drawn(&app), area, PREVIEW), 0, "nothing to show before the base point");
+        // from the left end of the line: with the mouse at pixel 300,137 the line would lie along
+        // row 137 from column 300 to 500
+        typed(&mut app, "100.125,10.125");
+        let c = drawn(&app);
+        let ghost = count(&c, Rect::new(325, 137, 170, 1), PREVIEW);
+        assert!((85..=120).contains(&ghost), "{ghost} of 170 pixels of a dashed line");
+        // and the rubber band from the base point to the mouse
+        let band = count(&c, Rect::new(305, 145, 90, 290), PREVIEW);
+        assert!(band > 30, "{band}");
+        // the line itself is still where it was, selected
+        assert_eq!(c.get(450, 437), SELECTED);
+        assert_eq!(readout(&app), "X 75.1250  Y 85.1250    length 79.0569  angle 108.4349\u{b0}");
+        // the click moves it there
+        app.handle(Event::MouseDown { button: Button::Left, x: 300, y: 137, shift: false });
+        app.handle(Event::MouseMove { x: 300, y: 300 });
+        let c = drawn(&app);
+        assert_eq!(count(&c, area, PREVIEW), 0);
+        assert_eq!(c.get(450, 137), SELECTED);
+        assert!(c.get(450, 437) != SELECTED && c.get(450, 437) != ENTITY, "nothing is left where it was");
     }
 }

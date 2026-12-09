@@ -8,6 +8,12 @@ use crate::drawing::Drawing;
 use crate::font;
 use crate::geom::Point;
 use crate::history::{Row, last_rows};
+use crate::select;
+#[cfg(test)]
+use crate::snap::Snap;
+use crate::track::Aim;
+#[cfg(test)]
+use crate::track::By;
 use crate::view::View;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -24,11 +30,14 @@ pub enum Event {
     Enter,
     Backspace,
     Escape,
+    /// The Delete key.
+    Delete,
     /// Scroll the command history back by a page, or forward again.
     PageUp,
     PageDown,
     MouseMove { x: i32, y: i32 },
-    MouseDown { button: Button, x: i32, y: i32 },
+    /// `shift` says whether a Shift key was held as the button went down.
+    MouseDown { button: Button, x: i32, y: i32, shift: bool },
     MouseUp { button: Button },
     /// Wheel movement in notches, positive away from the user (zoom in).
     Wheel { notches: f64 },
@@ -42,6 +51,34 @@ pub const WHEEL_STEP: f64 = 1.25;
 pub const LOG_LINES: i32 = 6;
 /// Rows the history moves for one notch of the wheel.
 pub const WHEEL_ROWS: f64 = 2.0;
+/// How far the mouse has to move with the left button down before that is
+/// a drag and not a click, in pixels, times the text scale.
+pub const DRAG_PX: i32 = 2;
+
+/// The left button held down where the mouse picks objects: a click on
+/// one, or a selection box being dragged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Press {
+    /// Where the button went down, and where the mouse has got to since.
+    from: (i32, i32),
+    to: (i32, i32),
+    /// Shift was held: what is picked leaves the selection.
+    shift: bool,
+    /// The mouse has moved far enough for this to be a box.
+    dragging: bool,
+}
+
+/// A selection box as it stands, in world units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SelectionBox {
+    /// Where it was begun, and the corner at the mouse.
+    pub from: Point,
+    pub to: Point,
+    /// It takes what it touches; otherwise only what is wholly inside.
+    pub crossing: bool,
+    /// What it takes leaves the selection.
+    pub remove: bool,
+}
 
 /// Where the parts of the window are, for a window size and text size.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -94,6 +131,8 @@ pub struct App {
     pub mouse: Option<(i32, i32)>,
     /// Where the mouse was at the last step of a middle-button drag.
     drag: Option<(i32, i32)>,
+    /// The left button, held down to pick an object or drag a selection box.
+    press: Option<Press>,
     /// Rows the history is scrolled back by, and how long the history was
     /// when it was scrolled: anything printed since brings the end back
     /// into view.
@@ -107,6 +146,7 @@ impl App {
         let layout = Layout::new(w, h, ui_scale);
         let mut commands = Commands::new();
         commands.pick_px = 4.0 * ui_scale as f64;
+        commands.snap_px = 5.0 * ui_scale as f64;
         App {
             drawing: Drawing::default(),
             view: View::initial(layout.drawing.w() as f64, layout.drawing.h() as f64),
@@ -114,6 +154,7 @@ impl App {
             input: String::new(),
             mouse: None,
             drag: None,
+            press: None,
             scroll: 0,
             scroll_at: 0,
             layout,
@@ -167,6 +208,56 @@ impl App {
         self.mouse_in_drawing().map(|(x, y)| self.view.to_world(x, y))
     }
 
+    /// The world point under the middle of window pixel `x`, `y`.
+    fn world_at(&self, (x, y): (i32, i32)) -> Point {
+        let area = self.layout.drawing;
+        self.view.to_world((x - area.x0) as f64 + 0.5, (y - area.y0) as f64 + 0.5)
+    }
+
+    /// The selection box on screen, if there is one: the one being dragged
+    /// with the left button, a window if the mouse has gone to the right of
+    /// where it started and a crossing box if to the left; or the one whose
+    /// first corner was given after `w` or `c` in `select`, out to the mouse.
+    pub fn selection_box(&self) -> Option<SelectionBox> {
+        if let Some(press) = self.press.filter(|press| press.dragging) {
+            return Some(SelectionBox {
+                from: self.world_at(press.from),
+                to: self.world_at(press.to),
+                crossing: press.to.0 < press.from.0,
+                remove: press.shift || self.commands.removing(),
+            });
+        }
+        let (from, crossing) = self.commands.box_from()?;
+        Some(SelectionBox { from, to: self.mouse_world()?, crossing, remove: self.commands.removing() })
+    }
+
+    /// The objects to show marked, by their places in the drawing: those
+    /// the selection box on screen would take, or else the one a click
+    /// would pick or `list` has described.
+    pub fn marked(&self) -> Vec<usize> {
+        match self.selection_box() {
+            Some(area) => select::in_box(&self.drawing, area.from, area.to, area.crossing),
+            None => self.commands.marked(self.mouse_world(), &self.drawing, &self.view),
+        }
+    }
+
+    /// The point a click at the mouse would give the running command, and
+    /// how it comes about: an object snap, ortho, a polar guide, the snap
+    /// grid, or simply the point under the mouse. The rubber band and the
+    /// readout follow this point.
+    pub fn aim(&self) -> Option<Aim> {
+        Some(self.commands.aim_at(self.mouse_world()?, &self.drawing, &self.view))
+    }
+
+    /// The object snap a click at the mouse would use, if one is in reach.
+    #[cfg(test)]
+    pub fn snap(&self) -> Option<Snap> {
+        match self.aim()? {
+            Aim { point, by: By::Object(mode) } => Some(Snap { mode, point }),
+            _ => None,
+        }
+    }
+
     pub fn handle(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Text(text) => self.input.extend(text.chars().filter(|c| !c.is_control())),
@@ -175,8 +266,19 @@ impl App {
                 self.input.pop();
             }
             Event::Escape => {
-                self.input.clear();
-                self.commands.cancel();
+                // Escape undoes the nearest thing to hand: a box being
+                // dragged; else what is typed, with the running command;
+                // else, at the empty prompt, the selection.
+                let typed = !std::mem::take(&mut self.input).is_empty();
+                let dragging = self.press.take().is_some_and(|press| press.dragging);
+                if !dragging && !(typed && self.commands.idle()) {
+                    self.commands.cancel();
+                }
+            }
+            Event::Delete => {
+                if self.input.is_empty() {
+                    self.commands.delete_key(&mut self.drawing);
+                }
             }
             Event::PageUp => self.scroll_history(LOG_LINES as i64 - 1),
             Event::PageDown => self.scroll_history(1 - LOG_LINES as i64),
@@ -185,12 +287,22 @@ impl App {
                     self.view.pan_px((x - px) as f64, (y - py) as f64);
                     self.drag = Some((x, y));
                 }
+                if let Some(press) = &mut self.press {
+                    press.to = (x, y);
+                    let far = DRAG_PX * self.layout.scale;
+                    press.dragging |= (x - press.from.0).abs() >= far || (y - press.from.1).abs() >= far;
+                }
                 self.mouse = Some((x, y));
             }
-            Event::MouseDown { button, x, y } => {
+            Event::MouseDown { button, x, y, shift } => {
                 self.mouse = Some((x, y));
                 let on_drawing = self.layout.drawing.contains(x, y);
                 match button {
+                    // Where the mouse picks objects, what the button means
+                    // is known when it comes up: a click or a drag.
+                    Button::Left if on_drawing && self.commands.picks() => {
+                        self.press = Some(Press { from: (x, y), to: (x, y), shift, dragging: false });
+                    }
                     Button::Left => {
                         if let Some(p) = self.mouse_world() {
                             self.commands.click(p, &mut self.drawing, &mut self.view);
@@ -204,6 +316,21 @@ impl App {
             Event::MouseUp { button } => {
                 if button == Button::Middle {
                     self.drag = None;
+                }
+                if button == Button::Left {
+                    let area = self.selection_box();
+                    // A command typed while the button was down has the say now.
+                    if let Some(press) = self.press.take().filter(|_| self.commands.picks()) {
+                        match area {
+                            Some(area) => {
+                                self.commands.pick_box(area.from, area.to, area.crossing, press.shift, &self.drawing);
+                            }
+                            None => {
+                                let at = self.world_at(press.from);
+                                self.commands.pick_at(at, press.shift, &self.drawing, &self.view);
+                            }
+                        }
+                    }
                 }
             }
             Event::Wheel { notches } => {
@@ -225,6 +352,8 @@ impl App {
     }
 
     fn enter(&mut self) -> Vec<Effect> {
+        // A typed length goes the way the mouse points.
+        self.commands.pointer = self.mouse_world();
         let line = std::mem::take(&mut self.input);
         self.commands.submit(&line, &mut self.drawing, &mut self.view)
     }
@@ -246,7 +375,7 @@ mod tests {
 
     fn click(app: &mut App, button: Button, x: i32, y: i32) -> Vec<Effect> {
         app.handle(Event::MouseMove { x, y });
-        let effects = app.handle(Event::MouseDown { button, x, y });
+        let effects = app.handle(Event::MouseDown { button, x, y, shift: false });
         app.handle(Event::MouseUp { button });
         effects
     }
@@ -330,7 +459,7 @@ mod tests {
         let mut a = app();
         a.handle(Event::MouseMove { x: 100, y: 100 });
         let grabbed = a.mouse_world().unwrap();
-        a.handle(Event::MouseDown { button: Button::Middle, x: 100, y: 100 });
+        a.handle(Event::MouseDown { button: Button::Middle, x: 100, y: 100, shift: false });
         a.handle(Event::MouseMove { x: 130, y: 90 });
         a.handle(Event::MouseMove { x: 180, y: 140 });
         assert!(grabbed.dist(a.mouse_world().unwrap()) < 1e-9, "the grabbed point follows the mouse");
@@ -339,7 +468,7 @@ mod tests {
         a.handle(Event::MouseMove { x: 300, y: 300 });
         assert_eq!(a.view, view, "moving without the button does not pan");
         // a left-button drag does not pan either
-        a.handle(Event::MouseDown { button: Button::Left, x: 300, y: 300 });
+        a.handle(Event::MouseDown { button: Button::Left, x: 300, y: 300, shift: false });
         a.handle(Event::MouseMove { x: 350, y: 350 });
         assert_eq!(a.view, view);
     }
@@ -528,5 +657,275 @@ mod tests {
         click(&mut a, Button::Left, mx as i32, my as i32);
         assert_eq!(a.commands.log.last().unwrap().text, "Nothing there.");
         assert_eq!(a.drawing.entities.len(), 1);
+    }
+
+    #[test]
+    fn a_click_near_an_end_gives_the_command_the_end_itself() {
+        use crate::snap::Mode;
+        let mut a = app();
+        typed(&mut a, "line 10,20 40.7,35.9");
+        a.handle(Event::Enter);
+        let end = Point::new(40.7, 35.9);
+        let (x, y) = a.view.to_screen(end);
+        let (x, y) = (x as i32 + 6, y as i32 + 5);
+        // nothing is asking for a point yet
+        a.handle(Event::MouseMove { x, y });
+        assert_eq!(a.snap(), None);
+        typed(&mut a, "line");
+        assert_eq!(a.snap(), Some(Snap { mode: Mode::End, point: end }));
+        click(&mut a, Button::Left, x, y);
+        typed(&mut a, "@5,5");
+        assert_eq!(a.drawing.entities[1], Entity::Line { a: end, b: Point::new(40.7 + 5.0, 35.9 + 5.0) });
+        // 12 pixels away is out of reach, and off the drawing area there is no mouse to snap
+        a.handle(Event::MouseMove { x: x + 6, y: y - 5 });
+        assert_eq!(a.snap(), None);
+        a.handle(Event::MouseMove { x, y: 590 });
+        assert_eq!(a.snap(), None);
+    }
+
+    #[test]
+    fn the_snap_distance_grows_with_the_text_size() {
+        assert_eq!(App::new(800, 600, 1).commands.snap_px, 5.0);
+        assert_eq!(App::new(800, 600, 2).commands.snap_px, 10.0);
+        assert_eq!(App::new(800, 600, 4).commands.snap_px, 20.0);
+    }
+
+    #[test]
+    fn a_typed_length_goes_the_way_the_mouse_points() {
+        let mut a = app();
+        typed(&mut a, "polar 45");
+        typed(&mut a, "line 10,20");
+        // a little off the 45 degree guide from 10,20
+        let (x, y) = a.view.to_screen(Point::new(40.0, 51.0));
+        a.handle(Event::MouseMove { x: x as i32, y: y as i32 });
+        assert_eq!(a.aim().map(|aim| aim.by), Some(By::Polar(45.0)));
+        typed(&mut a, "50");
+        let start = Point::new(10.0, 20.0);
+        assert_eq!(a.drawing.entities, [Entity::Line { a: start, b: start.polar(50.0, 45.0) }]);
+        // with the mouse over the command panel there is no way to go
+        a.handle(Event::MouseMove { x: 300, y: 450 });
+        assert_eq!(a.aim(), None);
+        typed(&mut a, "50");
+        assert_eq!(a.drawing.entities.len(), 1);
+        assert!(a.commands.log.last().unwrap().text.starts_with("\"50\" is a length, and a length needs the mouse"));
+    }
+
+    /// A circle, a line and a rectangle in a window that shows 4 pixels a
+    /// unit with 0,0 at its bottom left corner: the circle is 80 pixels
+    /// round pixel 200,357; the line runs along row 437 from 400 to 600;
+    /// the rectangle is columns 440 to 560 and rows 237 to 317.
+    fn three_shapes() -> App {
+        let mut a = App::new(800, 666, 2);
+        typed(&mut a, "zoom w 0,0 200,119.5");
+        typed(&mut a, "circle 50.125,30.125 20");
+        typed(&mut a, "line 100.125,10.125 150.125,10.125");
+        typed(&mut a, "");
+        typed(&mut a, "rect 110.125,40.125 @30,20");
+        assert_eq!(a.drawing.entities.len(), 3);
+        a.commands.log.clear();
+        a
+    }
+
+    fn press(app: &mut App, x: i32, y: i32, shift: bool) {
+        app.handle(Event::MouseMove { x, y });
+        app.handle(Event::MouseDown { button: Button::Left, x, y, shift });
+    }
+
+    fn release(app: &mut App, x: i32, y: i32) {
+        app.handle(Event::MouseMove { x, y });
+        app.handle(Event::MouseUp { button: Button::Left });
+    }
+
+    fn said(a: &App) -> Vec<&str> {
+        a.commands.log.iter().map(|l| l.text.as_str()).collect()
+    }
+
+    #[test]
+    fn a_click_selects_the_object_under_the_mouse_and_shift_drops_it() {
+        let mut a = three_shapes();
+        // on the line, and five pixels above the rectangle
+        click(&mut a, Button::Left, 500, 437);
+        click(&mut a, Button::Left, 500, 232);
+        assert_eq!(a.commands.selection(), [1, 2]);
+        // empty space selects nothing and lets go of nothing
+        click(&mut a, Button::Left, 700, 100);
+        assert_eq!(a.commands.selection(), [1, 2]);
+        // inside the circle is empty space too
+        click(&mut a, Button::Left, 200, 357);
+        assert_eq!(a.commands.selection(), [1, 2]);
+        // with Shift the object leaves the selection
+        press(&mut a, 500, 437, true);
+        assert_eq!(a.commands.selection(), [1, 2], "nothing happens until the button comes up");
+        a.handle(Event::MouseUp { button: Button::Left });
+        assert_eq!(a.commands.selection(), [2]);
+        assert_eq!(
+            said(&a),
+            [
+                "Object 2 (line) selected; 1 in the selection.",
+                "Object 3 (polyline) selected; 2 in the selection.",
+                "Object 2 (line) dropped; 1 in the selection.",
+            ]
+        );
+        // the mouse may slip a little between down and up: three pixels is still a click
+        press(&mut a, 280, 357, false);
+        release(&mut a, 283, 354);
+        assert_eq!(a.commands.selection(), [0, 2]);
+        assert_eq!(a.selection_box(), None);
+        // clicks on the panel are nothing
+        click(&mut a, Button::Left, 500, 500);
+        assert_eq!(a.commands.selection(), [0, 2]);
+    }
+
+    #[test]
+    fn a_drag_to_the_right_is_a_window_and_to_the_left_a_crossing_box() {
+        let mut a = three_shapes();
+        // round the rectangle, left to right and downwards
+        press(&mut a, 420, 220, false);
+        a.handle(Event::MouseMove { x: 423, y: 223 });
+        assert_eq!(a.selection_box(), None, "not a drag yet");
+        a.handle(Event::MouseMove { x: 424, y: 223 });
+        assert!(a.selection_box().is_some());
+        a.handle(Event::MouseMove { x: 580, y: 330 });
+        let area = a.selection_box().unwrap();
+        assert_eq!((area.from, area.to), (a.view.to_world(420.5, 220.5), a.view.to_world(580.5, 330.5)));
+        assert!(!area.crossing && !area.remove);
+        assert_eq!(a.marked(), [2], "what it would take is marked");
+        assert!(a.commands.selection().is_empty());
+        a.handle(Event::MouseUp { button: Button::Left });
+        assert_eq!(a.commands.selection(), [2]);
+        assert_eq!(a.selection_box(), None);
+        // a window over part of the line and the rectangle holds neither whole
+        press(&mut a, 300, 300, false);
+        release(&mut a, 500, 460);
+        assert_eq!(a.commands.selection(), [2]);
+        // the same box the other way is a crossing box: it takes both, and upwards is as good as down
+        press(&mut a, 500, 460, false);
+        a.handle(Event::MouseMove { x: 300, y: 300 });
+        let area = a.selection_box().unwrap();
+        assert!(area.crossing && !area.remove);
+        assert_eq!(a.marked(), [1, 2]);
+        a.handle(Event::MouseUp { button: Button::Left });
+        assert_eq!(a.commands.selection(), [1, 2]);
+        // with Shift held as the button goes down, what the box takes is dropped
+        press(&mut a, 520, 450, true);
+        a.handle(Event::MouseMove { x: 480, y: 420 });
+        assert!(a.selection_box().unwrap().remove);
+        a.handle(Event::MouseUp { button: Button::Left });
+        assert_eq!(a.commands.selection(), [2]);
+        // straight down is a window
+        press(&mut a, 700, 100, false);
+        a.handle(Event::MouseMove { x: 700, y: 300 });
+        assert!(!a.selection_box().unwrap().crossing);
+        a.handle(Event::MouseUp { button: Button::Left });
+        assert_eq!(
+            said(&a),
+            [
+                "Window 105.125,64.375 to 145.125,36.875: 1 object inside, 1 added; 1 in the selection.",
+                "Window 75.125,44.375 to 125.125,4.375: nothing is wholly inside it.",
+                "Crossing 125.125,4.375 to 75.125,44.375: 2 objects touched, 1 added; 2 in the selection.",
+                "Crossing 130.125,6.875 to 120.125,14.375: 1 object touched, 1 dropped; 1 in the selection.",
+                "Window 175.125,94.375 to 175.125,44.375: nothing is wholly inside it.",
+            ]
+        );
+        // a drag that ends over the command panel, or off the window, still counts
+        press(&mut a, 380, 200, false);
+        a.handle(Event::MouseMove { x: 620, y: 500 });
+        a.handle(Event::MouseLeave);
+        assert!(a.selection_box().is_some());
+        a.handle(Event::MouseUp { button: Button::Left });
+        assert_eq!(a.commands.selection(), [1, 2]);
+        // the middle button still pans and the view is none the worse for all this
+        assert!((a.view.scale - 4.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn escape_ends_a_drag_then_the_command_then_the_selection() {
+        let mut a = three_shapes();
+        click(&mut a, Button::Left, 500, 437);
+        // a box half dragged: Escape drops the box and nothing else
+        press(&mut a, 420, 220, false);
+        a.handle(Event::MouseMove { x: 580, y: 330 });
+        a.handle(Event::Escape);
+        assert_eq!(a.selection_box(), None);
+        release(&mut a, 580, 330);
+        assert_eq!(a.commands.selection(), [1]);
+        // something typed: Escape rubs it out and keeps the selection
+        a.handle(Event::Text("mov".into()));
+        a.handle(Event::Escape);
+        assert_eq!((a.input.as_str(), a.commands.selection()), ("", &[1usize][..]));
+        // a command running: Escape cancels it and keeps the selection
+        typed(&mut a, "move");
+        typed(&mut a, "0,0");
+        a.handle(Event::Escape);
+        assert_eq!((a.commands.prompt(), a.commands.selection()), ("Command:", &[1usize][..]));
+        // nothing else to undo: Escape lets go of the selection
+        a.handle(Event::Escape);
+        assert!(a.commands.selection().is_empty());
+        assert_eq!(said(&a).last(), Some(&"Selection cleared."));
+        // a command typed while the button is down has the say when it comes up
+        press(&mut a, 420, 220, false);
+        a.handle(Event::MouseMove { x: 580, y: 330 });
+        typed(&mut a, "line");
+        a.handle(Event::MouseUp { button: Button::Left });
+        assert!(a.commands.selection().is_empty() && a.drawing.entities.len() == 3);
+        assert_eq!(a.selection_box(), None);
+    }
+
+    #[test]
+    fn the_delete_key_deletes_what_is_selected() {
+        let mut a = three_shapes();
+        a.handle(Event::Delete);
+        assert_eq!(a.drawing.entities.len(), 3, "nothing selected, nothing deleted");
+        click(&mut a, Button::Left, 500, 437);
+        click(&mut a, Button::Left, 280, 357);
+        // not while something is being typed
+        a.handle(Event::Text("lin".into()));
+        a.handle(Event::Delete);
+        assert_eq!(a.drawing.entities.len(), 3);
+        a.handle(Event::Escape);
+        // nor while a command is running
+        typed(&mut a, "line");
+        a.handle(Event::Delete);
+        assert_eq!(a.drawing.entities.len(), 3);
+        a.handle(Event::Escape);
+        a.handle(Event::Delete);
+        assert!(matches!(a.drawing.entities[..], [Entity::Polyline { .. }]));
+        assert!(a.commands.selection().is_empty());
+        assert_eq!(said(&a).last(), Some(&"Deleted 2 objects; 1 left."));
+    }
+
+    #[test]
+    fn the_mouse_selects_for_move_and_gives_its_points() {
+        let mut a = three_shapes();
+        // move with nothing selected: a click and a drag choose, the right button says that is all
+        typed(&mut a, "move");
+        click(&mut a, Button::Left, 280, 357);
+        press(&mut a, 380, 470, false);
+        release(&mut a, 620, 400);
+        assert_eq!(a.commands.selection(), [0, 1]);
+        click(&mut a, Button::Right, 700, 100);
+        assert_eq!(a.commands.prompt(), "move - base point:");
+        // now a click is a point at once, as the button goes down: the end of the line, snapped
+        press(&mut a, 403, 440, false);
+        assert_eq!(a.commands.prompt(), "move - second point:");
+        assert_eq!(a.commands.anchor(), Some(Point::new(100.125, 10.125)));
+        a.handle(Event::MouseUp { button: Button::Left });
+        assert_eq!(a.selection_box(), None);
+        // the second point, on nothing: the line's end goes to the point under the mouse
+        click(&mut a, Button::Left, 300, 100);
+        let to = a.view.to_world(300.5, 100.5);
+        assert_eq!(a.drawing.entities[1], Entity::Line { a: to, b: Point::new(to.x + 50.0, to.y) });
+        assert!(matches!(a.drawing.entities[0], Entity::Circle { center, radius } if radius == 20.0 && (center.x - (to.x - 50.0)).abs() < 1e-9));
+        assert_eq!(a.commands.prompt(), "Command:");
+
+        // corners clicked one after the other, after w typed in select
+        typed(&mut a, "select none w");
+        click(&mut a, Button::Left, 420, 220);
+        assert_eq!(a.selection_box(), Some(SelectionBox { from: a.view.to_world(420.5, 220.5), to: a.view.to_world(420.5, 220.5), crossing: false, remove: false }));
+        a.handle(Event::MouseMove { x: 580, y: 330 });
+        assert_eq!(a.marked(), [2]);
+        click(&mut a, Button::Left, 580, 330);
+        assert_eq!(a.commands.selection(), [2]);
+        assert_eq!(a.selection_box(), None);
     }
 }

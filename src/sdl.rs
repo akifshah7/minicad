@@ -29,6 +29,7 @@ pub const WINDOWEVENT_LEAVE: u8 = 11;
 pub const K_BACKSPACE: i32 = 8;
 pub const K_RETURN: i32 = 13;
 pub const K_ESCAPE: i32 = 27;
+pub const K_DELETE: i32 = 127;
 pub const K_KP_ENTER: i32 = 0x4000_0058;
 pub const K_PAGEUP: i32 = 0x4000_004b;
 pub const K_PAGEDOWN: i32 = 0x4000_004e;
@@ -38,6 +39,9 @@ pub const BUTTON_MIDDLE: u8 = 2;
 pub const BUTTON_RIGHT: u8 = 3;
 
 pub const MOUSEWHEEL_FLIPPED: u32 = 1;
+
+/// Either Shift key, in what `SDL_GetModState` returns.
+pub const KMOD_SHIFT: c_int = 0x0003;
 
 /// `SDL_Event`: a 56-byte union whose first field is the event type. The
 /// fields used are read by offset.
@@ -112,4 +116,5 @@ unsafe extern "C" {
     pub fn SDL_WaitEventTimeout(event: *mut Event, timeout_ms: c_int) -> c_int;
     pub fn SDL_StartTextInput();
     pub fn SDL_ShowCursor(toggle: c_int) -> c_int;
+    pub fn SDL_GetModState() -> c_int;
 }

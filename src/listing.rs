@@ -5,6 +5,9 @@
 //! exactly the stored value, so a point that is off by a hair shows it.
 //! Numbers worked out from those (lengths, angles of lines, areas, the
 //! centre and radius of a polyline's arc side) are rounded to 9 decimals.
+//! The two ends of an arc are the exception: they are worked out from its
+//! centre, radius and angles, but an end snap gives exactly those points to
+//! whatever is drawn onto them, so they are printed in full to be compared.
 
 use crate::drawing::Entity;
 use crate::geom::{Point, bulge_arc, fmt_exact, fmt_num, fmt_point_exact, sweep};
@@ -48,8 +51,10 @@ pub fn describe(entity: &Entity, number: usize, count: usize) -> Vec<String> {
             fmt_exact(*end),
             worked(sweep(*start, *end)),
             worked(entity.length()),
-            worked_point(center.polar(*radius, *start)),
-            worked_point(center.polar(*radius, *end)),
+            // An arc's ends are where its angles put them, and those are
+            // the very points an end snap hands out: in full, like stored ones.
+            fmt_point_exact(center.polar(*radius, *start)),
+            fmt_point_exact(center.polar(*radius, *end)),
         )],
         Entity::Polyline { verts, closed } => {
             let sides = entity.sides().len();
@@ -156,10 +161,12 @@ mod tests {
             describe(&arc, 1, 1),
             ["object 1 of 1: arc   center 150,25   radius 8   start angle 270\u{b0}   end angle 90\u{b0}   counterclockwise through 180\u{b0}   length 25.132741229   from 150,17 to 150,33"]
         );
+        // the ends are worked out from the angles, but they are the points an end snap gives, so
+        // they are printed in full for comparing with what was snapped to them
         let small = Entity::Arc { center: p(0.0, 0.0), radius: 10.0, start: 12.25, end: 57.25 };
         let text = describe(&small, 1, 1).remove(0);
         assert!(
-            text.ends_with("start angle 12.25\u{b0}   end angle 57.25\u{b0}   counterclockwise through 45\u{b0}   length 7.853981634   from 9.772311065,2.121776722 to 5.409744714,8.41039013"),
+            text.ends_with("start angle 12.25\u{b0}   end angle 57.25\u{b0}   counterclockwise through 45\u{b0}   length 7.853981634   from 9.772311064626788,2.1217767215644625 to 5.409744713679939,8.410390129643925"),
             "{text}"
         );
     }

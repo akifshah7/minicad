@@ -14,6 +14,9 @@ mod png;
 mod render;
 mod script;
 mod sdl;
+mod select;
+mod snap;
+mod track;
 mod view;
 mod window;
 

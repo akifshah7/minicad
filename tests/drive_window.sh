@@ -4,7 +4,9 @@
 #   drive_window.sh MINICAD_BINARY OUTPUT_DIR
 # Prints the program's command history. Leaves in OUTPUT_DIR: typed.png (the
 # program's own snapshot), screen.png (what the X server shows at that
-# moment), picking.png (the X server's view while an arc is half picked) and
+# moment), picking.png (the X server's view while an arc is half picked),
+# snapping.png (its view with the mouse near a corner while line asks),
+# polar.png (its view with the mouse near a polar guide) and
 # listed.png, scrolled.png, forward.png (its view while list is asking, with
 # the history at its end, scrolled back, and at its end again).
 bin=$1
@@ -41,9 +43,12 @@ at 700 100
 xdotool click 1
 xdotool click 3
 
-# two notches of the wheel towards the screen: the point under the mouse must stay put
+# two notches of the wheel towards the screen: the point under the mouse must
+# stay put. The end of the line just drawn is there; "none" has the click
+# taken as it is, so that what is printed is where the mouse was
 xdotool click 4 click 4
 enter 'line'
+enter 'none'
 xdotool click 1
 
 # drag with the middle button: the point under the mouse must come along
@@ -51,6 +56,7 @@ xdotool mousedown 2
 at 730 120
 at 760 140
 xdotool mouseup 2
+enter 'none'
 xdotool click 1
 xdotool key Escape
 
@@ -81,6 +87,29 @@ enter 'a'
 at 440 460
 xdotool click 1
 xdotool key Return
+
+# an object snap: with line asking and the mouse 4 pixels right of and 3
+# above the corner of the rectangle clicked at 200,400, the screen must show
+# the end marker on the corner, and the click must start the line there
+enter 'line'
+at 204 397
+sleep 0.5
+xwd -silent -id "$id" | convert xwd:- "$out/snapping.png"
+xdotool click 1
+enter '@10,0'
+xdotool key Return
+
+# polar tracking: a line from 100,0 (pixel 610,449) with the mouse near the
+# guide at 45 degrees; the screen must show the guide and its angle, and a
+# length typed there must go exactly along it
+enter 'polar 45'
+enter 'line 100,0'
+at 672 388
+sleep 0.5
+xwd -silent -id "$id" | convert xwd:- "$out/polar.png"
+enter '20'
+xdotool key Return
+enter 'polar off'
 
 # list: a click on the circle drawn above, 5 pixels off it, then a click on
 # empty space

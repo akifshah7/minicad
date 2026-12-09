@@ -119,7 +119,7 @@ impl Window {
             return None;
         }
         // An event the program has no use for ends the wait early.
-        translate(&raw).or_else(|| self.poll_event())
+        translate(&raw, shift_held()).or_else(|| self.poll_event())
     }
 
     /// The next event already waiting, if any.
@@ -127,7 +127,7 @@ impl Window {
         let mut raw = sdl::Event::new();
         // SAFETY: as in `wait_event`.
         while unsafe { sdl::SDL_PollEvent(&mut raw) } != 0 {
-            if let Some(event) = translate(&raw) {
+            if let Some(event) = translate(&raw, shift_held()) {
                 return Some(event);
             }
         }
@@ -145,7 +145,15 @@ impl Drop for Window {
     }
 }
 
-fn translate(raw: &sdl::Event) -> Option<WindowEvent> {
+/// Whether a Shift key is down, as far as SDL has seen the keyboard.
+fn shift_held() -> bool {
+    // SAFETY: a plain SDL call that reads SDL's own record of the keys.
+    unsafe { sdl::SDL_GetModState() & sdl::KMOD_SHIFT != 0 }
+}
+
+/// The program's event for one of SDL's. `shift` is whether a Shift key is
+/// held, which SDL does not put in a mouse event.
+fn translate(raw: &sdl::Event, shift: bool) -> Option<WindowEvent> {
     use sdl::at;
     let input = |event| Some(WindowEvent::Input(event));
     match raw.kind() {
@@ -163,6 +171,7 @@ fn translate(raw: &sdl::Event) -> Option<WindowEvent> {
             sdl::K_RETURN | sdl::K_KP_ENTER => input(Event::Enter),
             sdl::K_BACKSPACE => input(Event::Backspace),
             sdl::K_ESCAPE => input(Event::Escape),
+            sdl::K_DELETE => input(Event::Delete),
             sdl::K_PAGEUP => input(Event::PageUp),
             sdl::K_PAGEDOWN => input(Event::PageDown),
             _ => None,
@@ -182,7 +191,7 @@ fn translate(raw: &sdl::Event) -> Option<WindowEvent> {
                 _ => return None,
             };
             if kind == sdl::MOUSEBUTTONDOWN {
-                input(Event::MouseDown { button, x: raw.i32_at(at::BUTTON_X), y: raw.i32_at(at::BUTTON_Y) })
+                input(Event::MouseDown { button, x: raw.i32_at(at::BUTTON_X), y: raw.i32_at(at::BUTTON_Y), shift })
             } else {
                 input(Event::MouseUp { button })
             }
@@ -214,7 +223,7 @@ mod tests {
     }
 
     fn input(e: sdl::Event) -> Option<Event> {
-        match translate(&e) {
+        match translate(&e, false) {
             Some(WindowEvent::Input(event)) => Some(event),
             _ => None,
         }
@@ -223,7 +232,7 @@ mod tests {
     #[test]
     fn sdl_events_become_program_events() {
         assert_eq!(std::mem::size_of::<sdl::Event>(), 56);
-        assert!(matches!(translate(&raw(sdl::QUIT, |_| {})), Some(WindowEvent::CloseRequested)));
+        assert!(matches!(translate(&raw(sdl::QUIT, |_| {}), false), Some(WindowEvent::CloseRequested)));
         assert_eq!(
             input(raw(sdl::TEXTINPUT, |e| e.0[12..17].copy_from_slice(b"@5,0\0"))),
             Some(Event::Text("@5,0".into()))
@@ -232,6 +241,7 @@ mod tests {
         assert_eq!(input(raw(sdl::KEYDOWN, |e| put(e, 20, 0x4000_0058))), Some(Event::Enter));
         assert_eq!(input(raw(sdl::KEYDOWN, |e| put(e, 20, 8))), Some(Event::Backspace));
         assert_eq!(input(raw(sdl::KEYDOWN, |e| put(e, 20, 27))), Some(Event::Escape));
+        assert_eq!(input(raw(sdl::KEYDOWN, |e| put(e, 20, 127))), Some(Event::Delete));
         assert_eq!(input(raw(sdl::KEYDOWN, |e| put(e, 20, 0x4000_004b))), Some(Event::PageUp));
         assert_eq!(input(raw(sdl::KEYDOWN, |e| put(e, 20, 0x4000_004e))), Some(Event::PageDown));
         assert_eq!(input(raw(sdl::KEYDOWN, |e| put(e, 20, 'a' as i32))), None);
@@ -248,8 +258,18 @@ mod tests {
                 put(e, 20, 7);
                 put(e, 24, 9);
             })),
-            Some(Event::MouseDown { button: Button::Middle, x: 7, y: 9 })
+            Some(Event::MouseDown { button: Button::Middle, x: 7, y: 9, shift: false })
         );
+        // Shift is not in SDL's mouse event; it is passed in beside it
+        let down = raw(sdl::MOUSEBUTTONDOWN, |e| {
+            e.0[16] = 1;
+            put(e, 20, 7);
+            put(e, 24, 9);
+        });
+        assert!(matches!(
+            translate(&down, true),
+            Some(WindowEvent::Input(Event::MouseDown { button: Button::Left, x: 7, y: 9, shift: true }))
+        ));
         assert_eq!(input(raw(sdl::MOUSEBUTTONUP, |e| e.0[16] = 3)), Some(Event::MouseUp { button: Button::Right }));
         assert_eq!(input(raw(sdl::MOUSEBUTTONDOWN, |e| e.0[16] = 8)), None);
         let wheel = |y: f32, flipped: i32| {
@@ -271,7 +291,7 @@ mod tests {
             Some(Event::Resize { w: 1000, h: 700 })
         );
         assert_eq!(input(raw(sdl::WINDOWEVENT, |e| e.0[12] = 11)), Some(Event::MouseLeave));
-        assert!(matches!(translate(&raw(sdl::WINDOWEVENT, |e| e.0[12] = 3)), Some(WindowEvent::Exposed)));
-        assert!(translate(&raw(0x7777, |_| {})).is_none());
+        assert!(matches!(translate(&raw(sdl::WINDOWEVENT, |e| e.0[12] = 3), false), Some(WindowEvent::Exposed)));
+        assert!(translate(&raw(0x7777, |_| {}), false).is_none());
     }
 }

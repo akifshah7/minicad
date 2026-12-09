@@ -34,7 +34,7 @@ fn on(shape: &Entity, p: Point, tol: f64) -> bool {
 }
 
 /// The circle a circle or arc lies on.
-fn circle_of(shape: &Entity) -> Option<(Point, f64)> {
+pub fn circle_of(shape: &Entity) -> Option<(Point, f64)> {
     match shape {
         Entity::Circle { center, radius } | Entity::Arc { center, radius, .. } => Some((*center, *radius)),
         _ => None,
@@ -94,7 +94,18 @@ fn line_circle(a: Point, b: Point, center: Point, r: f64, tol: f64) -> Vec<Point
     }
     let half = ((r - h) * (r + h)).max(0.0).sqrt();
     let at = |s: f64| Point::new(a.x + ux * s / lu, a.y + uy * s / lu);
-    if half <= tol { vec![at(nearest)] } else { vec![at(nearest - half), at(nearest + half)] }
+    // A line that passes the centre at the radius, give or take the
+    // rounding of working that out, touches the circle. Solving for two
+    // crossings there would give two points a ten-millionth of the radius
+    // or more either side of the true one; the touching point is the foot
+    // of the centre on the line, which loses nothing.
+    let touching = (h - r).abs() <= 1e-14 * (fx.hypot(fy) + r);
+    if half <= tol || touching {
+        let off = (fy * ux - fx * uy) / lu;
+        vec![Point::new(center.x - uy / lu * off, center.y + ux / lu * off)]
+    } else {
+        vec![at(nearest - half), at(nearest + half)]
+    }
 }
 
 /// Where two circles that are not one and the same meet.
@@ -104,6 +115,11 @@ fn circles(c1: Point, r1: f64, c2: Point, r2: f64, tol: f64) -> Vec<Point> {
         return Vec::new();
     }
     let along = (d * d + r1 * r1 - r2 * r2) / (2.0 * d);
+    // Circles whose centres are the sum or the difference of their radii
+    // apart touch, on the line through the centres, a radius from each.
+    let slack = 1e-14 * (d + r1 + r2);
+    let touching = (d - (r1 + r2)).abs() <= slack || (d - (r1 - r2).abs()).abs() <= slack;
+    let along = if touching { r1.copysign(along) } else { along };
     let half = ((r1 - along) * (r1 + along)).max(0.0).sqrt();
     let (ex, ey) = ((c2.x - c1.x) / d, (c2.y - c1.y) / d);
     let base = Point::new(c1.x + ex * along, c1.y + ey * along);
@@ -344,6 +360,21 @@ mod tests {
         assert_eq!(points(&line(3.0, -10.0, 3.0, 10.0), &top), [(3.0, 4.0)]);
         // an arc's end counts as on it
         assert_eq!(points(&line(5.0, -10.0, 5.0, 10.0), &top), [(5.0, 0.0)]);
+    }
+
+    #[test]
+    fn a_line_that_touches_a_circle_meets_it_once_straight_above_the_centre() {
+        // sizes that do not divide out: two crossings worked out here would be a millionth apart
+        let (cx, cy, r) = (1e3 + 0.7, -2e3, 12.3);
+        let top = cy + r;
+        let m = meet(&line(900.0, top, 1100.0, top), &circle(cx, cy, r), 1e-9);
+        assert_eq!(m.points.len(), 1, "{m:?}");
+        assert_eq!(m.points[0].x, cx);
+        assert!((m.points[0].y - top).abs() < 1e-12);
+        // and two circles that touch meet a radius from each centre
+        let m = meet(&circle(0.1, 0.0, 0.7), &circle(1.3, 0.0, 0.5), 1e-9);
+        assert_eq!(m.points.len(), 1, "{m:?}");
+        assert!((m.points[0].x - 0.8).abs() < 1e-15 && m.points[0].y == 0.0, "{m:?}");
     }
 
     #[test]

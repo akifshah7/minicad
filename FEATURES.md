@@ -23,7 +23,7 @@ The sections after the first are the plan, in the order intended.
 - [x] Coordinate readout under the mouse, with length and angle while a line is being drawn
 - [x] Crosshair in the drawing area
 - [x] `snapshot FILE.png` saves the window as a picture
-- [x] Script mode: `--script FILE [--shot OUT.png]`, mouse stand-ins (`!click` ...), exit status 1 on a refused line
+- [x] Script mode: `--script FILE [--shot OUT.png]`, mouse stand-ins (`!click`, `!press`, `!release` ...), exit status 1 on a refused line
 - [x] Several `--script` files played one after another in one window
 - [x] Command history printed to standard output
 - [x] `--size WxH`, `--ui-scale N`
@@ -46,26 +46,45 @@ The sections after the first are the plan, in the order intended.
 - [x] `polyline` as one object, with `close` and `undo`
 - [x] Arc sides in a polyline: `a` for arcs that follow on from the last side, `s` for an arc through a point, `l` back to lines; a slot as one closed outline
 - [x] Refusals that leave the drawing untouched: zero or negative radius, three points in a line, an arc with no radius or no turn, a radius too small to reach between two points, a polyline arc straight back on itself, an outline that encloses nothing, a rectangle with no width or height
-- [ ] Direct distance entry: type a length, direction from the mouse
-- [ ] Ortho mode (lines locked to horizontal and vertical)
+- [x] Direct distance entry: type a length, direction from the mouse; exactly along the angle with ortho on or on a polar guide
+- [x] Ortho mode: `ortho on` locks a click to level or upright from the last point
 - [ ] Polyline arc side by end point and radius
 - [ ] Polyline arc side by centre and end point
 - [ ] Point entity
 
 ## 3. Snapping
 
-- [ ] Grid snap
-- [ ] Endpoint, midpoint, centre
-- [ ] Intersection
-- [ ] Perpendicular, tangent, nearest
-- [ ] Marker showing which snap will be used; turning snaps on and off
+- [x] Endpoint, midpoint, centre: ends of lines and arcs, vertices and side middles of polylines, centres of circles, arcs and round sides
+- [x] Intersection of lines, arcs, circles and polyline sides, a line that only touches a circle included
+- [x] Perpendicular and tangent from the last point given, nearest point on the object under the mouse
+- [x] The point used is the object's own, to the last bit, for a click in the window and a `!click` in a script alike; a typed point is never snapped
+- [x] A snap word before a typed point takes the nearest point of that kind anywhere in the drawing, so a typed script draws the same at any zoom
+- [x] Marker of its own shape for each snap, with its name, on the point a click would give; rubber band and readout follow it
+- [x] A snap word (`end mid cen int per tan nea`) before a click or a typed point, for that one point; `none` for one click unsnapped
+- [x] `osnap`: choose the snaps that are always on, `all`, `none`, `on`, `off`; `osnap off` shown in the status bar
+- [x] A snap asked for by name that is not there refuses the point and draws nothing
+- [x] Grid snap: `snap 5` for a spacing, `snap grid` for the grid as shown, with a dot on the grid point a click would go to
+- [x] Polar tracking: `polar 15` for guides every 15 degrees from the last point, with the guide line and its angle shown when the mouse is near one
+- [x] `osnap`, `snap`, `ortho` and `polar` can be typed in the middle of a command, which then carries on; the status bar names the aids that are on
+- [ ] Perpendicular and tangent for the first point of a line, and onto a line carried on past its end
+- [ ] Quadrant points of circles and arcs
+- [ ] Keys to turn object snaps, grid snap, ortho and polar tracking on and off without typing the command
+- [ ] Polar tracking from points other than the last one, and extra guide angles
 
 ## 4. Selecting and editing
 
-- [ ] Select entities for editing: by a click (found the way `list` finds them), by window
-- [ ] `erase`
-- [ ] Undo and redo for everything
-- [ ] `move`, `copy`, `rotate`, `mirror`, `scale`
+- [x] Select by a click (found the way `list` finds them); Shift and a click drops one; Esc at the empty prompt lets go of all
+- [x] Select by a box dragged with the left button: to the right a window that takes what is wholly inside, to the left a crossing box that takes what it touches; Shift drops what the box takes
+- [x] The selection drawn in its own colour and counted in the status bar; the object a click would pick, and those a box would take, marked before the button comes up
+- [x] `select`: `w` or `c` and two typed corners, a typed point for the nearest object, `all`, `last`, `none`, `r` to remove; the same at any zoom
+- [x] `move` and `copy` by a base point and a second point, with object snaps, grid snap, ortho, polar guides and typed lengths; the selection shown where it would go
+- [x] A second point typed as a distance (`@150,0`, `@40<30`) moves every coordinate by exactly that; a base point put on a snapped point lands on it to the last bit
+- [x] `delete` (`del`, `erase`) and the Delete key
+- [x] `move`, `copy` and `delete` with nothing selected ask what to act on first
+- [ ] Undo and redo for everything; until then a `delete`, `move` or `copy` cannot be taken back
+- [ ] `rotate`, `mirror` and `scale` of the selection
+- [ ] Several copies in one run of `copy`; move or copy by a typed displacement with no base point
+- [ ] A selection box that stays put on the drawing when the view is zoomed or panned while it is dragged
 - [ ] Copies around a circle or in rows (bolt circles without typing each hole)
 - [ ] `trim`, `extend`
 - [ ] `offset`, `fillet`, `chamfer`
@@ -92,7 +111,8 @@ The sections after the first are the plan, in the order intended.
 - [x] Stored numbers printed in full, worked-out ones to 9 decimals
 - [x] A click on empty space says `Nothing there.`; the object under the mouse and the one listed are marked
 - [x] An outline that crosses or touches itself is reported instead of given an area
-- [ ] `list` several objects at once: picked one after another, by window, or all
+- [ ] `list` using the selection: every selected object listed at once, so a window or `select all` can be read back
+- [ ] `list` with a typed point taking the nearest object at any zoom, as `select` does (it reaches 8 pixels now)
 - [ ] `dist`: distance, angle and delta between two points
 - [ ] `area` of a region picked by points, or of several objects together
 

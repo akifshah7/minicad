@@ -103,6 +103,17 @@ impl Canvas {
         }
     }
 
+    /// Lays `color` over `r` thinly: `alpha` of it, the rest what was there.
+    pub fn tint_rect(&mut self, r: Rect, color: u32, alpha: f64) {
+        let r = r.intersect(self.clip);
+        for y in r.y0..r.y1 {
+            let row = y as usize * self.w;
+            for px in &mut self.px[row + r.x0 as usize..row + r.x1.max(r.x0) as usize] {
+                *px = mix(*px, color, alpha);
+            }
+        }
+    }
+
     /// A one-pixel horizontal line across pixels `x0..x1` of row `y`.
     pub fn hline(&mut self, x0: i32, x1: i32, y: i32, color: u32) {
         self.fill_rect(Rect { x0, y0: y, x1, y1: y + 1 }, color);
