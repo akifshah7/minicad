@@ -3,6 +3,407 @@
 Newest first. Each entry names the commit that holds it. Work before the
 first entry is in the git history (`git log`).
 
+## 2026-12-09: files so far: `save`, `open` and DXF (not committed yet)
+
+The day's work on files is the four entries below this one: `save` and
+minicad's own file format; `open`; DXF save for lines, circles, arcs,
+polylines and layers; and text in the DXF. No code is changed here, and
+none of it is committed.
+
+### What it added
+
+- `save NAME` writes the drawing to `NAME.mcad`, a text file that holds
+  everything: every object with every number to its last bit, layers,
+  dimension styles, properties, and what each dimension, hatch and
+  leader is tied to. It is written whole or not at all.
+- `open NAME` reads it back as it was saved, to the byte if saved again,
+  and shows it whole. A file that is broken anywhere is refused with its
+  line and the reason, and the window is left as it was.
+- `save NAME.dxf` writes a DXF of the Release 12 kind for other
+  programs: lines, circles, arcs, polylines and text, their layers with
+  colour, line type and state, and the line type scale. It says what is
+  not in the file: dimensions, hatches and leaders, lineweights, the
+  line type scale of single objects, colours that are only the nearest
+  of 255, and notes written as a text for each line.
+- `examples/dxf.cmd`, `docs/dxf.dxf` and `docs/dxf.png`: a chart with
+  one of everything the DXF holds, to try in another program, with what
+  to look for in `README.md` ("DXF").
+- Fixed on the way: a line very far off followed by `zoom extents` took
+  the program down (`canvas.rs`).
+
+### Checked
+
+- The whole suite, run again at the end: 809 unit tests and 76
+  real-window tests pass, and the build gives no warning. Nothing
+  failed, so nothing was fixed. The day began at 779 and 70.
+- `examples/` has 63 scripts and `tests/` 18 drivers; the day began with
+  62 and 17.
+- `FEATURES.md`: each piece was ticked as it was made (220 boxes ticked,
+  199 before), so no box was ticked now.
+
+### Not checked, and it matters
+
+- **No DXF from minicad has been opened in LibreCAD, AutoCAD or anything
+  else.** Nothing on this machine reads one, and the format is written
+  from memory of its reference. The tests show that every file is what
+  the format was taken to be; they cannot show that it was taken
+  rightly. The chart is to be tried in LibreCAD on another machine.
+
+### Changed
+
+- `FEATURES.md`, section 8, has three new open boxes for what that trial
+  has to settle: layer names written with small letters and dots, where
+  Release 12 itself had capitals only; `%%%` for a percent sign, which
+  LibreCAD may not read, and which the chart does not have in it; and
+  the other places listed in `DESIGN.md` ("DXF"). The box for opening a
+  DXF says what it has to deal with and that a drawing saved only as a
+  DXF cannot be had back now.
+
+### Not done, listed in `FEATURES.md`
+
+Dimensions, hatches and leaders in the DXF; opening a DXF; a later kind
+of DXF with lineweights and any colour; a file named at startup; `save`
+under the last name; names with spaces; a question before a file or an
+unsaved drawing is replaced, and before quitting; the view and the aids
+in the file; PDF.
+
+## 2026-12-09: text in the DXF (not committed yet)
+
+The fourth piece of the files round. `save NAME.dxf` writes text too.
+**The file has still not been opened in another program.**
+
+### Added
+
+- Every text is in the DXF as a `TEXT` at its point, with its height and
+  its angle, and justified as here: one centred on a point or ending at
+  one is written so, with that point as the one it is placed by.
+- A text of several lines is a `TEXT` for each line, each where the
+  window draws it, since this kind of DXF has no text of several lines.
+  The report says how many: `2 texts of several lines are written as a
+  text for each line.`
+- The degree, diameter and plus-or-minus signs are written as `%%d`,
+  `%%c` and `%%p`. A percent sign is written so that it is read as one:
+  as itself, or as `%%%` where it would otherwise begin a code.
+- The chart (`examples/dxf.cmd`, `docs/dxf.dxf`, `docs/dxf.png`) has
+  seven texts: level, upright and at 30 degrees, justified each way,
+  with the signs, and two notes. Each has a tick that ends on its point.
+  `README.md` says what to look for.
+- `text::line_origin`: where a line of a text begins. The window draws
+  from it and the DXF writes it, so the two cannot differ.
+- One more test in `drawing/dxf.rs` (11 now), and the second reading of
+  the format takes `TEXT`: each line is compared with the box the window
+  draws it in. Five more broken files, 25 in all.
+
+### Changed
+
+- The report after a DXF save says `(dimensions, hatches and leaders are
+  not written yet)` where it said only lines, circles, arcs and
+  polylines were written.
+
+### Not in it, and not known
+
+- The width of a text: the other program writes it in its own font, so
+  it is as long as that makes it. Its point, height and angle are kept.
+- A note is separate texts in the other program, not one object.
+- No style table is written, and `%%%` is AutoCAD's code. `DESIGN.md`
+  ("DXF") lists these with the other places the format is least sure.
+- Dimensions, hatches and leaders are still left out.
+
+## 2026-12-09: DXF save, first piece (not committed yet)
+
+The third piece of the files round. The shapes of a drawing and their
+layers can be written as a DXF for other programs. **The file has not
+been opened in any of them**: nothing on this machine reads a DXF.
+
+### Added
+
+- `save NAME.dxf` writes a DXF: text, of the kind AutoCAD Release 12
+  wrote (`AC1009`), with a header, the line types, the layers and the
+  objects. It is saved as any `save` is, at its word and whole or not at
+  all. A name that does not end in `.dxf` is saved as `.mcad` as before.
+- In it: every line, circle, arc and polyline in the order drawn, a
+  polyline with its closing and the bulge of each arc side; the layer of
+  each, and a colour or a line type of its own; every layer with its
+  name as spelled, colour, line type and whether it is off, frozen or
+  locked; the three line types with their dashes and the line type scale
+  of the drawing. Every number is written in full.
+- The report: `Saved plate.dxf as DXF (16 of 18 objects)`, and when
+  something is not in the file a second line that says what: the objects
+  left out by kind, lineweights, objects with a line type scale of their
+  own, and colours written as the nearest of 255.
+- `examples/dxf.cmd`, a chart with one of everything a DXF from here
+  holds; `docs/dxf.dxf`, that chart saved, to be tried in LibreCAD and
+  AutoCAD; `docs/dxf.png`, how minicad shows it. `README.md` ("DXF")
+  lists what to look for.
+- `drawing/dxf.rs`, with 10 tests, among them a second reading of the
+  format that shares nothing with the writing and is run on every
+  example after every line; one test of the command; one of the real
+  window, which saves the chart at two sizes to the bytes of
+  `docs/dxf.dxf`.
+
+### Changed
+
+- `save` no longer refuses a name ending in `.dxf`, and its prompt reads
+  `save - name of the drawing file (.mcad, or .dxf for other programs):`.
+  `open` still refuses one, and now says DXF is written but not read.
+  The refusal of a `.png` name by `save` names both kinds of file.
+- `file::save` hands the writing to `file::write_whole`, which the DXF
+  uses too.
+
+### Not in it, and not known
+
+- Dimensions, text, hatches and leaders are left out, and counted in the
+  report. Lineweights and the line type scale of a single object have no
+  place in this kind of DXF. A colour is one of 255.
+- Whether LibreCAD and AutoCAD read the file is not known. The tests
+  show that it is what the format was taken to be; the format was
+  written down from memory, twice, by the same hand. `DESIGN.md` ("DXF")
+  lists where that is least to be leant on: layer names with small
+  letters and a dot, no `BLOCKS` section, line ends of one character.
+- minicad does not open a DXF.
+
+## 2026-12-09: `open` (not committed yet)
+
+The second piece of the files round. A saved drawing can be opened, and
+comes back as it was saved.
+
+### Added
+
+- `open NAME` reads `NAME.mcad` and puts its drawing in the place of the
+  one in the window. It reports `Opened NAME.mcad (11 objects)`, and
+  what was replaced: `, in place of the 3 objects that were drawn`.
+  The name is taken as `save` takes it.
+- The drawing is the one that was saved: every object under its own
+  number, every coordinate to its last bit, layers, styles and
+  properties, and every dimension, hatch and leader tied as it was.
+  Saved again at once it is the same file byte for byte. Worked on, it
+  goes on as the saved one would have: a hole that is moved takes its
+  leader and its hatch along.
+- It is shown whole, as `zoom extents` shows it, in the drawing area the
+  layer panel and the style panel it brings leave. Nothing is selected,
+  and `@` is measured from the origin.
+- A file is read to its end before anything in the window is changed. A
+  file that is broken anywhere is refused with its name, the line and
+  what is wrong there, and the drawing, the selection and the view stay
+  as they were. The command goes on asking for a name and the rest of
+  the typed line is dropped.
+- Refused: a file that is not there, is a folder or is not text; one
+  that does not begin `minicad drawing 1`, with a later format named as
+  one; one that was cut short anywhere; a line the format has not got
+  or in the wrong place; a word missing, wrong or left over; `inf`,
+  `NaN` and numbers too large to hold.
+- Refused also, by the rules the commands themselves apply: an object
+  on a layer the file has not got, two objects with one number, a
+  radius or a text height of 0 or less, a polyline of one corner, a
+  hatch with no outline or no spacing, a text with a character the font
+  has not got, a leader of one point, a layer name or a style setting
+  that cannot be, a lineweight not on the list.
+- Read the same: either kind of line end, a byte order mark, spaces at
+  the ends of lines and more of them between words, empty lines.
+- `docs/open.png` ([picture](docs/open.png)): the bracket of
+  `examples/leader.cmd`, saved by one run and opened by another.
+
+### Fixed
+
+- A view whose origin is far off to the right of the window brought the
+  program down: `line -1000000,0 -999990,0` and `zoom extents` ended it
+  with `range start index 115200064 out of range`. `Canvas::fill_rect`
+  and `tint_rect` began a row beyond the end of the picture for a
+  rectangle wholly to the right of it; they now draw nothing. It was
+  there before files and had nothing to do with them, but `open` shows
+  a drawing whole, so a drawing far from the origin would have ended
+  the program as it was opened. Found by the test that opens damaged
+  files.
+
+### Changed
+
+- `save` now writes its file at the word that names it, where it used
+  to hand the text on to be written once the typed line was done. The
+  report stands where the word was, and `save a open a` on one line
+  reads what was just written. `Effect::Save` is gone.
+- A save that cannot be written is a refused answer like any other: it
+  now goes on asking for a name, and its report ends `Nothing is saved,
+  and a file of that name is as it was.` The rest of the line is
+  dropped as before, a `quit` with it; the line `Not quitting: the
+  drawing is not saved.` is no longer said.
+- Where `save` asks for a name, a word typed by itself that names a
+  command is now that command. It used to be the name, so that `save
+  plate` typed again after a refusal wrote `save.mcad`. On the line of
+  `save` the word after it is still the name.
+- `help` names `open`. To make room, `scale` is listed without its
+  short name `sc`, and `break` has moved up a line.
+- `DESIGN.md`: the Saving section says when a file is written as it
+  now is, and an Opening section follows it.
+
+### Decided on the way, and easy to change
+
+- `open` replaces the drawing in the window without a question, as
+  `quit` ends without one. There is no record yet of whether a drawing
+  has changes that are not saved, by which to ask only when it matters.
+- An opened drawing is shown whole, since the view is not in the file.
+- `open` leaves the drawing exactly as its file has it, and does not
+  bring it up to date as every other word does. A drawing can be saved
+  with something waiting (16 of the 650 states the examples pass
+  through are), and that waits for the next word as it did when it was
+  saved.
+- What `open` checks is that the file is the format and that the
+  drawing can be drawn and worked on. It does not check that it makes
+  sense beyond that: a dimension attached to an object the file has
+  not got is taken, and comes loose at the next word.
+- A later format is refused, not read as far as it is understood.
+- Tabs between words are not taken for spaces.
+
+### Not done, now listed in `FEATURES.md`
+
+- A file named when the program is started.
+- A question before `open` replaces a drawing with unsaved changes,
+  with the one before quitting.
+- A file checked for making sense beyond what the program needs.
+
+### Inside
+
+- `drawing/file.rs`: `Drawing::from_file_text`, `Fault` (a line and a
+  sentence), `file::open`, `file::save`. The reader takes a flag for
+  whether the drawing has to be sound; without it anything the format
+  can say is read, which only the tests of the format use.
+- The reader that was kept in the tests is gone: the tests read with
+  the one the program has.
+- `Cmd::Open`, `Active::Open`; `Commands::open_from`, `save_as`,
+  `command_for_name`, `take_fitted`; `drawing_path`; `FIT_MARGIN`.
+- `App::handle` fits an opened drawing again if the panels it brings
+  change the drawing area.
+- `tests/drive_save.sh` goes on to open a file.
+
+### Checked
+
+- Every example script, after the scripts it follows: the drawing
+  written and read as `open` reads it after every line (650 drawings),
+  each found sound and the same to the bit.
+- The 18 examples that follow others, each played twice, straight on
+  and with a save and an open in between: the same file and the same
+  history after every line.
+- Six drawings opened in a window that has seen nothing: drawn as in
+  the window they were saved from, to the pixel.
+- About 120 refusals by their line and sentence; the bracket cut after
+  each of its bytes; 4000 files damaged at random, each refused or
+  drawn without the program going down.
+- With the reader made to forget what a leader's arrow is on, or how a
+  dimension was, six tests fail each time; with the second fit taken
+  out, the test of the view fails. All three were put back.
+- In the real window: a file saved by one run opened by another to the
+  same bytes and the same picture; five broken files refused with the
+  window as it was to the pixel; `xdotool` typing `open` after a
+  refused one.
+- 797 unit tests and 75 real-window tests, up from 789 and 73.
+
+## 2026-12-09: `save`, and a file format of minicad's own (not committed yet)
+
+The first piece of the files round. A drawing can be written to a file;
+opening one comes next.
+
+### Added
+
+- `save NAME` writes the drawing to `NAME.mcad` and says `Saved
+  NAME.mcad (14 objects)`. `save` alone asks for the name. `.mcad` is
+  put after the name unless it ends in it; a path is taken as typed.
+- The file is text, in a format of minicad's own, version 1. It holds
+  everything the drawing holds, as it stands: the objects in the order
+  drawn, each with the number it keeps, its layer and what it has of
+  its own; what each dimension is attached to, each hatch tied to and
+  the arrow of each leader on, with how each was when it was last
+  brought up to date; the layers, the dimension styles, which of each
+  is current, and the line type scale.
+- Every number is written as the shortest text that reads back as the
+  same value to the last bit. A negative zero is written `-0`.
+- A file is written whole or not at all: to `NAME.mcad.part` first,
+  which takes the name once all of it is on the disk. A save that
+  fails leaves the file that was there as it was.
+- A save that cannot be written says why, counts as a refused line in
+  a script, and takes whatever the line asked for after it with it:
+  `save plate quit` does not quit when the save failed, and says `Not
+  quitting: the drawing is not saved.`
+- A name that ends in `.dxf` or `.png` is refused with the reason, and
+  the command goes on asking.
+
+### Changed
+
+- `help` names `save`, before `quit`. To make room its second line no
+  longer begins with `Edit:`, and `chamfer` has moved up onto it.
+- `README.md` has a section on saving where it said `There is no saving
+  yet.`
+- Known limits in `DESIGN.md` no longer say that layers and the line
+  type scale are not saved.
+
+### Decided on the way, and easy to change
+
+- The file name ends in `.mcad`.
+- A file of the same name is replaced without a question, and the
+  report says `in place of the file that was there`. There is no
+  notion yet of the file a drawing belongs to, by which a save over
+  one's own file could be told from a save over another drawing.
+- The file is the drawing as it stood at the word that named it. What
+  the rest of the typed line draws is not in it, though the report of
+  the save comes after that line's other reports.
+- The view, the selection and the drafting aids (`osnap`, `snap`,
+  `ortho`, `polar`, `lwdisplay`) are not in the file: they are the
+  window's.
+- Nothing in the file is left out to be worked out again when it is
+  opened, not even the copies a dimension, a hatch and a leader keep
+  of how things were, which nearly always equal what is there. A
+  dimension carries the settings of its style in full, as it does in
+  the program. The file is longer for it and needs no rule about what
+  may be made again.
+- Layers and styles are meant by their place in the file, objects by
+  the number they keep. Names and text are between quotes.
+- `save` is not repeated by Enter and has no short name.
+
+### Not done, now listed in `FEATURES.md`
+
+- Opening a saved drawing, by `open` and by a name given when the
+  program is started.
+- `save` alone under the last name; the name shown in the window.
+- A file name with spaces.
+- A question before a file is replaced by a drawing that did not come
+  from it.
+- The view and the drafting aids kept with the drawing.
+
+### Inside
+
+- `drawing/file.rs`: `Drawing::file_text`, `HEADER`, `EXTENSION`. It
+  is a child of `drawing.rs` so that it can read what a drawing keeps
+  to itself, and takes each thing apart with every field named.
+- `Effect::Save { path, text, objects }`; `Cmd::Save`, `Active::Save`,
+  `save_path` in `commands.rs`. `Commands` and `App` still write
+  nothing to the disk.
+- `main.rs`: `Session::save`, `write_whole`. A failed save stops the
+  effects after it.
+- A reader of the format is kept in the tests of `drawing/file.rs`
+  only. It is not the `open` command: it stops at the first thing it
+  does not know and says nothing a person could use.
+- `tests/drive_save.sh`.
+
+### Checked
+
+- A drawing written and read back by the reader in the tests is the
+  drawing that was written, with every field compared and a zero told
+  from a negative zero: after every line of each of the 62 scripts in
+  `examples/`, each played after the scripts it follows (650
+  drawings), and for 400 drawings put together at random with any
+  numbers and any characters in them.
+- With the writer made to write a negative zero as `0`, four of those
+  tests fail, the examples among them; with `followed` written wrong,
+  four fail. Both changes were taken out again.
+- In the real window: the bracket of `examples/leader.cmd` saved at
+  two sizes of window gives the same file byte for byte; saves that
+  cannot be written; and `xdotool` typing `save` in the window, with
+  a failed save and `quit` on one line leaving the window open.
+- 789 unit tests and 73 real-window tests, up from 779 and 70. Of
+  three runs of the window tests, one failed
+  `a_leader_is_drawn_and_its_hole_moved_with_the_real_mouse`, an
+  `xdotool` test this entry does not touch; the same test then passed
+  four times by itself and in the next run of all of them. What it
+  tripped over was not found out.
+
 ## 2026-12-09: the dimensions, text, hatching and leaders round wrapped up (`12718f2`)
 
 The round is the six entries below this one: linear and aligned

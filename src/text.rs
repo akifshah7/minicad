@@ -117,6 +117,19 @@ pub fn line_point(at: Point, height: f64, angle: f64, nth: usize) -> Point {
     off(at, Point::new(-sin, cos), -(nth as f64) * LINE_SPACE * height)
 }
 
+/// Where line `nth` of a text begins, counting from 0: the left end of its
+/// baseline, which lies as much of the width of `line` before the point
+/// the line is justified about as `justify` says.
+pub fn line_origin(at: Point, height: f64, angle: f64, justify: Justify, line: &str, nth: usize) -> Point {
+    // A left-justified first line begins on the point itself, to the bit.
+    let base = line_point(at, height, angle, nth);
+    if justify == Justify::Left {
+        return base;
+    }
+    let (sin, cos) = sin_cos_deg(angle);
+    off(base, Point::new(cos, sin), -stroke::width(line, height) * justify.before())
+}
+
 /// What a text with these lines is drawn with: `at` is the point of its
 /// first line that `justify` says, `height` the height of a capital and
 /// `angle` the way it reads.
@@ -126,10 +139,7 @@ pub fn layout(at: Point, height: f64, angle: f64, justify: Justify, lines: &[Str
     let below = height * stroke::GRID_BELOW / stroke::GRID_HIGH;
     let mut made = Layout { strokes: Vec::new(), boxes: Vec::new() };
     for (nth, line) in lines.iter().enumerate() {
-        let wide = stroke::width(line, height);
-        // A left-justified first line begins on the point itself, to the bit.
-        let base = line_point(at, height, angle, nth);
-        let origin = if justify == Justify::Left { base } else { off(base, read, -wide * justify.before()) };
+        let origin = line_origin(at, height, angle, justify, line, nth);
         let [_, end, top_end, top] = stroke::write(line, origin, read, height, &mut made.strokes);
         made.boxes.push([off(origin, above, -below), off(end, above, -below), top_end, top]);
     }

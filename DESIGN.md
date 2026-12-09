@@ -25,6 +25,8 @@ script file        --script.rs-->  Event  --+-->  App  --render.rs-->  Canvas --
 | `geom.rs` | points, bounding boxes, exact sine and cosine, circle and arc through three points, distance to a segment, number formatting |
 | `coords.rs` | reading a typed point: `10,20`, `@5,0`, `@50<30`, `50<30` |
 | `drawing.rs` | the drawing: a list of entities in world units (line, circle, arc, polyline, the three kinds of dimension: a distance, a radius or diameter, an angle; text; hatch; and leader), their length, area and distance from a point, the layers and which one each entity is on, picking; the number each entity keeps, what each dimension is attached to, each hatch tied to and the arrow of each leader on, and bringing all three up to date with it |
+| `drawing/file.rs` | minicad's own file format: the drawing written out as text with everything it holds and every number to the last bit, and read back from it as it was, or the line at which a text is no drawing and why; writing a file whole and reading one |
+| `drawing/dxf.rs` | DXF for other programs: the lines, circles, arcs, polylines and text of the drawing and its layers written as Release 12 text, every number in full, with what was left out counted |
 | `region.rs` | closed areas: the map of the plane that lines, arcs and circles make where they meet, the areas they shut in with the holes in each, which area a point is in, and the gaps that keep a point from being in one |
 | `hatch.rs` | a hatch: where a level line crosses its outlines, and from that whether a point is in it, the lines it is ruled with and its area |
 | `leader.rs` | where on the outline of a shape the arrow of a leader is, and where that place is once the shape has been moved, scaled, stretched, cut or made over |
@@ -1861,6 +1863,387 @@ before it: `58,-12 Ø8` could not otherwise be told from a second point
 followed by a note. `textedit` pointed at a leader asks for new words
 and ends, the note being all of a leader that is written.
 
+**Saving.** `save NAME` writes the drawing to `NAME.mcad`, a text file in
+minicad's own format, version 1 (`drawing/file.rs`), and `open NAME`
+reads one back (see Opening below).
+
+*What is in a file* is everything `Drawing` holds, as it stands, with
+nothing worked out again on the way: the objects in the order drawn, each
+with the number it keeps, its layer and what it has of its own; what each
+dimension is attached to, each hatch tied to and each leader's arrow on,
+with the copies kept of how the dimension, the boundary and the shape were
+when they were last brought up to date; the layers and the dimension
+styles, which of each is current, and the number the next style and the
+next object get; the line type scale. The rule is that a drawing made
+again from its file is the one that was written, to the last bit of every
+number, so that it does not only look the same but goes on behaving the
+same: a hatch whose boundary was open when it was saved is still waiting
+for it to close. Leaving the kept copies out and making them again from
+the objects would be right almost always, and wrong for a drawing saved
+between a change and what follows from it. `Drawing::file_text` takes the
+drawing, and each thing in it, apart with every field named, so a field
+added later does not compile until it is written to the file or left out
+on purpose.
+
+*What is not* is what belongs to the window and not to the drawing: the
+view, the selection, the object snaps and the other aids, `lwdisplay`,
+whether the panels are shown, the height of the last text and the fill
+`hatch` was last given. What was still to be said of a hatch or a leader
+is for the history, and is not kept either.
+
+*The lines of a file.* One thing to a line, a keyword first, single
+spaces between; the lines that belong to an object follow it, set in by
+two spaces.
+
+```
+minicad drawing 1
+ltscale S
+layer "NAME" color #RRGGBB weight W type T on|off thawed|frozen unlocked|locked
+current layer PLACE
+dimstyle "NAME" STYLE
+current dimstyle PLACE
+next dimstyle N
+next object N
+followed N
+object N layer PLACE [color #RRGGBB] [weight W] [type T] [scale S]
+  ENTITY
+  tie WHICH N ON
+  settled same            or: settled ENTITY
+  bound X,Y open|shut
+  piece N SIDE forward|backward
+  outside N forward|backward
+  was N ENTITY
+  grip N SIDE PART ENTITY
+end COUNT
+```
+
+There is a `layer` line for each layer and a `dimstyle` line for each
+style, in the order they were made; PLACE counts them from 0. W is a
+lineweight as it is typed (`0.25`), T one of `continuous`, `hidden`,
+`center`. `followed` is the number from which on objects have been made
+since dimensions, hatches and leaders were last brought up to date. An
+`object` line has the number the object keeps, its layer, and what it has
+of its own; what is left out is its layer's. `tie` attaches point WHICH (0
+to 3) of a dimension to ON of object N. `settled` is the object as it was
+when it was last brought up to date, `same` when that is as it is now.
+`bound` begins what a hatch is tied to (a point in its area, and whether
+the boundary is open as things stand), and `piece`, `outside` and `was`
+lines follow it: the sides its outlines run along, the objects round its
+outside, and each object of the boundary as it was. `grip` is the shape
+the arrow of a leader is on, the side of it and how far along, and the
+shape as it was. `end` counts the objects, and is the last line: a file
+that was cut short has none, or the wrong count.
+
+```
+STYLE    style ID arrow A text H gap G decimals D mm|inch decimal|fractional
+ON       end first | end second | corner NTH of COUNT | centre | round | side NTH of COUNT
+VERTEX   X,Y  or  X,Y,BULGE
+ENTITY   line X,Y X,Y
+         circle X,Y RADIUS
+         arc X,Y RADIUS START END X,Y X,Y
+         polyline open|closed VERTEX ...
+         dimension level|upright|aligned X,Y X,Y X,Y STYLE
+         radial radius|diameter X,Y RADIUS X,Y whole|sweep START END STYLE
+         angular X,Y X,Y X,Y X,Y ahead|back ahead|back X,Y STYLE
+         text left|centre|right X,Y HEIGHT ANGLE "LINE" ...
+         hatch solid|lines ANGLE SPACING X,Y loop VERTEX ... loop VERTEX ...
+         leader X,Y X,Y ... STYLE "NOTE"
+```
+
+Each entity has what `Entity` has, in the order it has it: an arc its
+centre, radius, two angles and two ends; a dimension its two points and
+the point its line goes through; a radius or a diameter its centre, its
+radius, the place of its text and the two angles of an arc; an angle the
+two points of each line, which way along each the angle lies, and a point
+on its arc; a hatch the point one of its lines goes through and then its
+outlines. Every dimension and leader carries the settings of its style
+in full, as it does in the program.
+
+*Numbers* are written as the shortest text that reads back as the very
+same value, as `list` prints them, with two differences. A negative zero
+is written `-0`: `list` shows it as `0`, the two are equal, and they are
+not the same bits (the bracket of `examples/leader.cmd` has one, as the
+bulge of a side of its hatch). And a number of 1e16 or more, or under
+0.00001, has an exponent (`2.5e-7`), where the plain form can run to
+hundreds of digits. A straight side's bulge of 0 is left out of its
+corner.
+
+*Names and text* are between double quotes, with `\"` and `\\` for those
+two characters and `\u{..}` for any that could end a line. A layer name
+needs none of that as `layer` makes them, but a file should not depend on
+what a command lets through, and a text has spaces at its ends that count.
+
+*By place and by number.* A layer and a style are meant by their place in
+the file, as they are in the program; an object by the number it keeps,
+which is what dimensions, hatches and leaders are tied by already and
+survives the deleting of objects before it. Entities pushed straight onto
+the list, which have no number yet, are written with the ones they get the
+moment anything is asked of the drawing.
+
+*When it is written.* At the word that names the file, there and then,
+by `drawing/file.rs` (`file::save`), as every other word acts when it is
+typed. So what the rest of a typed line draws is not in the file, the
+report stands in the history where the word was, and `save a open a` on
+one line reads what it has just written. The text goes to
+`NAME.mcad.part` first, which takes the name once all of it is on the
+disk: a save that fails part of the way leaves the file that was there as
+it was. A file of that name is replaced without a question, as a save
+over one's own file has to be, and the report says that one was there. A
+save that cannot be written is a refused answer like any other: the
+command goes on asking for a name, and the rest of the typed line is
+dropped, so that `save plate quit` does not quit with the drawing
+unsaved. (A snapshot is still handed to `main.rs` as an `Effect`, since
+only that has the picture. The first `save` was handed on in the same
+way, with the text made at its word; `open` could not be, because the
+words after it on a line are about the drawing it opens.)
+
+*The name* is one word, like the name of a snapshot, and `.mcad` is put
+after it unless it ends in that already. A name ending in `.dxf` is
+saved as a DXF (see DXF below); `open` refuses one, since it reads only
+its own format. A name ending in `.png` is refused by both, since the
+file would not be a picture, and the command goes on asking. On the line of `save` or `open` the word after it is the name,
+whatever else it could be. Typed by itself where the name is asked for, a
+word that names a command is that command, as where the name of a layer
+is asked for: after a refusal, `open plate` typed again in full is `open`
+and a name, not a file called `open.mcad`. `save` ends the command it is
+typed in, changes nothing in the drawing or the selection, and is not
+repeated by Enter.
+
+**Opening.** `open NAME` reads `NAME.mcad` and puts the drawing it holds
+in the place of the one there is (`Drawing::from_file_text`,
+`file::open`). The name is taken as `save` takes it.
+
+*All of it or none of it.* The file is read from its first line to its
+last into a drawing of its own, and only when that is whole is the
+drawing of the window exchanged for it. Until then nothing of the window
+is touched, so a file that is refused at its last line leaves the drawing,
+the selection, the view and the history of what was drawn as they were,
+and there is no half-opened state to put back. A refusal names the file,
+the line and what is wrong there (`Cannot open plate.mcad: line 14:
+"circel" is no kind of object: ...`), the command goes on asking for a
+name, and the rest of the typed line is dropped.
+
+*As the file has it.* What is read is what was written, with nothing
+worked out again: every number to the bit, every object under its own
+number, every tie and every kept copy. Even the bringing up to date
+that follows every other word is left out after `open`. Mostly it would
+find nothing to do. But a drawing can be saved with something waiting (a
+text entered or a style changed since the last time: 16 of the 650
+states the examples pass through are so), and that then waits for the
+next word in the opened drawing as it did in the saved one. So a drawing
+opened and saved again at once is the same file, and one opened and
+worked on goes on as the one that was saved would have.
+
+*What is refused.* First, anything that is not the format: a first line
+that is not `minicad drawing 1` (with a number above 1, the file is said
+to be of a later minicad); a line that begins with no keyword of the
+format, or comes where it cannot (a `layer` among the objects, a `tie`
+before any object, an object with no entity or with two); a word that
+is not what its place asks for, a word missing or one left over; a text
+with no closing quote; a second `ltscale`, `settled`, `bound` or `grip`;
+anything after `end`. A file with no `end` line, or with another number
+of objects than its `end` says, was cut short. A number has to be one a
+drawing holds: digits with a sign, a point and an exponent if it needs
+them, so `inf`, `NaN` and `1e999` are none.
+
+Then, what no drawing could hold, each by the rule the command that
+makes it applies (`layer::name_fault`, `dimstyle::size_fault`,
+`text::fault` and the rest), so that the file and the commands cannot
+drift apart: a layer or a style with a name it could not have, or the
+name of another; a first layer that is not `0` and a first style that is
+not `Standard`; a current layer or style, or the layer of an object, that
+is not in the file; two objects or two styles with one number, or a
+number that is still to be given; a line type scale that is not more
+than 0; a lineweight that is not on the list; a radius or a text height
+of 0 or less; a polyline or an outline of a hatch with fewer than two
+corners; a hatch with no outline or a spacing of 0 or less; a text with
+no line, an empty line or a character the font has not got; a leader
+with fewer than two points or more than three; a style with a size it
+cannot have. The kept copies are held to the same rules as the objects.
+
+What is not looked into is whether the drawing makes sense beyond that:
+a tie to an object that is not there, an arc whose ends are not on its
+circle, a dimension whose settings are not those of its style. Those
+are taken as the file has them, since nothing is worked out again; a
+tie to nothing comes loose at the next word, as it does when the object
+is deleted. The rules above are the ones without which the program could
+not draw or bring up to date what it was given.
+
+*What it reads the same.* Line ends of either kind, a byte order mark at
+the beginning, spaces at the ends of lines and any number of them
+between words or at the beginning of a line, and empty lines. `save`
+writes none of these; an editor or another system may.
+
+*In the window.* The selection is let go, since it was of the other
+drawing; `@` is measured from the origin again; the command `open` was
+typed in has ended. The view is not in the file, so the drawing is shown
+whole, as `zoom extents` shows it. That fit is made at the word, in the
+drawing area as it then is. If the drawing brings a layer panel or a
+style panel that takes part of that area, or takes one away, `App` fits
+it again once the window is laid out (`Commands::take_fitted`), unless
+the typed line has gone on to move the view itself, which is known by
+the view no longer being the one `open` left. The drawing that was there
+is replaced without a question, as `quit` ends without one; the report
+says how many objects it had.
+
+**DXF.** `save NAME.dxf` writes the shapes of the drawing and their
+layers as a DXF, the file other drafting programs read (`drawing/dxf.rs`,
+`Drawing::dxf_text`). It is `save` under a name with another ending:
+written at its word, whole or not at all, in place of a file of that
+name. minicad does not read it back. The drawing itself is kept as
+`.mcad`, which holds all of it; a DXF is a copy for somewhere else.
+
+*Which DXF.* The text kind as AutoCAD Release 12 wrote it (`AC1009`), and
+of that the least that is a whole file: a header of two settings, the
+table of line types, the table of layers, and the objects. A DXF is pairs
+of lines, a number that says what the next line is (a "group code") and
+the value. A later kind (Release 2000 and on) would hold lineweights and
+any colour, but it is refused by AutoCAD unless every object has a
+handle and an owner, the tables are all there with their records, and
+there is a dictionary of objects behind them. Nothing on this machine
+opens a DXF, so whatever is written goes untried in the programs it is
+for. Of two kinds that cannot be tried, the one with the least in it to
+get wrong is written, and it is the kind every program has read the
+longest.
+
+    SECTION HEADER      $ACADVER AC1009, $LTSCALE
+    SECTION TABLES
+      TABLE LTYPE       CONTINUOUS, HIDDEN, CENTER, each with its dashes
+      TABLE LAYER       each layer: name, colour, line type, off, frozen, locked
+    SECTION ENTITIES    LINE, CIRCLE, ARC, POLYLINE with its VERTEXes and SEQEND,
+                        TEXT for each line of a text
+    EOF
+
+*What is in it.* Every line, circle, arc, polyline and text in the order
+drawn, each naming its layer (group 8), and its line type (6) and colour
+(62) only if it has one of its own: without, they are the layer's, as
+here. A line is its two points; a circle its centre and radius; an arc
+its centre, radius and two angles in degrees, counterclockwise from the
+first to the second, which is how the drawing keeps one. A polyline is a
+`POLYLINE` that says its corners follow (66) and whether it is closed
+(70), a `VERTEX` for each corner with its bulge (42) if the side leaving
+it is an arc, and a `SEQEND`; the bulge is the number the drawing keeps,
+unchanged. Every point has its z, which is 0. A layer is its name as it
+is spelled, its colour, its line type, 1 if it is frozen plus 4 if it is
+locked (70), and a minus before its colour if it is off. The line types
+are written with the dashes they have here (hidden 6 and 3, centre 15, 3,
+3 and 3) and `$LTSCALE` is the line type scale of the drawing, so a dash
+is as long there as here. A number is written in full, with a decimal
+point always, so that it reads back as the same value to the last bit; no
+number is rounded on the way out. Only an arc can differ by a rounding:
+the file has its angles and not the two end points the drawing also
+keeps.
+
+*Text in it.* A `TEXT` holds one line: where the line begins (10, 20),
+the height of a capital (40), what it says (1) and the angle it reads at
+(50), which are the point, the height and the angle the text has here.
+A text of several lines is a `TEXT` for each line, each where the window
+draws it, 1.6 heights below the one before: this kind of DXF has no text
+of several lines (that came with the next one), so in the other program
+a note is as many objects as it has lines. The first point of a `TEXT`
+is the left end of its baseline as it is drawn here
+(`text::line_origin`, which the window draws from too). A text justified
+left has only that, and it is the point of the text to the bit. One
+justified about its middle or from its right end says so (72: 1 or 2)
+and has the point it is justified about as a second point (11, 21),
+which is the one a program goes by then, as it has to: its letters are
+not the width of these, and the middle or the right end is what was
+placed. So a text is where it is here, as high and at the same angle,
+and as long as the font of the other program makes it. No style is
+named and none is written, which leaves each program its standard one.
+
+The three signs are written as the codes every program reads them from,
+which are the ones they are typed with here: `%%d`, `%%c`, `%%p`. A
+percent sign is itself, `100%`, except where a program would take it for
+the beginning of a code, beside another percent sign or before one of
+the three signs: there it is `%%%`, the code for one. With that the file
+stays ASCII and no text can switch underlining on by accident (`%%u`).
+
+*What is not.* Dimensions, hatches and leaders: they are left out
+whole. Lineweights and the line type scale
+of a single object, which this kind of DXF has no place for. The current
+layer. A colour is one of 255 numbers: a colour that has a name here is
+written as the colour of that name there (red is 1, though red there is
+255,0,0 and here 255,80,80; orange is 30 and gray 8), and any other as
+the nearest of the 255 by red, green and blue, the lower number of two
+as near. The program does not fit a line type to each object as minicad
+does, so dashes begin and end differently. `save` says each of these
+when it happens, in a second line after `Saved NAME.dxf as DXF (30 of 31
+objects)`: how many objects of which kinds are not in the file, that
+lineweights are not, how many objects have a scale of their own, how
+many texts of several lines are a text for each line there, and how many
+colours are only the nearest. Nothing is dropped without a word.
+
+*How it is known to be right, and what is not known.* It has not been
+opened in LibreCAD, AutoCAD or anything else: there is nothing here to
+open it with, and no copy of the DXF reference either, so the format is
+written as it is remembered. What stands in for that:
+
+- The file of a small drawing is compared pair for pair with one worked
+  out by hand, so what is written is what was meant.
+- A second reading of the format in the tests, sharing nothing with the
+  writing, takes every file apart by the rules as strictly as they can
+  be put: pairs, a value of the kind its code says, the sections and
+  tables in order and ended, the line types before the layers, every
+  count right, every layer and line type an object names in its table,
+  no name twice whatever its capitals, a `POLYLINE` followed by its
+  corners on its own layer and a `SEQEND`, an angle from 0 up to 360, a
+  radius and a text height above 0, a `TEXT` with a second point if it
+  is justified and without if not, no `%%` in a text but the four codes
+  that are meant, nothing left over after an object. Then it compares
+  what it read with the drawing, every number by its bits; a text it
+  compares with the box the window draws that line in, which it gets
+  from the layout and not from the writing. It is run on every example
+  after every line and on drawings of any numbers at all, and on 25
+  files each broken in one way, which it has to refuse.
+  It found an arc written with an angle of `-0.0`; reading the first
+  file by eye had found a pattern length of `-0.0` before that.
+- `docs/dxf.dxf` is `examples/dxf.cmd` saved, a chart with one of
+  everything a DXF from here holds, and `README.md` lists what to look
+  for with it open in another program. A test keeps it the file the
+  program writes now, to the byte.
+
+The second reading shows that the file is what the format was taken to
+be, in every case. It cannot show that the format was taken rightly: it
+was set down by the same hand from the same memory. Only the chart
+opened in the programs shows that, and it has not been. The places where
+that memory is least to be leant on:
+
+- Layer names are written as they are spelled, `Holes.2`. Release 12
+  itself had capitals, digits, `$`, `-` and `_` only; the programs since
+  take small letters and a dot, as far as is remembered, though LibreCAD
+  when it writes this kind of file is remembered to put names in
+  capitals.
+- There is no `BLOCKS` section and there are only two of the tables. The
+  format lets any section be left out, and files like this are common;
+  it is still the first thing to add if a program wants more.
+- Lines end in one new-line character, as on this system, not the two
+  AutoCAD writes.
+- The line types are called `HIDDEN` and `CENTER`, the names AutoCAD's
+  own have, with the dashes written in the table. LibreCAD is remembered
+  to draw a line type from a list of its own by its name, and to know
+  these two names; a name it does not know it would draw unbroken.
+- A colour or line type of its own is on the `POLYLINE` and not repeated
+  on each `VERTEX`.
+- A `TEXT` names no style and there is no table of styles: each program
+  is taken to have a standard one. If text comes out missing or in an
+  odd font, a `STYLE` table with `STANDARD` in it is the thing to add.
+- A justified `TEXT` is taken to be placed by its second point. That is
+  what the reference says; the first point is there because it has to
+  be, and is right only for letters as wide as these.
+- `%%%` for a percent sign is AutoCAD's; whether LibreCAD reads it is
+  not remembered. It is written only where two percent signs meet or one
+  stands before a sign, which is seldom.
+- A line of text longer than 255 characters is written whole. Release 12
+  itself read no line longer than that; the kinds since read 2049.
+- A number too large or too small to write out has a power of ten,
+  `1.5E-7`; no drawing of ordinary size has one.
+- The colours the numbers from 10 to 249 stand for are worked out from
+  the rule the table follows (24 hues, five strengths, each also mixed
+  half with white) and the six grays at the end are as remembered. The
+  programs differ by a shade in the dark and gray ones themselves. This
+  touches only which number is nearest to a colour that has no name.
+
 **Picking.** A click picks the entity whose outline is nearest among those
 that are seen, if that is
 within 4 pixels times the text scale (8 pixels by default); of two equally
@@ -2253,8 +2636,60 @@ another and listed; `textedit` on its note; the cutting and measuring
 commands refused; the line, the arrowhead and the note in the drawn
 picture, dashed while the note is typed; and `examples/leader.cmd` with
 the script after it at three zooms, every point of the leader 12 to the
-left of where it was. Seventy
-tests are in `tests/window.rs`, and sixty-five of them open the real window under
+left of where it was. For saving and opening: a number written and read
+back to the last bit, the awkward ones by hand and 200000 with every bit
+drawn at random, and what is no number refused; a text read back
+whatever is in it; the file of a small drawing compared line for line;
+every script in `examples/` played after the scripts it follows, with
+the drawing written, read back as `open` reads it and compared after
+every line that changes it, 650 drawings in all, every field with a zero
+told from a negative zero, each written the same a second time and none
+with anything to say when it is brought up to date, and the 16 of them
+that have something waiting opened by the command and found as their
+files have them; 400 drawings put together at random such as no command
+makes, with any numbers, quotes and line ends in names and texts,
+objects numbered out of order and kept copies that differ from what they
+are copies of, read back as the format alone has them; a kept copy that
+differs by the sign of a zero; entities with no number yet; every
+refusal of a file, about 120 of them, each by its line and its sentence, and the
+bracket cut after each of its bytes in turn, no part of it a drawing;
+a file with other line ends, a byte order mark, spaces and empty lines
+read the same; 4000 files damaged at random (lines lost, doubled and out
+of order, a word from elsewhere, a character or a number changed, the
+file cut anywhere), each refused or a drawing that is then fitted,
+selected, listed, drawn and saved again without the program going down;
+for DXF: a number written in full with its decimal point and read back
+to the last bit, the awkward ones by hand and 200000 at random; the
+colours the numbers stand for at 35 places, each colour with a name as
+its namesake and 2000 colours at random each as the nearest there is;
+the file of a small drawing pair for pair against one worked out by
+hand; a second reading of the format that shares nothing with the
+writing, run on every example after every line that changes its file
+(577 files, with 171 texts in them, 36 of several lines, each line
+found where the window draws it, and dimensions, hatches and leaders
+counted as left out), on 400 drawings of any numbers, layers,
+properties and texts at all, and
+on an empty one, and on 25 files each broken in one way, every one
+of which it refuses; a line of text written with its codes and read back
+as it was, thirteen by hand and 20000 of percent signs and signs in any
+run; `docs/dxf.dxf` the file `examples/dxf.cmd` writes,
+to the byte, with one of everything in it; the file on the disk, over
+itself, and into a folder that is not there; and by the command, what it
+says of a file with everything in it, of one with objects left out, a
+lineweight, a scale and a colour that is only near, and of one that
+cannot be written;
+a file written whole, over another and not at all, and one that is not
+there, a folder, a picture and a script refused; each example that
+follows others played twice, straight on and with the drawing saved and
+opened in between, with the two drawings the same file and the two
+histories the same after every line; six drawings opened in a window
+that has seen nothing, drawn as in the window they were saved from to
+the pixel, with their panels, and seen whole in the area the panels
+leave; both commands through their prompts, the names they make and
+refuse, a save and an open on one line, the words after an open acting
+on the opened drawing, the drawing, the selection and the view untouched
+by every refusal, and the rest of a refused line dropped. Seventy-five
+tests are in `tests/window.rs`, and seventy of them open the real window under
 `xvfb-run`: the example
 scripts end to end (for `examples/list.cmd`, every line it prints, and that
 the picture changes only where the slot is marked; `examples/snaps.cmd` at
@@ -2358,7 +2793,26 @@ five bands of it for the five lines of the note;
 first `text` on, and in its picture the note under the mouse marked and
 the label not; `examples/text-refused.cmd`, with its twenty-two refusals
 by line number, its exit status and the four objects listed as they
-were),
+were; `examples/leader.cmd` with a script after it that saves the
+bracket, saves it again over itself and saves it under another name once
+the hole is moved, at two sizes of window, with what each save says, the
+files the same byte for byte at both sizes, nothing left beside them, and
+in them the hole, the hatch tied to it and the leader on it before the
+move and after; a script whose saves cannot be written, into a folder
+that is not there and onto a name a folder has, with what is said of
+each by line number, its exit status, the `quit` after the first not
+carried out, the file saved before as it was and the one saved after
+whole; the bracket saved by one run of the program and opened by
+another that has drawn nothing, which saves it again to the same bytes,
+shows it whole in a picture that is the first run's to the pixel, layer
+panel and all, and lists the leader after `examples/leader-moved.cmd` as
+the first does; `examples/dxf.cmd` saved as a DXF at two sizes of
+window, the file `docs/dxf.dxf` to the byte at both, with what the
+history says is not in it and the `open` of it refused; five broken
+files, a missing one and a `.dxf` asked for
+after `examples/plate.cmd`, each refused by its line number in the
+script and in the file, with the exit status and the picture of the
+window as it was to the pixel),
 a
 script with
 mistakes, a script of refused shapes whose picture must not change,
@@ -2437,6 +2891,15 @@ the leader dashed to the mouse after it, the note dashed while it is
 typed, all of it drawn whole once entered, and the leader and its note
 40 pixels right and 40 down once the hole is, with nothing left where
 they were),
+`tests/drive_save.sh`, where `xdotool` draws a line with two clicks, types
+`save` and a name, types a save into a folder that is not there with
+`quit` after it on the line, adds a circle and saves under the first name
+again, asks for a file that is not there, and opens the first file by
+typing the command again in full (the window is still open after the save
+that failed, the two files have the line where the clicks put it and then
+the circle as well, and the screen is checked for the circle after the
+second save and, once the first file is opened, for the circle gone and
+the line seen whole),
 `tests/drive_match.sh`, where `xdotool` types `match`, clicks an orange
 circle to copy from and a green line to change, types `only color` and
 clicks a white line, clicks a locked line, which is refused, and ends
@@ -2456,7 +2919,7 @@ snaps a click onto the corner of a rectangle, types a length with the mouse
 on a polar guide, lists a circle by a click and scrolls the history with
 PageUp and the wheel; the snapshot is compared with the X server's copy of
 the window, and the screen is checked for the rubber band, the snap marker,
-the polar guide, the marked circle and the scrolled history. Those sixty-five need
+the polar guide, the marked circle and the scrolled history. Those seventy need
 `xvfb-run`, `xdotool`, `xwd` and ImageMagick.
 
 ## Known limits
@@ -2605,14 +3068,12 @@ the polar guide, the marked circle and the scrolled history. Those sixty-five ne
   fitted to it, so they are about the size the scale says and not exactly;
   an object too short for the scale has smaller ones, down to a third,
   before it is drawn whole. A corner of a dashed polyline can fall in a
-  gap. The line type scale is not saved, like the rest of the drawing.
+  gap.
 - Where a straight side of a polyline meets an arc side, the two can be up
   to half a pixel apart on the screen: level and upright lines are moved
   onto whole pixels to stay sharp and arcs are not. It was so before line
   types; a dash that runs through such a join shows it more than a solid
   line did.
-- Layers are not saved, like the rest of the drawing: a script is the only
-  way to make them again.
 - A locked object cannot be a boundary for `trim` or `extend`, since the
   boundaries are the selection and the selection never holds a locked
   object. To trim against a locked outline, unlock it, trim, lock it again.
@@ -2635,8 +3096,31 @@ the polar guide, the marked circle and the scrolled history. Those sixty-five ne
   there, only by `layer`. A layer is renamed there by a click on Rename
   and on its row, but the new name is typed at the command line; there is
   no box to type in beside the row.
-- A drawing cannot be saved or opened yet; a script is the only way to
-  rebuild one. `quit` and the close button do not ask first.
+- `save` and `open` want a name every time: the program does not know
+  which file a drawing came from or went to, so `save` alone does not
+  save it again, the window does not show its name, and no file can be
+  named when the program is started. The name is one word, so it has no
+  spaces. `save` replaces a file of that name, and `open` the drawing in
+  the window, without a question; each says afterwards what was there.
+  `quit` and the close button do not ask first either, saved or not.
+- The view, the selection and the drafting aids are not in a file: an
+  opened drawing is shown whole, with the aids as the window has them.
+- `open` checks that a file is a drawing the program can draw and work
+  on, not that it makes sense: a dimension attached to an object that is
+  not in the file is taken and comes loose at the next word, and a
+  dimension whose settings are not those of its style keeps them until
+  the style is next changed. A file `save` wrote has neither.
+- A DXF has not been opened in any other program: nothing here can.
+  What was done instead, and where it is most likely to be wrong, is
+  under DXF above. It holds lines, circles, arcs, polylines, text and
+  layers; not dimensions, hatches or leaders, not lineweights or the
+  line type scale of a single object, and a colour only as one of 255.
+  A text of several lines is a text for each line there, and a text is
+  as long as the other program's font makes it: its point, height and
+  angle are kept, its width is not. An arc
+  that goes all the way round (its two angles the same) is written with
+  those angles, and a program may take it for a full circle or for
+  nothing. minicad does not read a DXF, its own or another's.
 - Every change redraws the whole window. Measured when the first window was
   built, not since: 0.3 ms empty
   and 3 ms with 2000 lines at 1280x800; 46 ms with 2000 lines visible at
@@ -2771,6 +3255,10 @@ angle of an arc, zeros kept at the end, a style matched from one dimension to
 another), the rest of text (the old words to correct, a snap onto its point,
 its height in the properties panel), the rest of hatching (changing one
 that is there, patterns), the rest of leaders (a note of several lines,
-other arrowheads, one that points at nothing), then DXF and printing. Entities stay a plain enum in `drawing.rs`; undo will replace
+other arrowheads, one that points at nothing), then DXF and printing. Files
+have been taken up ahead of that order: `save` and `open` write and read
+minicad's own format, and `save NAME.dxf` writes the shapes and layers as a
+DXF, now with text. Next for DXF: the chart tried in LibreCAD and AutoCAD,
+then dimensions in it. Entities stay a plain enum in `drawing.rs`; undo will replace
 the bookkeeping each command does for itself, and has to restore
 the selection along with the drawing.

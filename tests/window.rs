@@ -4688,3 +4688,274 @@ fn a_leader_that_cannot_be_drawn_and_one_that_is_cut_are_refused_with_the_reason
         ]
     );
 }
+
+/// The lines of a drawing file that begin an object.
+fn objects_in(file: &str) -> usize {
+    file.lines().filter(|line| line.starts_with("object ")).count()
+}
+
+/// The names of the files in a directory, in order.
+fn files_in(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn save_writes_the_drawing_as_it_stands_and_the_same_at_any_window_size() {
+    let dir = out_dir("save");
+    let mut saved = Vec::new();
+    for (size, sub) in [("1280x800", "large"), ("640x480", "small")] {
+        let to = dir.join(sub);
+        std::fs::create_dir(&to).unwrap();
+        let to = to.display().to_string();
+        let script = dir.join(format!("{sub}.cmd"));
+        // The bracket with its hatch, its dimensions and its leader, saved, saved again over
+        // itself, and saved under another name once the hole has been moved.
+        std::fs::write(&script, format!("save {to}/bracket\nsave {to}/bracket.mcad\nselect 46,4\nmove 0,0 @-12,0\nselect none\nsave {to}/moved\n")).unwrap();
+        let run = in_xvfb(&["timeout", "60", MINICAD, "--size", size, "--script", "examples/leader.cmd", "--script", script.to_str().unwrap()]);
+        let history = text(&run.stdout);
+        assert!(run.status.success(), "{history}");
+        let said: Vec<&str> = history.lines().filter(|line| line.starts_with("Saved ")).collect();
+        assert_eq!(
+            said,
+            [
+                format!("Saved {to}/bracket.mcad (11 objects)"),
+                format!("Saved {to}/bracket.mcad (11 objects), in place of the file that was there"),
+                format!("Saved {to}/moved.mcad (11 objects)"),
+            ],
+            "{history}"
+        );
+        // nothing is left beside the two files: what a save writes to first has taken the name
+        assert_eq!(files_in(std::path::Path::new(&to)), ["bracket.mcad", "moved.mcad"]);
+        let read = |name: &str| std::fs::read_to_string(format!("{to}/{name}")).unwrap();
+        saved.push((read("bracket.mcad"), read("moved.mcad")));
+    }
+    // typed, the bracket is the same drawing at any size of window, to the last digit of its file
+    assert_eq!(saved[0], saved[1]);
+    let (bracket, moved) = &saved[0];
+    for file in [bracket, moved] {
+        assert!(file.starts_with("minicad drawing 1\nltscale 1\nlayer \"0\" color #f0f0f0 weight 0.25 type continuous on thawed unlocked\n"), "{file}");
+        assert!(file.ends_with("\nend 11\n"), "{file}");
+        assert_eq!(objects_in(file), 11, "{file}");
+        for layer in ["DIMS", "TEXT", "HATCH"] {
+            assert!(file.contains(&format!("\nlayer \"{layer}\" color #")), "{file}");
+        }
+    }
+    // the hole, the hatch tied to it and the leader with its arrow on it, before the move and after
+    for (file, x, tip) in [(bracket, 46, "48.82842712474619,-2.8284271247461903 58,-12 62,-12"), (moved, 34, "36.82842712474619,-2.8284271247461903 46,-12 50,-12")] {
+        assert!(file.contains(&format!("\nobject 1 layer 0\n  circle {x},0 4\n")), "{file}");
+        assert!(file.contains(&format!("\n  was 1 circle {x},0 4\n")), "{file}");
+        assert!(file.contains(&format!("\n  leader {tip} style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal \"\u{d8}8 THRU 2 PLACES\"\n  settled same\n  grip 1 0 0.875 circle {x},0 4\n")), "{file}");
+    }
+    assert_ne!(bracket, moved);
+}
+
+/// The chart of `examples/dxf.cmd`, saved as a DXF by the program in a real
+/// window: the file is `docs/dxf.dxf`, the one kept to be tried in other
+/// programs, to the byte and at either size of window, and the history says
+/// what is not in it.
+#[test]
+fn the_chart_is_saved_as_the_dxf_kept_in_docs_at_any_window_size() {
+    let dir = out_dir("save-dxf");
+    let kept = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/dxf.dxf")).unwrap();
+    for (size, sub) in [("1280x800", "large"), ("640x480", "small")] {
+        let to = dir.join(sub);
+        std::fs::create_dir(&to).unwrap();
+        let to = to.display().to_string();
+        let script = dir.join(format!("{sub}.cmd"));
+        std::fs::write(&script, format!("save {to}/chart.dxf\nsave {to}/chart.dxf\nopen {to}/chart.dxf\n")).unwrap();
+        let run = in_xvfb(&["timeout", "60", MINICAD, "--size", size, "--script", "examples/dxf.cmd", "--script", script.to_str().unwrap()]);
+        let history = text(&run.stdout);
+        // the open at the end is refused, and nothing before it
+        assert_eq!(run.status.code(), Some(1), "{history}");
+        let name = script.display().to_string();
+        let said: Vec<&str> = history.lines().filter(|line| line.starts_with("Saved ") || line.starts_with("Not in ") || line.starts_with(&name) || line.contains("is not")).collect();
+        let losses = "Not in the DXF: 1 dimension (dimensions, hatches and leaders are not written yet); lineweights; the line type scale 1 object has of its own. 2 texts of several lines are written as a text for each line. 1 colour is written as the nearest of the 255 a DXF of this kind has.";
+        assert_eq!(
+            said,
+            [
+                format!("Saved {to}/chart.dxf as DXF (30 of 31 objects)"),
+                losses.to_string(),
+                format!("Saved {to}/chart.dxf as DXF (30 of 31 objects), in place of the file that was there"),
+                losses.to_string(),
+                format!("{name}:3: \"{to}/chart.dxf\" is a DXF file by its name, and open reads minicad's own format, .mcad: DXF is written, by save, but not read yet."),
+            ],
+            "{history}"
+        );
+        assert_eq!(files_in(std::path::Path::new(&to)), ["chart.dxf"]);
+        let written = std::fs::read_to_string(format!("{to}/chart.dxf")).unwrap();
+        assert!(written == kept, "{size}: the file is not docs/dxf.dxf");
+    }
+}
+
+#[test]
+fn a_save_that_cannot_be_written_says_why_and_takes_the_quit_after_it_with_it() {
+    let dir = out_dir("save-refused");
+    let to = dir.display().to_string();
+    let script = dir.join("refused.cmd");
+    // a folder has the name the third save wants
+    std::fs::create_dir(dir.join("taken.mcad")).unwrap();
+    std::fs::write(
+        &script,
+        format!(
+            "line 0,0 10,0\nsave {to}/kept\nline 0,5 10,5\nsave {to}/none/x quit\nsave {to}/taken\nsave {to}/plate.png\n!esc\nsave {to}/after\n"
+        ),
+    )
+    .unwrap();
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", script.to_str().unwrap()]);
+    let output = text(&run.stdout);
+    assert_eq!(run.status.code(), Some(1), "{output}");
+    let name = script.display().to_string();
+    let reported: Vec<&str> = output.lines().filter(|line| line.starts_with(&name)).collect();
+    assert_eq!(reported.len(), 3, "{output}");
+    let not_saved = "Nothing is saved, and a file of that name is as it was.";
+    assert_eq!(reported[0], format!("{name}:4: Cannot save {to}/none/x.mcad: No such file or directory (os error 2). {not_saved}"));
+    assert!(reported[1].starts_with(&format!("{name}:5: Cannot save {to}/taken.mcad: ")) && reported[1].ends_with(not_saved), "{output}");
+    assert_eq!(
+        reported[2],
+        format!("{name}:6: \"{to}/plate.png\" would not be a picture: save writes the drawing itself, as .mcad or as .dxf. For a picture of the window, type snapshot.")
+    );
+    // it did not quit: the script went on to its last line, which saved both lines
+    assert_eq!(output.lines().last(), Some(format!("Saved {to}/after.mcad (2 objects)").as_str()), "{output}");
+    assert!(output.contains(&format!("Saved {to}/kept.mcad (1 object)\n")), "{output}");
+    // the file saved before is as it was, the folder is still a folder, and nothing else is left
+    assert_eq!(files_in(&dir), ["after.mcad", "kept.mcad", "refused.cmd", "taken.mcad"]);
+    assert!(dir.join("taken.mcad").is_dir());
+    let kept = std::fs::read_to_string(dir.join("kept.mcad")).unwrap();
+    assert!(kept.ends_with("object 0 layer 0\n  line 0,0 10,0\nend 1\n"), "{kept}");
+    let after = std::fs::read_to_string(dir.join("after.mcad")).unwrap();
+    assert!(after.ends_with("object 0 layer 0\n  line 0,0 10,0\nobject 1 layer 0\n  line 0,5 10,5\nend 2\n"), "{after}");
+}
+
+#[test]
+fn a_drawing_is_saved_opened_and_refused_from_the_keyboard() {
+    let dir = out_dir("drive-save");
+    let to = dir.display().to_string();
+    let run = in_xvfb(&["sh", "tests/drive_save.sh", MINICAD, &to]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    let from: Vec<&str> = history.lines().skip_while(|line| !line.starts_with("Command: save")).collect();
+    let expected = [
+        format!("Command: save {to}/plate"),
+        format!("Saved {to}/plate.mcad (1 object)"),
+        // the save that fails takes the quit after it with it, and goes on asking for a name
+        format!("Command: save {to}/none/plate quit"),
+        format!("Cannot save {to}/none/plate.mcad: No such file or directory (os error 2). Nothing is saved, and a file of that name is as it was."),
+        "save - name of the drawing file (.mcad, or .dxf for other programs): circle 100,60 20".to_string(),
+        format!("Command: save {to}/plate.mcad"),
+        format!("Saved {to}/plate.mcad (2 objects), in place of the file that was there"),
+        // a file that is not there, then the command typed again in full with one that is
+        format!("Command: open {to}/missing"),
+        format!("Cannot open {to}/missing.mcad: No such file or directory (os error 2). Nothing changed."),
+        format!("open - name of the drawing file (.mcad): open {to}/first"),
+        format!("Opened {to}/first.mcad (1 object), in place of the 2 objects that were drawn"),
+        "Command: list last".to_string(),
+        "object 1 of 1: line from 20.625,20.375 to 139.625,109.375   length 148.600134589   angle 36.792783588\u{b0}   delta 119,89".to_string(),
+        "list - click an object (or type last, or a point on one):".to_string(),
+        "Command: quit".to_string(),
+    ];
+    assert_eq!(from, expected, "{history}");
+    // The line is where the two clicks put it, in the file of the first save and of the second.
+    let first = std::fs::read_to_string(dir.join("first.mcad")).unwrap();
+    assert!(first.ends_with("next object 1\nfollowed 1\nobject 0 layer 0\n  line 20.625,20.375 139.625,109.375\nend 1\n"), "{first}");
+    let plate = std::fs::read_to_string(dir.join("plate.mcad")).unwrap();
+    assert!(plate.ends_with("object 0 layer 0\n  line 20.625,20.375 139.625,109.375\nobject 1 layer 0\n  circle 100,60 20\nend 2\n"), "{plate}");
+    assert_eq!(files_in(&dir), ["first.mcad", "history.txt", "opened.png", "plate.mcad", "saved.png"]);
+    // On the screen (4 pixels a unit until the file is opened): the circle is there after
+    // the second save, 160 pixels across, and gone once the first file is opened; the line,
+    // which ended 74 rows down, is seen whole then and reaches up into the top 60 rows.
+    let (saved, opened) = (dir.join("saved.png"), dir.join("opened.png"));
+    let white = |picture: &std::path::Path, part: &str| tints(picture, part)[0];
+    let circle = white(&saved, "170x170+315+187") - white(&saved, "100x100+350+222");
+    assert!(circle > 400, "{circle} pixels of the circle");
+    assert_eq!(white(&saved, "1000x60+0+0"), 0);
+    let top = white(&opened, "1000x60+0+0");
+    assert!(top > 20, "{top} pixels of the line in the top rows");
+    let (with, without) = (white(&saved, "1000x512+0+0"), white(&opened, "1000x512+0+0"));
+    assert!(with > without + 200, "{with} pixels with the circle, {without} without");
+}
+
+#[test]
+fn a_saved_drawing_is_opened_by_another_run_as_it_was_to_the_byte_and_the_pixel() {
+    let dir = out_dir("open");
+    let to = dir.display().to_string();
+    let (saving, opening) = (dir.join("saving.cmd"), dir.join("opening.cmd"));
+    let (was, now) = (dir.join("was.png"), dir.join("now.png"));
+    // The bracket with its layers, text, dimensions, hatch and leader, saved and then seen whole.
+    std::fs::write(&saving, format!("save {to}/bracket\nzoom extents\n")).unwrap();
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/leader.cmd", "--script", saving.to_str().unwrap(), "--shot", was.to_str().unwrap()]);
+    assert!(run.status.success(), "{}", text(&run.stdout));
+    // Another run of the program, which has drawn nothing: it opens the file, saves what it
+    // has under another name, and then does to it what examples/leader-moved.cmd does.
+    std::fs::write(&opening, format!("open {to}/bracket\nsave {to}/again\nsnapshot {}\n", now.display())).unwrap();
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", opening.to_str().unwrap(), "--script", "examples/leader-moved.cmd"]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    let lines: Vec<&str> = history.lines().collect();
+    assert_eq!(lines[..4], [format!("Command: open {to}/bracket"), format!("Opened {to}/bracket.mcad (11 objects)"), format!("Command: save {to}/again"), format!("Saved {to}/again.mcad (11 objects)")]);
+    // the same file, byte for byte
+    let (bracket, again) = (std::fs::read(dir.join("bracket.mcad")).unwrap(), std::fs::read(dir.join("again.mcad")).unwrap());
+    assert!(bracket.len() > 2500 && bracket == again);
+    // the same picture: the drawing area and the layer panel beside it, pixel for pixel,
+    // seen whole without being asked
+    assert_eq!(drawing_area_difference(&was, &now, 1280, 612), "0", "the opened drawing is not drawn as the saved one was");
+    assert!(greens(&now, "1280x612+0+0") > 500 && tints(&now, "1280x612+0+0")[0] > 3000, "the picture is not blank");
+    // and it goes on as the bracket itself does: the hole moved takes the leader and
+    // the hatch with it, and what the script lists is what it lists after examples/leader.cmd
+    let straight = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/leader.cmd", "--script", "examples/leader-moved.cmd"]);
+    let straight = text(&straight.stdout);
+    let listed = |history: &str| history.lines().skip_while(|line| *line != "Command: select 46,4").map(str::to_string).collect::<Vec<_>>();
+    assert!(listed(&history).len() > 8 && listed(&history).iter().any(|line| line.contains("leader \"\u{d8}8 THRU 2 PLACES\"   arrow at 36.82842712474619,-2.8284271247461903")), "{history}");
+    assert_eq!(listed(&history), listed(&straight));
+}
+
+#[test]
+fn a_broken_file_is_refused_by_its_line_and_the_window_is_as_it_was() {
+    let dir = out_dir("open-refused");
+    let to = dir.display().to_string();
+    let (saving, opening) = (dir.join("saving.cmd"), dir.join("opening.cmd"));
+    let (before, after) = (dir.join("before.png"), dir.join("after.png"));
+    std::fs::write(&saving, format!("save {to}/plate\n")).unwrap();
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/plate.cmd", "--script", saving.to_str().unwrap(), "--shot", before.to_str().unwrap()]);
+    assert!(run.status.success(), "{}", text(&run.stdout));
+    let good = std::fs::read_to_string(dir.join("plate.mcad")).unwrap();
+    let circle = good.find("  circle ").expect("the plate has a circle");
+    let line_of_circle = good[..circle].lines().count() + 1;
+    // cut off in the middle of its first circle; with that circle's first word misspelt;
+    // with its last line gone; with a version this program does not know; and not a drawing
+    std::fs::write(dir.join("cut.mcad"), &good[..circle + 9]).unwrap();
+    std::fs::write(dir.join("word.mcad"), good.replacen("  circle ", "  circel ", 1)).unwrap();
+    std::fs::write(dir.join("short.mcad"), &good[..good.rfind("end ").unwrap()]).unwrap();
+    std::fs::write(dir.join("later.mcad"), good.replacen("minicad drawing 1", "minicad drawing 3", 1)).unwrap();
+    std::fs::write(dir.join("script.mcad"), std::fs::read_to_string("examples/plate.cmd").unwrap()).unwrap();
+    std::fs::write(
+        &opening,
+        format!("open {to}/cut\nopen {to}/word quit\nopen {to}/short\nopen {to}/later\nopen {to}/script\nopen {to}/nothing\nopen {to}/plate.dxf\n!esc\n"),
+    )
+    .unwrap();
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/plate.cmd", "--script", opening.to_str().unwrap(), "--shot", after.to_str().unwrap()]);
+    let output = text(&run.stdout);
+    assert_eq!(run.status.code(), Some(1), "{output}");
+    let name = opening.display().to_string();
+    let reported: Vec<&str> = output.lines().filter(|line| line.starts_with(&name)).collect();
+    let last = good.lines().count();
+    assert_eq!(
+        reported,
+        [
+            format!("{name}:1: Cannot open {to}/cut.mcad: line {line_of_circle}: the line ends where the centre should be. Nothing changed."),
+            format!(
+                "{name}:2: Cannot open {to}/word.mcad: line {line_of_circle}: \"circel\" is no kind of object: the kinds are line, circle, arc, polyline, dimension, radial, angular, text, hatch, leader. Nothing changed."
+            ),
+            format!("{name}:3: Cannot open {to}/short.mcad: line {}: the file stops here, before its last line, \"end\" and the number of its objects: it was cut short. Nothing changed.", last - 1),
+            format!("{name}:4: Cannot open {to}/later.mcad: line 1: this is a drawing in format 3, written by a later minicad; this one reads format 1. Nothing changed."),
+            format!("{name}:5: Cannot open {to}/script.mcad: line 1: the file does not begin with \"minicad drawing 1\": it is not a minicad drawing. Nothing changed."),
+            format!("{name}:6: Cannot open {to}/nothing.mcad: No such file or directory (os error 2). Nothing changed."),
+            format!("{name}:7: \"{to}/plate.dxf\" is a DXF file by its name, and open reads minicad's own format, .mcad: DXF is written, by save, but not read yet."),
+        ],
+        "{output}"
+    );
+    // the window is as the plate script left it, to the pixel, and the files are as they were
+    assert_eq!(drawing_area_difference(&before, &after, 1280, 612), "0", "something on the screen changed");
+    assert_eq!(std::fs::read_to_string(dir.join("plate.mcad")).unwrap(), good);
+}

@@ -31,7 +31,9 @@ angle, `textedit` to change what is written, `hatch` to fill the area a
 point is in, solid or ruled with lines, round whatever lies inside it,
 tied to the objects that bound it so that it follows them, `leader` for a
 note at the end of a line whose arrow is on a shape and goes along with
-it, and `list` to read any of it back in numbers.
+it, `list` to read any of it back in numbers, and `save` and `open` to
+write the drawing to a file and read it back with everything in it as it
+was drawn.
 `DESIGN.md` says how it is put together, `FEATURES.md` what is done and what
 is planned, `CHANGELOG.md` what changed and when.
 
@@ -89,6 +91,8 @@ Type at the command line; nothing needs to be clicked first.
 | `zoom` (`z`) | `extents`, `window`, `in`, `out`, or a factor such as `2` |
 | `pan` (`p`) | move the drawing by `dx,dy` |
 | `snapshot` (`shot`) | save the window as a PNG |
+| `save` | write the drawing to a file of minicad's own format: `save plate` writes `plate.mcad`; `save plate.dxf` writes its shapes, text and layers as a DXF for other programs |
+| `open` | read a drawing back from such a file, in place of the one in the window: `open plate` |
 | `help`, `quit` | |
 
 A point is `10,20` (absolute), `@5,0` (from the last point), `@50<30` (length
@@ -2065,7 +2069,234 @@ The panel shows six rows of history. Lines too long for the window wrap onto
 more rows. The wheel over the panel, or PageUp and PageDown, scrolls back;
 small arrowheads at the right show when there is more above or below.
 
-There is no saving yet.
+## Saving and opening
+
+    save plate
+
+writes the drawing to `plate.mcad` in the folder minicad was started in,
+and says so:
+
+    Saved plate.mcad (5 objects)
+
+`save` alone asks for the name. The name is one word; `.mcad` is put after
+it unless it ends in that already, and a path such as `work/plate` is
+taken as it is. A file of that name is replaced, and the report then ends
+`, in place of the file that was there`. `save` ends the command it is
+typed in and leaves the drawing and the selection alone. The file is
+written at that word, with the drawing as it then stands.
+
+    open plate
+
+reads `plate.mcad` back, in place of whatever is in the window:
+
+    Opened plate.mcad (5 objects), in place of the 3 objects that were drawn
+
+![The bracket of examples/leader.cmd, saved by one run of the program and opened by another](docs/open.png)
+
+The drawing comes back as it was saved, not as near as makes no
+difference: every coordinate to its last digit, every object on its
+layer with what it has of its own, and every dimension, hatch and leader
+still tied to what it was tied to, so that a hole moved after opening
+takes its leader and its hatch along as it did before saving. Saved
+again at once, it is the same file byte for byte. The view is not in the
+file, so an opened drawing is shown whole, as `zoom extents` shows it;
+nothing is selected, and `@` is measured from the origin.
+
+A file that is not a whole and sound drawing is refused, and the window
+is left as it was: the drawing, the selection and the view. The file is
+read to its end before anything is changed, so one that is broken on its
+last line is refused as wholly as one broken on its first. The refusal
+names the line and what is wrong there:
+
+    Cannot open plate.mcad: line 14: "circel" is no kind of object: the kinds are line, circle, arc, polyline, dimension, radial, angular, text, hatch, leader. Nothing changed.
+    Cannot open plate.mcad: line 22: the file stops here, before its last line, "end" and the number of its objects: it was cut short. Nothing changed.
+    Cannot open plate.mcad: line 14: a radius of 0 is none: it has to be more than 0. Nothing changed.
+    Cannot open notes.mcad: line 1: the file does not begin with "minicad drawing 1": it is not a minicad drawing. Nothing changed.
+    Cannot open plate.mcad: No such file or directory (os error 2). Nothing changed.
+
+So are a file cut short anywhere, a line the format has not got, a word
+missing or left over, a number that is none (`inf`, `1e999`), an object on
+a layer the file has not got, two objects with one number, and whatever
+no command would have drawn: a polyline of one corner, a text 0 high or
+with a character the font has not got. After a refusal `open` goes on
+asking for a name, and the rest of the typed line is dropped. A file with
+the line ends of another system, or with spaces at the ends of its lines,
+reads the same.
+
+`open` replaces the drawing in the window without asking, so save first
+what is to be kept; the report says how many objects were there.
+
+The file is text, in minicad's own format. Everything in the drawing is
+in it as it stands: every object in the order drawn, with its layer and
+whatever colour, lineweight, line type or line type scale it has of its
+own; what each dimension is attached to, each hatch is tied to and the
+arrow of each leader is on; the layers and the dimension styles, with
+which of each is current; and the line type scale. Every number is written
+in full, as `list` prints the ones the drawing stores, so a coordinate
+comes back to its last digit: `0.30000000000000004` is not saved as `0.3`.
+This is the file of a line, a circle on a locked layer with a colour and a
+line type scale of its own, a dimension attached to the two ends of the
+line, a text and a slot-ended outline, at a line type scale of 2:
+
+    minicad drawing 1
+    ltscale 2
+    layer "0" color #f0f0f0 weight 0.25 type continuous on thawed unlocked
+    layer "CENTER" color #ffe04a weight 0.18 type center on thawed locked
+    current layer 0
+    dimstyle "Standard" style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+    current dimstyle 0
+    next dimstyle 1
+    next object 8
+    followed 8
+    object 0 layer 0
+      line 0,0 100,0
+    object 1 layer 1 color #ff5050 scale 0.5
+      circle 50,30 12.5
+    object 2 layer 0
+      dimension level 0,0 100,0 50,-12 style 0 arrow 3 text 3.5 gap 1 decimals 9 mm decimal
+      tie 0 0 end first
+      tie 1 0 end second
+      settled same
+    object 3 layer 0
+      text left 10,40 3.5 0 "Ø25 \"BORE\""
+    object 7 layer 0
+      polyline closed 0,60 20,60,1 20,70 0,70
+    end 5
+
+`DESIGN.md` has every line of the format. What is not in the file is what
+belongs to the window: the view, the selection, and the settings of
+`osnap`, `snap`, `ortho`, `polar` and `lwdisplay`.
+
+A save that cannot be written says why (`Cannot save none/plate.mcad: No
+such file or directory (os error 2). Nothing is saved, and a file of that
+name is as it was.`), goes on asking for a name, and drops the rest of
+its line: `save plate quit` does not quit if the save failed. A name that
+ends in `.png` is refused by `save` and by `open`, because the file is
+no picture; one that ends in `.dxf` is saved as a DXF (below) and
+refused by `open`, which reads only minicad's own format. Where either asks for a name, a command typed by itself
+is that command, so after a refusal `open plate` can be typed again in
+full.
+
+Not built: a file named when the program is started, `save` with no name
+to save under the last one, a name with spaces in it, and a question
+before quitting, or before `open` replaces a drawing, with changes
+unsaved.
+
+## DXF
+
+    save plate.dxf
+
+writes the shapes and the text of the drawing and their layers as a DXF,
+for LibreCAD, AutoCAD and other programs, and says what the file holds:
+
+    Saved plate.dxf as DXF (30 of 31 objects)
+    Not in the DXF: 1 dimension (dimensions, hatches and leaders are not written yet); lineweights; the line type scale 1 object has of its own. 2 texts of several lines are written as a text for each line. 1 colour is written as the nearest of the 255 a DXF of this kind has.
+
+The second line is there only when something is not in the file as it is
+in the drawing. The name has to end in `.dxf`, in either case of letters;
+any other name is saved in minicad's own format. Keep the drawing as
+`.mcad` as well: minicad does not open a DXF, and a DXF does not hold all
+of a drawing.
+
+In the file: every line, circle, arc and polyline, a polyline with its
+arc sides and whether it is closed; every text; the layer of each, and a
+colour or a line type of its own if it has one; every layer with its name
+as it is spelled, its colour, its line type, and whether it is off,
+frozen or locked; the line types with the dashes they have here, and the
+line type scale of the drawing. Coordinates are written in full, not
+rounded.
+
+A text is at its point, as high as here and at the same angle, and
+justified as here: one that is centred on a point or ends at one is
+centred on it or ends at it there. It is written in the font of the
+other program, so it is not to the last letter as long as on the screen
+here. A text of several lines is a text for each line, each where it is
+drawn here, because this kind of DXF has no text of several lines; in
+the other program they are separate objects. The signs `°`, `Ø` and `±`
+are written as `%%d`, `%%c` and `%%p`, which every program reads as
+those signs.
+
+Not in it: dimensions, hatches and leaders (not written yet);
+lineweights and the line type scale of a single object, which this kind
+of DXF, the Release 12 kind, has no place for. It has 255 colours: red,
+yellow, green, cyan, blue, magenta, white, orange and gray are written
+as the colours of those names, and a colour given as `#rrggbb` as the
+nearest of the 255.
+
+**This file has not been opened in LibreCAD, AutoCAD or any other
+program.** The machine minicad is built on has nothing that reads a DXF.
+The format is written from memory of its reference, in the oldest and
+plainest kind because that is the kind with the least to get wrong, and
+every file the tests write is read back by a second reading of the
+format and compared with the drawing, each text with the place the
+window draws it at. That shows the file is what was meant. It does not
+show that another program agrees, and until one has opened it that is
+not known.
+
+`docs/dxf.dxf` is there to find out. It is `examples/dxf.cmd` saved, a
+chart with one of everything, and this is how minicad shows it:
+
+![The DXF chart: a plate with a slot, an open polyline, two holes with centre lines, two arcs and three short marks, text below it and beside it with a tick at the point of each, and the layer panel](docs/dxf.png)
+
+Opened in another program it should show this:
+
+- It opens with no complaint. If there is one, the line of the file it
+  names is the thing to report.
+- Nine layers: `0`, `PLATE`, `Holes.2` (spelled so, with small letters
+  and the dot), `CENTRE`, `HIDDEN`, `OFF`, `FROZEN`, `LOCKED`, `TEXT`.
+  `OFF` is off, `FROZEN` frozen and `LOCKED` locked, so the lines above
+  the plate at the left and in the middle are not seen until their
+  layers are turned on and thawed. `PLATE` is white (black on a white
+  background), `Holes.2` a light blue (colour 161), `CENTRE` red with a
+  centre line type, `HIDDEN` yellow and dashed, `OFF` magenta, `FROZEN`
+  cyan, `LOCKED` green, `TEXT` yellow.
+- 15 lines, 3 circles, 2 arcs, 3 polylines and 10 texts. No dimension.
+- The plate is one closed polyline from 0,0 to 200,100. The slot is one
+  closed polyline whose ends are half circles that swell outwards, from
+  x 20 to x 80. The open polyline runs from 110,90 to 130,90, turns
+  right through a quarter circle of radius 20 about 130,70 down to
+  150,70, and ends at 150,60.
+- The large arc, centre 150,30 and radius 25, is the right-hand half of
+  its circle, from 150,5 round through 175,30 to 150,55; if it is the
+  left-hand half, the angles are being read the other way round. The
+  small arc, radius 10, is the upper left quarter, from 150,40 to 140,30.
+- The circles: radius 12 at 50,30 and radius 8 at 100,30 on `Holes.2`,
+  and radius 4 at 150,30 on `PLATE`.
+- The two centre lines through the first hole are long and short dashes
+  in turn, and the large arc is dashed. Where the program draws line
+  types from the file, as AutoCAD does, a dash of the arc is 3 long and
+  a gap 1.5, with the line type scale of 0.5 the file sets. LibreCAD is
+  remembered to draw them from a list of its own, by name, so there the
+  dashes need only be dashes.
+- Three objects on `PLATE` are not as their layer is: the short line
+  from 180,10 to 190,10 is green, the circle of radius 4 is dashed, and
+  the short line from 180,20 to 190,20 is red and dashed.
+- Each text says where it is, and a short tick ends on its point:
+  - `LEFT END AT 0,-40`, 5 high, begins at the top of the tick at 0,-40
+    and stands on that level.
+  - `Ø12 ±0.1 45° 100%`, 5 high, ends at the top of the tick at 200,-40.
+    The three signs are signs, not `%%c`, `%%p` and `%%d`.
+  - `CENTRED ON 100,-52`, 4 high, has the tick at 100,-52 under its
+    middle.
+  - `READS UPWARDS FROM 212,0`, 4 high, is turned a quarter turn, begins
+    at the right end of the tick at 212,0 and reads up the page.
+  - `AT 30 DEGREES`, 4 high, begins at the top of the tick at 120,-80
+    and rises to the right.
+  - The note of three lines, 3 high: the first begins at the right end
+    of the tick at 0,-64, and each next line is 4.8 lower, the third on
+    y -73.6. They are three texts.
+  - The two lines that read upwards beside the plate end level with its
+    top, y 100: the first ends at the bottom of the tick at 222,100,
+    with its baseline on x 222, and the second is 4.8 to the right.
+  - A capital of the 5 high texts is 5 high: `LEFT END` reaches from
+    y -40 to y -35.
+
+To write the chart again after a change to the program (a test fails
+until it is):
+
+    printf 'save docs/dxf.dxf\n' > scratch/save.cmd
+    xvfb-run -a target/debug/minicad --script examples/dxf.cmd --script scratch/save.cmd --shot docs/dxf.png
+    rm scratch/save.cmd
 
 ## Without a screen
 

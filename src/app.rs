@@ -3,7 +3,7 @@
 //! real input into `Event`s, a script makes the same `Event`s from a file.
 
 use crate::canvas::Rect;
-use crate::commands::{Commands, Effect, LayerButton, PanelClick, PropClick, SettingClick, StyleButton};
+use crate::commands::{Commands, Effect, FIT_MARGIN, LayerButton, PanelClick, PropClick, SettingClick, StyleButton};
 use crate::dimstyle::{self, Setting};
 use crate::drawing::{Drawing, Entity};
 use crate::font;
@@ -732,7 +732,17 @@ impl App {
 
     pub fn handle(&mut self, event: Event) -> Vec<Effect> {
         let effects = self.react(event);
+        let (area, view) = (self.layout.drawing, (self.view.center, self.view.scale));
         self.settle_layout();
+        // A drawing just opened was fitted to the drawing area as it was.
+        // If its layers or styles bring a panel that takes some of that
+        // area, or take one away, it is fitted to what is left, unless
+        // the typed line went on to move the view itself.
+        if self.commands.take_fitted() == Some(view) && self.layout.drawing != area {
+            if let Some(bounds) = self.drawing.bounds() {
+                self.view.fit(bounds, FIT_MARGIN);
+            }
+        }
         effects
     }
 

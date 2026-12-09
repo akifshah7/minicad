@@ -142,10 +142,10 @@ mod tests {
             // Only these make layers: the layers example, the dimensions examples, which put
             // their dimensions on one, the text example, which puts its text on another, and
             // the hatch example, which has one for its hatching, and the leader example,
-            // which draws the same bracket.
+            // which draws the same bracket, and the DXF chart, which has one of each kind.
             // The scripts that follow the first have none when played alone, and the layers
             // they try to make are refused.
-            let layered = ["layers.cmd", "dims.cmd", "dims-bracket.cmd", "dimstyle.cmd", "text.cmd", "hatch.cmd", "leader.cmd"].contains(&name.as_str());
+            let layered = ["layers.cmd", "dims.cmd", "dims-bracket.cmd", "dimstyle.cmd", "text.cmd", "hatch.cmd", "leader.cmd", "dxf.cmd"].contains(&name.as_str());
             assert_eq!(app.drawing.layered(), layered, "{name}");
             // And only the three dimension style examples make styles, which bring the
             // dimension style panel and the layer panel above it.
@@ -160,9 +160,9 @@ mod tests {
                 // every dimension is drawn as dimensions were before there were styles
                 assert!(app.drawing.entities.iter().filter_map(Entity::style).all(|style| style == Style::STANDARD), "{name}");
             }
-            // And none gives an object anything of its own: the two that do are played after
-            // the plate, not alone.
-            assert!((0..app.drawing.entities.len()).all(|i| !app.drawing.own(i).any()), "{name}");
+            // And none gives an object anything of its own but the DXF chart, which is there
+            // to have some: the two others that do are played after the plate, not alone.
+            assert_eq!((0..app.drawing.entities.len()).filter(|&i| app.drawing.own(i).any()).count(), if name == "dxf.cmd" { 3 } else { 0 }, "{name}");
             played += 1;
         }
         assert!(played >= 30, "{played} scripts in {dir}");

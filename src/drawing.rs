@@ -11,6 +11,9 @@ use crate::region::{Area, Map};
 use crate::text::{self, Justify};
 use std::collections::HashMap;
 
+pub mod dxf;
+pub mod file;
+
 /// A corner of a polyline and the shape of the side that leaves it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Vertex {

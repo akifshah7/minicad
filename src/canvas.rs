@@ -182,18 +182,26 @@ impl Canvas {
 
     pub fn fill_rect(&mut self, r: Rect, color: u32) {
         let r = r.intersect(self.clip);
+        // Nothing of it is in the picture. One far off to the right would
+        // otherwise begin its row beyond the end of the pixels.
+        if r.x0 >= r.x1 {
+            return;
+        }
         for y in r.y0..r.y1 {
             let row = y as usize * self.w;
-            self.px[row + r.x0 as usize..row + r.x1.max(r.x0) as usize].fill(color);
+            self.px[row + r.x0 as usize..row + r.x1 as usize].fill(color);
         }
     }
 
     /// Lays `color` over `r` thinly: `alpha` of it, the rest what was there.
     pub fn tint_rect(&mut self, r: Rect, color: u32, alpha: f64) {
         let r = r.intersect(self.clip);
+        if r.x0 >= r.x1 {
+            return;
+        }
         for y in r.y0..r.y1 {
             let row = y as usize * self.w;
-            for px in &mut self.px[row + r.x0 as usize..row + r.x1.max(r.x0) as usize] {
+            for px in &mut self.px[row + r.x0 as usize..row + r.x1 as usize] {
                 *px = mix(*px, color, alpha);
             }
         }
@@ -491,6 +499,16 @@ mod tests {
         assert_eq!(lit(&c).len(), 9);
         c.clear_clip();
         c.hline(0, 10, 0, WHITE);
+        assert_eq!(lit(&c).len(), 19);
+        // what is nowhere in the picture changes nothing, however far off to
+        // the right and on the last row too: the Y axis of a view whose
+        // origin is a billion pixels away
+        c.vline(1_000_000_000, 0, 8, WHITE);
+        c.vline(-1_000_000_000, 0, 8, WHITE);
+        c.hline(0, 10, 1_000_000_000, WHITE);
+        c.fill_rect(Rect::new(500, 7, 3, 1), WHITE);
+        c.tint_rect(Rect::new(500, 7, 3, 1), WHITE, 0.5);
+        c.tint_rect(Rect::new(1_000_000_000, 0, 1, 8), WHITE, 0.5);
         assert_eq!(lit(&c).len(), 19);
     }
 

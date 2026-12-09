@@ -71,7 +71,7 @@ use crate::coords::{number, parse_point};
 use crate::corner::{self, Cut};
 use crate::dimension::{self, Measure};
 use crate::dimstyle::Style;
-use crate::drawing::{Curve, Drawing, Entity, Filing, Tie, Vertex};
+use crate::drawing::{Curve, Drawing, Entity, Filing, Tie, Vertex, dxf, file};
 use crate::join;
 use crate::hatch::{self, Fill};
 use crate::geom::{
@@ -183,6 +183,10 @@ enum Cmd {
     Zoom,
     Pan,
     Snapshot,
+    /// Writes the drawing to a file of minicad's own format.
+    Save,
+    /// Reads a drawing from such a file, in place of the one there is.
+    Open,
     Help,
     Quit,
 }
@@ -284,6 +288,8 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("p", Cmd::Pan),
     ("snapshot", Cmd::Snapshot),
     ("shot", Cmd::Snapshot),
+    ("save", Cmd::Save),
+    ("open", Cmd::Open),
     ("help", Cmd::Help),
     ("?", Cmd::Help),
     ("quit", Cmd::Quit),
@@ -486,6 +492,10 @@ enum Active {
     ZoomWindow { first: Option<Point> },
     Pan,
     Snapshot,
+    /// `save`: the name of the file.
+    Save,
+    /// `open`: the name of the file.
+    Open,
 }
 
 /// How the next side of a polyline is drawn.
@@ -588,6 +598,11 @@ pub struct Commands {
     /// while such a line is handled: a mistake further along it puts all
     /// of this back, so that a refused line changes nothing.
     kept: Option<Kept>,
+    /// The word just handled opened a drawing.
+    opened: bool,
+    /// The centre and the scale `open` gave the view, until it is asked
+    /// for (`take_fitted`).
+    fitted: Option<(Point, f64)>,
     pub log: Vec<LogLine>,
     effects: Vec<Effect>,
 }
@@ -613,6 +628,81 @@ enum Back {
     Layer(layers::Ask),
     Style(dimstyles::Ask),
     Props(props::Ask),
+}
+
+/// The kind of file a name typed for `save` asks for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    /// minicad's own, which holds the whole drawing and is what `open` reads.
+    Own,
+    /// A DXF, for other programs.
+    Dxf,
+}
+
+/// The file a name typed for `save` or `open` means, and of what kind it
+/// is: the name itself if it ends in `.mcad`, or for `save` in `.dxf`,
+/// else the name with `.mcad` after it. A name that says the file is of a
+/// kind it would not be is refused.
+fn drawing_path(word: &str, saving: bool) -> Result<(String, Kind), String> {
+    let lower = word.to_ascii_lowercase();
+    let ext = file::EXTENSION;
+    if lower.ends_with(ext) {
+        Ok((word.to_string(), Kind::Own))
+    } else if lower.ends_with(dxf::EXTENSION) && saving {
+        Ok((word.to_string(), Kind::Dxf))
+    } else if lower.ends_with(dxf::EXTENSION) {
+        Err(format!("\"{word}\" is a DXF file by its name, and open reads minicad's own format, {ext}: DXF is written, by save, but not read yet."))
+    } else if lower.ends_with(".png") && saving {
+        Err(format!("\"{word}\" would not be a picture: save writes the drawing itself, as {ext} or as .dxf. For a picture of the window, type snapshot."))
+    } else if lower.ends_with(".png") {
+        Err(format!("\"{word}\" is a picture by its name: open reads a drawing saved by save, as {ext}."))
+    } else {
+        Ok((format!("{word}{ext}"), Kind::Own))
+    }
+}
+
+/// `2 texts`, `1 hatch`: so many objects of a kind, as `select::kind`
+/// names it.
+fn of_kind(kind: &str, many: usize) -> String {
+    match (many, kind) {
+        (1, _) => format!("1 {kind}"),
+        (_, "hatch") => format!("{many} hatches"),
+        _ => format!("{many} {kind}s"),
+    }
+}
+
+/// What a DXF that was just saved has not got of the drawing, as a line
+/// of the history; nothing if it has all of it.
+fn dxf_losses(report: &dxf::Report) -> Option<String> {
+    let mut parts = Vec::new();
+    if !report.left_out.is_empty() {
+        let kinds: Vec<String> = report.left_out.iter().map(|&(kind, many)| of_kind(kind, many)).collect();
+        let list = match kinds.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => kinds.concat(),
+        };
+        parts.push(format!("{list} (dimensions, hatches and leaders are not written yet)"));
+    }
+    if report.weights {
+        parts.push("lineweights".to_string());
+    }
+    if report.scales > 0 {
+        let whose = if report.scales == 1 { "has of its own" } else { "have of their own" };
+        parts.push(format!("the line type scale {} {whose}", objects(report.scales)));
+    }
+    let mut said = Vec::new();
+    if !parts.is_empty() {
+        said.push(format!("Not in the DXF: {}.", parts.join("; ")));
+    }
+    if report.notes > 0 {
+        let notes = if report.notes == 1 { "1 text of several lines is" } else { &format!("{} texts of several lines are", report.notes) };
+        said.push(format!("{notes} written as a text for each line."));
+    }
+    if report.nearest > 0 {
+        let colours = if report.nearest == 1 { "1 colour is" } else { &format!("{} colours are", report.nearest) };
+        said.push(format!("{colours} written as the nearest of the 255 a DXF of this kind has."));
+    }
+    Some(said.join(" ")).filter(|text| !text.is_empty())
 }
 
 /// Splits a typed line into words, first closing up spaces inside a point so
@@ -721,6 +811,10 @@ const GIVEN_ALREADY: &str = "That point has been given already; pick a different
 const NOT_A_POINT: &str = "is not a point. Type 10,20 or @5,0 or @50<30, or click.";
 const IN_A_LINE: &str = "Those three points are in a line";
 
+/// How much of the width or the height of the drawing area is left clear
+/// on each side of a drawing that is fitted into it.
+pub const FIT_MARGIN: f64 = 0.05;
+
 /// `1 object`, `5 objects`.
 fn objects(n: usize) -> String {
     if n == 1 { "1 object".to_string() } else { format!("{n} objects") }
@@ -756,6 +850,8 @@ impl Commands {
             hatch_fill: Fill::Lines { angle: hatch::ANGLE, spacing: hatch::SPACING },
             hatch_lines: (hatch::ANGLE, hatch::SPACING),
             hatch_gaps: Vec::new(),
+            opened: false,
+            fitted: None,
             hatch_mapped: std::cell::RefCell::new(None),
             kept: None,
             log: Vec::new(),
@@ -937,6 +1033,8 @@ impl Commands {
             Active::ZoomWindow { first: Some(_) } => "zoom window - other corner:",
             Active::Pan => "pan - move the drawing by dx,dy:",
             Active::Snapshot => "snapshot - png file name:",
+            Active::Save => "save - name of the drawing file (.mcad, or .dxf for other programs):",
+            Active::Open => "open - name of the drawing file (.mcad):",
         }
     }
 
@@ -982,7 +1080,9 @@ impl Commands {
             | Active::LwDisplay
             | Active::Zoom
             | Active::Pan
-            | Active::Snapshot => None,
+            | Active::Snapshot
+            | Active::Save
+            | Active::Open => None,
         }
     }
 
@@ -2275,7 +2375,12 @@ impl Commands {
             self.line_start = i == 0;
             let taken = self.word(word, drawing, view);
             // Whatever the word did to the drawing, the dimensions follow.
-            self.attach(drawing);
+            // A drawing just opened is left as its file has it: what was
+            // waiting to be brought up to date when it was saved waits for
+            // the next word, as it did then.
+            if !std::mem::take(&mut self.opened) {
+                self.attach(drawing);
+            }
             // A word left over when `layer`, `properties` or `ltscale` has
             // had all it takes, and that is not another command, is a
             // mistake in the line as much as a wrong word in the middle.
@@ -2379,6 +2484,8 @@ impl Commands {
                 | Active::Zoom
                 | Active::Pan
                 | Active::Snapshot
+                | Active::Save
+                | Active::Open
                 | Active::Osnap { .. }
                 | Active::GridSnap
                 | Active::Ortho
@@ -2674,6 +2781,8 @@ impl Commands {
             | Cmd::DimStyle
             | Cmd::Properties
             | Cmd::Snapshot
+            | Cmd::Save
+            | Cmd::Open
             | Cmd::Help
             | Cmd::Quit
             | Cmd::Delete
@@ -2766,11 +2875,13 @@ impl Commands {
             Cmd::Zoom => Active::Zoom,
             Cmd::Pan => Active::Pan,
             Cmd::Snapshot => Active::Snapshot,
+            Cmd::Save => Active::Save,
+            Cmd::Open => Active::Open,
             Cmd::Help => {
                 // Each line fits the default window, and all of them the panel.
                 self.info("line (l) polyline rectangle circle arc text mtext hatch leader dim dra ddi dan See: list zoom pan shot");
-                self.info("Edit: textedit move (m) copy (co) rotate (ro) scale (sc) stretch delete trim extend offset (o) fillet");
-                self.info("chamfer break join explode array layer dimstyle properties match ltscale lwt osnap snap ortho polar quit");
+                self.info("textedit move (m) copy (co) rotate (ro) scale stretch delete trim extend offset (o) fillet chamfer break");
+                self.info("join explode array layer dimstyle properties match ltscale lwt osnap snap ortho polar save open quit");
                 self.info("Points: 10,20   @5,0 from the last point   @50<30 length<angle   50 the way the mouse points   or click");
                 self.info("Before a point or click, end mid cen int per tan nea takes that exact point of an object; none, no snap.");
                 self.info("select (sel), click, drag right: inside, left: touched; Shift drops. Enter/right-click ends, Esc cancels");
@@ -3076,6 +3187,8 @@ impl Commands {
                 self.active = Active::Idle;
                 return true;
             }
+            Active::Save => return self.save_as(word, drawing),
+            Active::Open => return self.open_from(word, drawing, view),
             _ => {}
         }
         // A snap for the next point, where a point of the drawing is wanted.
@@ -3608,7 +3721,9 @@ impl Commands {
             | Active::LwDisplay
             | Active::Zoom
             | Active::Pan
-            | Active::Snapshot => false,
+            | Active::Snapshot
+            | Active::Save
+            | Active::Open => false,
         };
         if made {
             self.last_point = p;
@@ -3673,7 +3788,7 @@ impl Commands {
         self.active = Active::Idle;
         match word.to_ascii_lowercase().as_str() {
             "e" | "extents" => match drawing.bounds() {
-                Some(b) => view.fit(b, 0.05),
+                Some(b) => view.fit(b, FIT_MARGIN),
                 None => self.info("Nothing is drawn yet."),
             },
             "w" | "window" => self.active = Active::ZoomWindow { first: None },
@@ -3819,6 +3934,96 @@ impl Commands {
     /// the lineweight says, or thin while lineweights are not shown.
     pub fn drawn_width(&self, weight: Lineweight) -> f64 {
         if self.lineweights { weight.pixels() } else { lineweight::THIN }
+    }
+
+    /// A word given where the name of a file is asked for that is typed by
+    /// itself and names a command: the command takes over, so that after
+    /// a name was refused `open plate` typed again is `open` and a name,
+    /// not a file called `open`. On the line of `save` or `open` the word
+    /// is the name, whatever else it could be, as the name of a layer is.
+    fn command_for_name(&mut self, word: &str, drawing: &mut Drawing) -> bool {
+        match lookup(word).filter(|_| self.line_start) {
+            Some(cmd) => {
+                self.start(cmd, drawing);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The name typed for `save`: the drawing as it stands at this word is
+    /// written to the file of that name, there and then.
+    fn save_as(&mut self, word: &str, drawing: &mut Drawing) -> bool {
+        if self.command_for_name(word, drawing) {
+            return true;
+        }
+        let (path, kind) = match drawing_path(word, true) {
+            Ok(found) => found,
+            Err(why) => return self.refuse(why),
+        };
+        let all = drawing.entities.len();
+        let saved = match kind {
+            Kind::Own => file::save(drawing, &path).map(|replaced| (replaced, None)),
+            Kind::Dxf => dxf::save(drawing, &path).map(|(replaced, report)| (replaced, Some(report))),
+        };
+        match saved {
+            Ok((replaced, report)) => {
+                let over = if replaced { ", in place of the file that was there" } else { "" };
+                match &report {
+                    None => self.info(format!("Saved {path} ({}){over}", objects(all))),
+                    Some(report) if report.written == all => self.info(format!("Saved {path} as DXF ({}){over}", objects(all))),
+                    Some(report) => self.info(format!("Saved {path} as DXF ({} of {}){over}", report.written, objects(all))),
+                }
+                if let Some(losses) = report.as_ref().and_then(dxf_losses) {
+                    self.info(losses);
+                }
+                self.active = Active::Idle;
+                true
+            }
+            Err(e) => self.refuse(format!("Cannot save {path}: {e}. Nothing is saved, and a file of that name is as it was.")),
+        }
+    }
+
+    /// The name typed for `open`: the drawing in the file of that name
+    /// takes the place of the one there is, seen whole. A file that
+    /// cannot be read, or is not a drawing from its first line to its
+    /// last, is refused and changes nothing.
+    fn open_from(&mut self, word: &str, drawing: &mut Drawing, view: &mut View) -> bool {
+        if self.command_for_name(word, drawing) {
+            return true;
+        }
+        let path = match drawing_path(word, false) {
+            Ok((path, _)) => path,
+            Err(why) => return self.refuse(why),
+        };
+        let opened = match file::open(&path) {
+            Ok(opened) => opened,
+            Err(why) => return self.refuse(format!("Cannot open {path}: {why} Nothing changed.")),
+        };
+        let had = drawing.entities.len();
+        *drawing = opened;
+        // What was selected, and the point `@` is measured from, were the
+        // other drawing's.
+        self.selection.clear();
+        self.last_point = Point::ORIGIN;
+        self.hatch_gaps.clear();
+        self.active = Active::Idle;
+        if let Some(bounds) = drawing.bounds() {
+            view.fit(bounds, FIT_MARGIN);
+        }
+        self.fitted = Some((view.center, view.scale));
+        self.opened = true;
+        let over = if had > 0 { format!(", in place of the {} that {} drawn", objects(had), if had == 1 { "was" } else { "were" }) } else { String::new() };
+        self.info(format!("Opened {path} ({}){over}", objects(drawing.entities.len())));
+        true
+    }
+
+    /// The view an `open` in the typed line just handled fitted to its
+    /// drawing, for whoever lays the window out: if the panels beside the
+    /// drawing area come or go with the new drawing, the fit is for an
+    /// area of the wrong width.
+    pub fn take_fitted(&mut self) -> Option<(Point, f64)> {
+        self.fitted.take()
     }
 
     fn lwdisplay_status(&mut self) {
@@ -4336,6 +4541,294 @@ mod tests {
         assert_eq!(b.lines().len(), 1);
     }
 
+    /// An empty folder under `target/` for the files of one test.
+    fn folder(name: &str) -> String {
+        let dir = format!("{}/target/tmp/unit-{name}", env!("CARGO_MANIFEST_DIR"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn files_in(dir: &str) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    const SAVE_ASKS: &str = "save - name of the drawing file (.mcad, or .dxf for other programs):";
+    const OPEN_ASKS: &str = "open - name of the drawing file (.mcad):";
+
+    #[test]
+    fn save_writes_the_drawing_as_it_stands_when_it_is_named() {
+        let dir = folder("save");
+        let read = |name: &str| std::fs::read_to_string(format!("{dir}/{name}")).unwrap();
+        let mut b = Bench::new();
+        b.run(&["line 0,0 100,0"]);
+        let one_line = b.d.file_text();
+        // the name gets .mcad after it unless it has it, in either case
+        assert_eq!(b.run(&[&format!("save {dir}/plate")]), []);
+        assert_eq!(b.run(&["save", &format!("{dir}/Plate.MCAD")]), []);
+        assert_eq!(b.run(&[&format!("save {dir}/plate.v2")]), []);
+        assert_eq!(files_in(&dir), ["Plate.MCAD", "plate.mcad", "plate.v2.mcad"]);
+        assert_eq!((read("plate.mcad"), read("Plate.MCAD"), read("plate.v2.mcad")), (one_line.clone(), one_line.clone(), one_line.clone()));
+        assert_eq!(infos(&b), [format!("Saved {dir}/plate.mcad (1 object)"), format!("Saved {dir}/Plate.MCAD (1 object)"), format!("Saved {dir}/plate.v2.mcad (1 object)")]);
+        // what the line drew before the word is in the file, and what it draws after is not
+        assert_eq!(b.run(&[&format!("circle 5,5 2 save {dir}/a line 0,10 100,10 quit")]), [Effect::Quit]);
+        assert!(read("a.mcad").contains("circle 5,5 2") && !read("a.mcad").contains("line 0,10 100,10"), "{}", read("a.mcad"));
+        assert!(read("a.mcad").ends_with("\nend 2\n"));
+        assert_eq!(b.d.entities.len(), 3);
+        // under the same name again: the file is replaced, and that is said
+        b.run(&[&format!("save {dir}/a")]);
+        assert_eq!(infos(&b).last(), Some(&format!("Saved {dir}/a.mcad (3 objects), in place of the file that was there").as_str()));
+        assert_eq!(read("a.mcad"), b.d.file_text());
+        // it ends the command it is typed in, and leaves the drawing and the selection alone
+        b.run(&["select all", "line 0,20 50,20"]);
+        let before = b.d.file_text();
+        b.run(&[&format!("save {dir}/b")]);
+        assert!(b.c.idle());
+        assert_eq!((b.d.file_text(), read("b.mcad"), b.c.selection().len()), (before.clone(), before, 3));
+        // Enter does not save again, and Enter where the name is asked for gives it up
+        b.run(&["", "save"]);
+        assert_eq!(b.c.prompt(), SAVE_ASKS);
+        b.click(3.0, 3.0); // a click is not a name
+        assert_eq!(b.c.prompt(), SAVE_ASKS);
+        b.run(&[""]);
+        assert!(b.c.idle());
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+        assert_eq!(files_in(&dir), ["Plate.MCAD", "a.mcad", "b.mcad", "plate.mcad", "plate.v2.mcad"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A name that ends in `.dxf` is saved as a DXF: the shapes, with what
+    /// was left out said after it. The drawing is as it was, and `open`
+    /// does not take the file.
+    #[test]
+    fn save_under_a_name_ending_in_dxf_writes_a_dxf_and_says_what_is_not_in_it() {
+        let dir = folder("save-dxf");
+        let read = |name: &str| std::fs::read_to_string(format!("{dir}/{name}")).unwrap();
+        let mut b = Bench::new();
+        // nothing but shapes on layer 0: all of it is in the file, and one line says so
+        b.run(&["line 0,0 100,0", "circle 50,20 10", &format!("save {dir}/plate.dxf")]);
+        assert!(b.c.idle());
+        assert_eq!(infos(&b).last().unwrap(), &format!("Saved {dir}/plate.dxf as DXF (2 objects)"));
+        assert_eq!(read("plate.dxf"), b.d.dxf_text().0);
+        assert!(read("plate.dxf").starts_with("0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n") && read("plate.dxf").ends_with("0\nENDSEC\n0\nEOF\n"));
+        // the name is taken as it is typed, whatever the case of its ending, on the line or asked for
+        b.run(&["save", &format!("{dir}/Plate.DXF")]);
+        assert_eq!(infos(&b).last().unwrap(), &format!("Saved {dir}/Plate.DXF as DXF (2 objects)"));
+        // what a DXF from here has not got, or has otherwise, is said in a line after: objects
+        // of other kinds, lineweights, a line type scale of an object's own, a note that is a
+        // text for each of its lines there, and a colour that is not one of 255
+        b.run(&["text 0,40 4 0 PLATE", "mtext 0,60 4 0", "A", "B", "", "dim 0,0 100,0 @0,-10", "layer new Edge #40a0ff 0.5", "select 50,0", "", "properties scale 2", "select none"]);
+        let before = (b.d.entities.clone(), b.c.selection().len());
+        b.run(&[&format!("save {dir}/plate.dxf line 0,5 100,5")]);
+        let said = infos(&b);
+        assert_eq!(
+            said[said.len() - 2..],
+            [
+                format!("Saved {dir}/plate.dxf as DXF (4 of 5 objects), in place of the file that was there"),
+                "Not in the DXF: 1 dimension (dimensions, hatches and leaders are not written yet); lineweights; the line type scale 1 object has of its own. 1 text of several lines is written as a text for each line. 1 colour is written as the nearest of the 255 a DXF of this kind has.".to_string(),
+            ]
+        );
+        // it was written at its word, before the line after it on the typed line was drawn,
+        // and it changed nothing
+        assert_eq!(b.d.entities.len(), 6);
+        assert!(!read("plate.dxf").contains("\n5.0\n"));
+        assert!(read("plate.dxf").contains("0\nTEXT\n8\n0\n10\n0.0\n20\n40.0\n30\n0.0\n40\n4.0\n1\nPLATE\n50\n0.0\n"));
+        assert!(read("plate.dxf").contains("0\nTEXT\n8\n0\n10\n0.0\n20\n53.6\n30\n0.0\n40\n4.0\n1\nB\n50\n0.0\n"));
+        b.run(&["undo"]);
+        assert_eq!((b.d.entities.clone(), b.c.selection().len()), before);
+        // a colour alone is a line of its own
+        let mut c = Bench::new();
+        c.run(&["layer new Edge #40a0ff", "line 0,0 100,0", &format!("save {dir}/edge.dxf")]);
+        let said = infos(&c);
+        assert_eq!(
+            said[said.len() - 2..],
+            [format!("Saved {dir}/edge.dxf as DXF (1 object)"), "1 colour is written as the nearest of the 255 a DXF of this kind has.".to_string()]
+        );
+        // a DXF that cannot be written is refused as any save is, and nothing is left behind
+        assert_eq!(b.run(&[&format!("save {dir}/none/plate.dxf quit")]), []);
+        assert_eq!(b.errors(), [format!("Cannot save {dir}/none/plate.dxf: No such file or directory (os error 2). Nothing is saved, and a file of that name is as it was.")]);
+        b.run(&[""]);
+        // and open does not take one
+        b.run(&[&format!("open {dir}/plate.dxf"), ""]);
+        assert_eq!(b.errors().len(), 2);
+        assert_eq!(b.d.entities.len(), 5);
+        assert_eq!(files_in(&dir), ["Plate.DXF", "edge.dxf", "plate.dxf"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_save_that_is_refused_writes_nothing_and_the_rest_of_its_line_is_dropped() {
+        let dir = folder("save-refused");
+        let mut b = Bench::new();
+        b.run(&["line 0,0 100,0", &format!("save {dir}/kept"), "line 0,5 100,5"]);
+        let kept = std::fs::read_to_string(format!("{dir}/kept.mcad")).unwrap();
+        // a name that says another kind of file: refused, still asking, and nothing quits
+        assert_eq!(b.run(&[&format!("save {dir}/plate.png quit")]), []);
+        assert_eq!(b.c.prompt(), SAVE_ASKS);
+        // typed again in full it is the command and a name, not a file called "save"
+        assert_eq!(b.run(&[&format!("save {dir}/Plate.PNG")]), []);
+        // a folder that is not there, and a name a folder has
+        std::fs::create_dir(format!("{dir}/taken.mcad")).unwrap();
+        assert_eq!(b.run(&[&format!("{dir}/none/plate quit")]), []);
+        assert_eq!(b.run(&[&format!("{dir}/taken quit")]), []);
+        assert_eq!(b.c.prompt(), SAVE_ASKS);
+        let errors = b.errors();
+        assert_eq!(
+            errors[..3],
+            [
+                format!("\"{dir}/plate.png\" would not be a picture: save writes the drawing itself, as .mcad or as .dxf. For a picture of the window, type snapshot."),
+                format!("\"{dir}/Plate.PNG\" would not be a picture: save writes the drawing itself, as .mcad or as .dxf. For a picture of the window, type snapshot."),
+                format!("Cannot save {dir}/none/plate.mcad: No such file or directory (os error 2). Nothing is saved, and a file of that name is as it was."),
+            ]
+        );
+        assert!(errors[3].starts_with(&format!("Cannot save {dir}/taken.mcad: ")) && errors[3].ends_with(". Nothing is saved, and a file of that name is as it was."), "{}", errors[3]);
+        assert_eq!(errors.len(), 4);
+        // nothing is left behind, the folder is a folder, and the file saved before is as it was
+        assert_eq!(files_in(&dir), ["kept.mcad", "taken.mcad"]);
+        assert_eq!(std::fs::read_to_string(format!("{dir}/kept.mcad")).unwrap(), kept);
+        // a name it can be saved under is still taken
+        assert_eq!(b.run(&[&format!("{dir}/plate")]), []);
+        assert_eq!(std::fs::read_to_string(format!("{dir}/plate.mcad")).unwrap(), b.d.file_text());
+        // a word that is a command, typed by itself where the name is asked for, is the command
+        b.run(&["save", "list"]);
+        assert_eq!(b.c.prompt(), "list - click an object (or type last, or a point on one):");
+        assert_eq!(files_in(&dir), ["kept.mcad", "plate.mcad", "taken.mcad"]);
+        assert_eq!(b.errors().len(), 4);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_puts_the_drawing_of_a_file_in_the_place_of_the_one_there_is() {
+        let dir = folder("open");
+        let mut a = Bench::new();
+        a.run(&["layer new DIMS green 0.18", "rectangle 0,0 100,60", "circle 30,30 10", "layer set DIMS", "dim 0,0 100,0 50,-12", "dra 37,37 60,50", "layer set 0"]);
+        a.run(&[&format!("save {dir}/plate")]);
+        assert!(a.errors().is_empty(), "{:?}", a.errors());
+        let saved = std::fs::read_to_string(format!("{dir}/plate.mcad")).unwrap();
+        assert_eq!(saved, a.d.file_text());
+
+        // another drawing, with two of its three lines selected and a command running
+        let mut b = Bench::new();
+        b.run(&["line 500,500 510,500", "line 500,510 510,510", "select all", "line 700,700 705,705"]);
+        assert_eq!(b.run(&[&format!("open {dir}/plate")]), []);
+        assert_eq!(b.d.file_text(), saved);
+        assert!(b.c.idle() && b.c.selection().is_empty());
+        assert!(b.errors().is_empty(), "{:?}", b.errors());
+        assert_eq!(infos(&b).last(), Some(&format!("Opened {dir}/plate.mcad (4 objects), in place of the 3 objects that were drawn").as_str()));
+        // it is seen whole: every corner of what is drawn is in the drawing area, clear of its edges
+        let bounds = b.d.bounds().unwrap();
+        for corner in [bounds.min, bounds.max] {
+            let (x, y) = b.v.to_screen(corner);
+            assert!(x > 0.04 * b.v.w && x < 0.96 * b.v.w && y > 0.04 * b.v.h && y < 0.96 * b.v.h, "{x},{y}");
+        }
+        let mut whole = b.v;
+        whole.fit(bounds, FIT_MARGIN);
+        assert_eq!((b.v.center, b.v.scale), (whole.center, whole.scale));
+        assert_eq!(b.c.take_fitted(), Some((whole.center, whole.scale)));
+        // `@` is measured from the origin again, not from the last point of the other drawing
+        b.run(&["line @10,0 @0,5", ""]);
+        assert_eq!(b.lines(), [(10.0, 0.0, 10.0, 5.0)]);
+        b.run(&["select last", "delete"]);
+
+        // it is the drawing that was saved in what it does next, too: the plate moved takes
+        // its dimension along, the hole scaled is read by its radius, in both alike
+        for bench in [&mut a, &mut b] {
+            bench.run(&["select 0,30", "move 0,0 @0,10", "select none", "select 30,50", "scale 30,40 2", "select none"]);
+            assert!(bench.errors().is_empty(), "{:?}", bench.errors());
+        }
+        assert!(a.d.file_text().contains("  dimension level 0,10 100,10 50,-2 ") && a.d.file_text().contains("  radial radius 30,20 20 "), "{}", a.d.file_text());
+        // (the line drawn and deleted in between has used up numbers in the one)
+        let but_numbers = |d: &Drawing| d.file_text().lines().filter(|line| !line.starts_with("next object ") && !line.starts_with("followed ")).collect::<Vec<_>>().join("\n");
+        assert_eq!(but_numbers(&b.d), but_numbers(&a.d));
+
+        // opened again, the same file is the same drawing; saved from that, the same file
+        let mut c = Bench::new();
+        c.run(&[&format!("open {dir}/plate"), &format!("save {dir}/again"), &format!("open {dir}/again")]);
+        assert_eq!(std::fs::read_to_string(format!("{dir}/again.mcad")).unwrap(), saved);
+        assert_eq!(c.d.file_text(), saved);
+        assert_eq!(infos(&c)[0], format!("Opened {dir}/plate.mcad (4 objects)"));
+        assert_eq!(infos(&c)[2], format!("Opened {dir}/again.mcad (4 objects), in place of the 4 objects that were drawn"));
+        // the rest of the line is about the drawing that was opened, and a save before
+        // an open on one line is on the disk before it is read
+        let mut c = Bench::new();
+        c.run(&["line 1,1 2,2", &format!("save {dir}/one open {dir}/plate circle 0,0 1 save {dir}/more open {dir}/one")]);
+        assert!(c.errors().is_empty(), "{:?}", c.errors());
+        assert!(std::fs::read_to_string(format!("{dir}/more.mcad")).unwrap().ends_with("  circle 0,0 1\nend 5\n"));
+        assert!(c.d.file_text().ends_with("object 0 layer 0\n  line 1,1 2,2\nend 1\n"));
+        assert_eq!(infos(&c).last(), Some(&format!("Opened {dir}/one.mcad (1 object), in place of the 5 objects that were drawn").as_str()));
+        // Enter does not open again, and Enter where the name is asked for gives it up
+        c.run(&["", "open"]);
+        assert_eq!(c.c.prompt(), OPEN_ASKS);
+        c.click(3.0, 3.0);
+        assert_eq!(c.c.prompt(), OPEN_ASKS);
+        c.run(&[""]);
+        assert!(c.c.idle() && c.d.entities.len() == 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_opened_is_refused_and_the_drawing_is_as_it_was() {
+        let dir = folder("open-refused");
+        let mut a = Bench::new();
+        a.run(&["rectangle 0,0 100,60", "circle 30,30 10", "dim 0,0 100,0 50,-12", &format!("save {dir}/plate")]);
+        let good = std::fs::read_to_string(format!("{dir}/plate.mcad")).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(format!("{dir}/{name}.mcad"), text).unwrap();
+        // cut short in the middle of the circle, cut at the end of a line, with a line that
+        // is no line of a drawing, with a radius of nothing, a script, a picture, and a folder
+        write("cut", &good[..good.find("circle 30,30").unwrap() + 10]);
+        write("short", &good[..good.find("object 2 ").unwrap()]);
+        write("word", &good.replace("  circle 30,30 10\n", "  circel 30,30 10\n"));
+        write("flat", &good.replace("  circle 30,30 10\n", "  circle 30,30 0\n"));
+        write("script", "rectangle 0,0 100,60\ncircle 30,30 10\n");
+        std::fs::write(format!("{dir}/picture.mcad"), b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\xff\xfe").unwrap();
+        std::fs::create_dir(format!("{dir}/folder.mcad")).unwrap();
+
+        // a drawing of its own on the screen, part of it selected, the view moved
+        let mut b = Bench::new();
+        b.run(&["line 500,500 510,500", "line 500,510 510,510", "select last", "zoom 3", "pan 7,-3"]);
+        let before = (b.d.file_text(), b.c.selection().to_vec(), b.v.center, b.v.scale);
+        let kinds = "the kinds are line, circle, arc, polyline, dimension, radial, angular, text, hatch, leader.";
+        let cut_short = "the file stops here, before its last line, \"end\" and the number of its objects: it was cut short.";
+        for (name, why) in [
+            ("none", "No such file or directory (os error 2).".to_string()),
+            ("cut", "line 13: \"30,\" is where the centre should be, and is not a point: two numbers with a comma between them.".to_string()),
+            ("short", format!("line 13: {cut_short}")),
+            ("word", format!("line 13: \"circel\" is no kind of object: {kinds}")),
+            ("flat", "line 13: a radius of 0 is none: it has to be more than 0.".to_string()),
+            ("script", "line 1: the file does not begin with \"minicad drawing 1\": it is not a minicad drawing.".to_string()),
+            ("picture", "it is not text: a drawing file is text from its first line to its last.".to_string()),
+        ] {
+            // the words after the name are not carried out, the quit among them
+            let said = b.errors().len();
+            assert_eq!(b.run(&[&format!("open {dir}/{name} line 0,0 9,9 quit")]), [], "{name}");
+            assert_eq!(b.errors()[said..], [format!("Cannot open {dir}/{name}.mcad: {why} Nothing changed.")], "{name}");
+            assert_eq!((b.d.file_text(), b.c.selection().to_vec(), b.v.center, b.v.scale), before, "{name}");
+            assert_eq!(b.c.prompt(), OPEN_ASKS, "{name}");
+            assert_eq!(b.c.take_fitted(), None);
+        }
+        let said = b.errors().len();
+        b.run(&[&format!("{dir}/folder"), &format!("{dir}/plate.dxf"), &format!("{dir}/plate.PNG")]);
+        let errors = b.errors();
+        assert!(errors[said].starts_with(&format!("Cannot open {dir}/folder.mcad: ")) && errors[said].ends_with(" Nothing changed."), "{}", errors[said]);
+        assert_eq!(
+            errors[said + 1..],
+            [
+                format!("\"{dir}/plate.dxf\" is a DXF file by its name, and open reads minicad's own format, .mcad: DXF is written, by save, but not read yet."),
+                format!("\"{dir}/plate.PNG\" is a picture by its name: open reads a drawing saved by save, as .mcad."),
+            ]
+        );
+        assert_eq!((b.d.file_text(), b.c.selection().to_vec(), b.v.center, b.v.scale), before);
+        // and the one that is whole is opened by the next answer
+        b.run(&[&format!("{dir}/plate")]);
+        assert_eq!(b.d.file_text(), good);
+        assert!(b.c.idle());
+        // a broken file leaves the files it was given as they were
+        assert_eq!(std::fs::read_to_string(format!("{dir}/plate.mcad")).unwrap(), good);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn help_lists_the_commands() {
         let mut b = Bench::new();
@@ -4343,7 +4836,7 @@ mod tests {
         assert!(b.c.log.iter().any(|l| l.kind == LogKind::Info && l.text.contains("line (l)")));
         for name in [
             "line", "polyline", "rectangle", "circle", "arc", "text", "mtext", "textedit", "hatch", "leader", "dim", "list", "select", "move", "copy", "stretch", "delete", "trim", "extend", "offset", "fillet",
-            "chamfer", "break", "join", "explode", "array", "layer", "dimstyle", "properties", "match", "ltscale", "lwt", "osnap", "snap", "ortho", "polar", "zoom", "pan", "shot", "help", "quit",
+            "chamfer", "break", "join", "explode", "array", "layer", "dimstyle", "properties", "match", "ltscale", "lwt", "osnap", "snap", "ortho", "polar", "zoom", "pan", "shot", "save", "open", "help", "quit",
         ] {
             assert!(lookup(name).is_some());
             assert!(b.c.log.iter().any(|l| l.text.contains(name)), "help does not mention {name}");

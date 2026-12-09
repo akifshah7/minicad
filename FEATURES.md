@@ -33,7 +33,7 @@ The sections after the first are the plan, in the order intended.
 - [ ] Pan without a middle button (keys or a held key with drag)
 - [ ] Keep the drawn drawing between frames so large drawings stay smooth on large screens
 - [ ] Take the screen's pixel density into account
-- [ ] `help` with room for every command and its short name: it has six lines, and short names were left out of them to make room for the dimension commands, `text`, `hatch` and `leader`
+- [ ] `help` with room for every command and its short name: it has six lines, and short names were left out of them to make room for the dimension commands, `text`, `hatch` and `leader`, the heading `Edit:` for `save` and the short name of `scale` for `open`
 
 ## 2. More to draw
 
@@ -318,6 +318,40 @@ The sections after the first are the plan, in the order intended.
 
 ## 8. Files
 
-- [ ] Save and open DXF
-- [ ] Ask before quitting with unsaved changes
+- [x] `save NAME`: the drawing written to `NAME.mcad`, a text file in minicad's own format; the name on the line or asked for; `.mcad` is added unless the name ends in it; the command it is typed in ends, and the drawing and the selection are left as they are
+- [x] Everything the drawing holds is in the file as it stands: the objects in the order drawn with the number each keeps, its layer and what it has of its own; what each dimension is attached to, each hatch tied to and each leader's arrow on, with how each was when last brought up to date; layers, dimension styles, which of each is current, and the line type scale
+- [x] Every number is written as the shortest text that reads back as the same value to the last bit, a negative zero as `-0`; names and text between quotes, whatever is in them; the last line counts the objects, so a file that was cut short shows it
+- [x] The file is written at the word that names it: it holds the drawing as it stood then, not what the rest of the typed line drew, and `save a open a` on one line reads what was just written; a script saves the same file at any size of window when it only types
+- [x] Written whole or not at all: beside the file first, which takes the name once all of it is written, so a save that fails leaves the file that was there; a file that was there is replaced and the report says so
+- [x] Refused with the reason, changing nothing: a name ending in `.png`; a file that cannot be written (a folder that is not there, a name a folder has); the command goes on asking and the rest of the typed line is dropped, a `quit` with it
+- [x] `open NAME`: the drawing in `NAME.mcad` takes the place of the one in the window, named as for `save`; the selection is let go, `@` is measured from the origin, and the report says how many objects came and how many were there
+- [x] An opened drawing is the one that was saved: every object under its own number with every coordinate to the last bit, layers, styles, properties, and every dimension, hatch and leader tied as it was; saved again at once it is the same file byte for byte, and worked on it goes on as the saved one would have (a moved hole takes its leader and its hatch, a stretched plate its dimensions)
+- [x] It is shown whole, as `zoom extents` shows it, in the drawing area that the layer panel and the style panel it brings leave; drawn there as in the window it was saved from, to the pixel
+- [x] A file is read whole before anything is changed: one that is broken anywhere is refused with its name, the line and what is wrong there, and the drawing, the selection and the view stay as they were; the command goes on asking and the rest of the typed line is dropped
+- [x] Refused so: a file that is not there, is a folder or is not text; one that does not begin `minicad drawing 1` (a later format is named as that); one cut short anywhere, by its missing `end` line or its count of objects; a line the format has not got or in the wrong place, a word missing, wrong or left over, a number that is none (`inf`, `NaN`, `1e999`)
+- [x] Refused also, by the rules the commands apply: what no drawing holds, such as a layer of an object that the file has not got, two objects with one number, a radius or a text height of 0, a polyline of one corner, a text with a character the font has not got, a layer name that cannot be one, a lineweight not on the list
+- [x] Read the same with either kind of line end, a byte order mark, spaces at the ends of lines or more of them between words, and empty lines
+- [x] A word that names a command, typed by itself where `save` or `open` asks for a name, is that command (so `open plate` typed again after a refusal opens `plate`); on the line of `save` or `open` it is the name
+- [ ] A file named when the program is started (`minicad plate.mcad`)
+- [ ] `save` alone, under the name the drawing was last saved or opened as; that name shown in the window
+- [ ] A file name with spaces in it (the name is one word now)
+- [ ] A question before a file that is there is replaced by a drawing that was not saved to it or opened from it (it is replaced, and the report says a file was there)
+- [ ] The view kept with the drawing, and the drafting aids (`osnap`, `snap`, `ortho`, `polar`, `lwdisplay`)
+- [ ] A file checked for making sense beyond what the program needs to draw it: a dimension attached to an object the file has not got (it comes loose at the next word), a dimension whose settings are not its style's
+- [x] `save NAME.dxf`: the shapes and the text of the drawing and their layers written as a DXF for other programs, text of the Release 12 kind (`AC1009`); saved at its word, whole or not at all, as any `save`; the drawing is left as it is, and `open` does not take the file
+- [x] In the DXF: every line, circle, arc and polyline in the order drawn, a polyline with its closing and the bulge of each arc side, each on its layer, with a colour or a line type of its own if it has one; every coordinate in full, so that it reads back to the last bit
+- [x] In the DXF: every layer by its name as spelled, with its colour, its line type and whether it is off, frozen or locked; the three line types with the dashes they have here, and the line type scale of the drawing
+- [x] A colour that has a name is the colour of that name in the DXF; any other is the nearest of its 255
+- [x] In the DXF: every text at its point, with its height and its angle, justified left, about its middle or from its right end as here; a text of several lines as a text for each line, each where it is drawn; the degree, diameter and plus-or-minus signs as `%%d`, `%%c`, `%%p`, and a percent sign so that it is read as one
+- [x] The report says what is not in the file: `Saved plate.dxf as DXF (30 of 31 objects)`, then how many objects of which kinds were left out, that lineweights are not in it, how many objects have a line type scale of their own, how many texts of several lines are a text for each line there, and how many colours are only the nearest
+- [x] Every file is read back in the tests by a second, separate reading of the format and compared with the drawing; `docs/dxf.dxf` is a chart with one of everything, kept as the program writes it
+- [ ] The DXF opened in LibreCAD and in AutoCAD (never done: nothing on this machine opens a DXF, so the format is written as remembered and checked only against itself; `README.md` says what to look for in `docs/dxf.dxf`)
+- [ ] Layer names in the DXF settled by that trial: they are written as spelled, small letters and dots and all (`Holes.2`), where Release 12 itself took capitals, digits, `$`, `-` and `_` only, and LibreCAD is remembered to write capitals in a file of this kind; if a program refuses or changes them, capitals and the dot replaced, with the report saying which names changed
+- [ ] `%%%` for a percent sign tried in LibreCAD: it is written where two percent signs meet or one stands before `°`, `Ø` or `±`, it is AutoCAD's code, and whether LibreCAD reads it as one percent sign is not remembered; the chart has no such text in it yet
+- [ ] The other places the DXF is least sure of, settled by the same trial: no `BLOCKS` section and no table of text styles, lines ending in one character, line types drawn by their names (`DESIGN.md`, "DXF")
+- [ ] Dimensions in the DXF; then hatches and leaders
+- [ ] A text of several lines as one object in the DXF, and the width of a text kept (neither can be had in the Release 12 kind without giving up something else)
+- [ ] A later kind of DXF that holds lineweights, any colour and the line type scale of an object
+- [ ] `open NAME.dxf`: a DXF read back, minicad's own first and then other programs', where names of layers differ only by their capitals or are longer than a layer's here (it is refused now with the reason, so a drawing saved only as a DXF cannot be had back)
+- [ ] Ask before quitting with unsaved changes, and before `open` replaces a drawing with unsaved changes (it is replaced now, and the report says how many objects it had)
 - [ ] PDF output to scale
