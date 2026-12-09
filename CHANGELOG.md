@@ -3,7 +3,627 @@
 Newest first. Each entry names the commit that holds it. Work before the
 first entry is in the git history (`git log`).
 
-## 2026-12-09: arrays, and what turned up on the way (not committed yet)
+## 2026-12-09: the layers round wrapped up
+
+The round is the seven entries below this one: layers (`20b454b`), line
+types (`e9c714c`), properties (`b478885`), line type scale (`f94fd00`),
+lineweights (`0b649dd`), layer housekeeping (`6c8f0e8`) and match
+(`150b73e`). No code is changed here.
+
+### Checked
+
+- The whole suite, run again at the end: 535 unit tests and 46
+  real-window tests pass, and the build gives no warning. Nothing failed,
+  so nothing was fixed. Each of the 41 scripts in `examples/` is played
+  by a test (40 by the window tests, `picking.cmd` by a unit test), and
+  each of the 11 `tests/drive_*.sh` is run by a window test.
+- `FEATURES.md` against what the round built: all of it was ticked
+  already, so no box changed.
+
+### Changed
+
+- `match` stays as it is: it copies what the object has, so `bylayer` is
+  copied as `bylayer` and not as the look it comes to. That was a choice
+  of the entry below and is now decided.
+- The heading of the entry below named no commit; it is in `150b73e`.
+
+### Not done, now listed in `FEATURES.md`
+
+- `match` takes its objects one at a time: no window, no crossing box,
+  and not what is selected. This was listed already.
+- `match` from an object on a locked layer puts the object changed on
+  that layer, locked, where `properties layer` and `layer put` refuse a
+  locked layer. It is built, tested and said in the report, and is newly
+  listed as open, to be left so, refused, or done without the layer.
+
+## 2026-12-09: match properties (`150b73e`)
+
+### Added
+
+- `match` (`ma`; `matchprop` is read too): makes objects like another
+  one. The first object pointed at is the one to copy from, and each one
+  pointed at after it, by a click or by a typed point, is put on its
+  layer and given what it has of its own: colour, line type, lineweight
+  and line type scale. Enter ends, and `undo` puts the last one back.
+- `only` and one or more of `layer`, `color`, `type`, `lineweight` and
+  `scale` copies those alone (`match 16,56 only color type 100,-20`);
+  `all` copies everything again. `only` typed alone asks for the names
+  until Enter. Every `match` starts by copying everything.
+- What is copied is what the object has, so `bylayer` is copied as
+  `bylayer`; where the object changed is on another layer than the one
+  copied from, the report says what that comes to (`line type bylayer
+  (continuous on DIMS)`).
+- The object copied from can be on a locked layer. An object on a locked
+  layer cannot be changed: it is refused, and the command goes on asking.
+- Copied from an object on a locked layer, the layer goes with the rest,
+  and the object changed is on the locked layer and locked afterwards;
+  the report says so when the source is picked and when it happens.
+  `properties layer` and `layer put` still refuse a locked layer.
+- While `match` asks, the object copied from is marked, and so is the
+  object a click would change.
+- `examples/match.cmd`, run after `examples/layers.cmd` and
+  `examples/properties.cmd`, with the picture `docs/match.png`: the two
+  centre lines made like the red line of the hatching, a dimension line
+  given its colour and line type only, the locked outline refused (it
+  ends with exit status 1 on purpose), and a match from the locked bore
+  undone.
+
+### Changed
+
+- `help` names `match (ma)`. To make room, `break` is on its second line
+  and the second and third lines have one space between commands.
+- Nothing is changed in how a wrong word is treated by the commands that
+  draw and edit: `line 0,0 10,0 10,10 nowhere` says that `nowhere` is not
+  a point, asks for the next point again and keeps both sides. That is
+  now written down as decided, with a test of its own, and is no longer
+  listed as something to come.
+- The heading of the entry below named no commit; it is in `6c8f0e8`.
+
+### Inside
+
+- `src/commands/matching.rs`: `Matching`, `Which`, and `Commands`'
+  `match_word`, `match_click`, `match_enter`. `Cmd::MatchProp`,
+  `Active::Match`.
+- `Prop::named`, which `properties` and `match` both read names with.
+- `tests/drive_match.sh`.
+- 535 unit tests and 46 real-window tests, up from 526 and 44.
+
+## 2026-12-09: layer housekeeping, and refused lines that change nothing (`6c8f0e8`)
+
+### Fixed
+
+- **A refused `layer new` line no longer makes the layer.** `layer new OLD
+  red 2` made OLD, red and 0.25 mm, and then refused the 2. Now a line of
+  `layer`, `properties` or `ltscale` changes nothing unless every word of
+  it is taken: a wrong word anywhere along it, or a word left over at its
+  end that is not another command, and the layers, the current layer, the
+  layer and the properties of every object, the line type scale and the
+  selection are put back as they were before the line. The complaint ends
+  with `The line is refused as a whole: no layer OLD was made.` or
+  `... nothing was changed.` A line that had changed nothing before its
+  mistake is refused in the words it was.
+- This reaches further than `layer new`: `layer set B extra`, `layer
+  rename B Q extra`, `properties color red extra` and `ltscale 2 extra`
+  used to do their work and then complain of `extra`; `layer set A layer
+  off NOPE` used to change the current layer. None of them changes
+  anything now.
+- **Scripts that relied on the layer being made are affected.** After a
+  refused `layer new`, later lines that name the layer are refused too,
+  since there is no such layer. `examples/lineweight-refused.cmd` showed
+  the old behaviour and is changed: it makes no layer OLD, and its
+  refusals are on lines 12, 16, 17, 18, 19, 22, 29, 30 and 31.
+- Commands that draw or edit are as they were: `line 0,0 10,0 nowhere`
+  draws the line and then refuses `nowhere`.
+
+### Added
+
+- `layer delete NAME OTHER`: what is on NAME goes on OTHER, and NAME is
+  deleted. The objects are drawn as OTHER draws them, except for what
+  they have of their own. `layer delete NAME` alone still deletes an
+  empty layer and refuses one with objects, now saying what to type.
+  Refused: layer `0`, the current layer, the layer itself or a locked
+  layer as OTHER, a name that is no layer's, and a locked layer that has
+  objects.
+- `layer set` takes a point on an object in place of a name (`layer set
+  150,60`), and typed alone it takes a click on an object: the layer of
+  that object becomes the current one. The object under the mouse is
+  marked while it asks; it can be on a locked layer, and is not selected.
+- Three buttons at the foot of the layer panel: **Rename**, **Delete** and
+  **Set by object**. Each leaves `layer` asking which layer, and a click
+  anywhere in a row answers. For a layer with objects Delete asks where
+  they go, and a click on a second row says. The button is lit while its
+  question stands; a second click on it takes the question back.
+- While any option of `layer` asks for the name of a layer, a click in a
+  row of the panel is that name (`layer off`, then a row). With nothing
+  asked, a click on a row does what it did.
+- `examples/layers-housekeeping.cmd`, run after `examples/layers.cmd`,
+  with the picture `docs/layers-housekeeping.png`: CONSTR renamed, HATCH
+  deleted into HIDDEN, the current layer taken from two objects, and
+  fourteen refusals (it ends with exit status 1 on purpose).
+
+### Changed
+
+- `layer rename` says what became of the objects (`Layer CONSTR is now
+  called CONSTRUCTION; its 3 objects stay on it.`), and that a layer is
+  called so already when it is.
+- The prompts of `layer set`, `layer rename` and `layer delete` say that a
+  row of the panel, and for `set` an object, can be clicked.
+- The layer panel has one row fewer for layers, 19 in the default window,
+  to make room for the buttons. In a window so low that the properties
+  panel would leave it fewer than three rows, the layer panel has the
+  whole column; that is now below 442 pixels high, where it was 420.
+- The pictures with the layer panel in them are redrawn for its buttons:
+  `docs/layers.png`, `docs/layers-thin.png`, `docs/layers-far.png`,
+  `docs/layers-close.png`, `docs/ltscale-2.png`, `docs/ltscale-own.png`
+  and `docs/properties.png`. Their drawing areas are unchanged.
+- The heading of the entry below named no commit; it is in `0b649dd`.
+
+### Inside
+
+- `Drawing::filing` and `refile`, and `Filing`: how the objects are filed
+  and drawn, apart from their shapes, to compare and to put back.
+- `Commands::kept`, `keep` and `put_back`; `submit` keeps, and puts back
+  on a refused word or a word too many; `start` ends the keeping when a
+  command that draws or edits takes over. `Commands::next_word`.
+- `layers::Ask::Into`, `Commands::layer_delete_into`, `layer_of_object`,
+  `layer_button`, `layer_button_lit`; `LayerButton`; `App::layer_buttons`.
+- `tests/drive_layer_buttons.sh`.
+- 526 unit tests and 44 real-window tests, up from 517 and 42.
+
+## 2026-12-09: lineweights (`0b649dd`)
+
+### Changed
+
+- The width of a layer's lines, and of an object that has its own, is a
+  lineweight in millimetres and no longer a number of pixels from 1 to 8.
+  It is one of 0.13 0.15 0.18 0.20 0.25 0.30 0.35 0.40 0.50 0.53 0.60
+  0.70 0.80 0.90 1.00 1.06 1.20 1.40 1.58 2.00 2.11, typed with or
+  without `mm` after it (`0.5`, `0.50`, `.5mm`).
+- **Scripts that give a width in pixels are refused.** A whole number from
+  1 to 8 with no decimal point and no `mm` is taken for a width in pixels
+  wherever a lineweight is wanted, and refused with the list, even 1 and
+  2, which are on it. One and two millimetres are typed `1.0` or `1mm`,
+  `2.0` or `2mm`. `layer new NAME COLOR 2` makes the layer, at 0.25 mm,
+  and then refuses the 2, so such a script ends with exit status 1 and the
+  number of each line to change. A number that is not on the list, such
+  as 2.5 or 0.45, is refused too.
+- `layer lineweight` (`lw`) and `properties lineweight` are the names of
+  the options; `width` and `w` are still read as the same.
+- A new layer and layer `0` are 0.25 mm, which is drawn one pixel wide as
+  they were.
+- A line is drawn 4 pixels wide for each millimetre of its lineweight, at
+  any zoom, and never under one pixel: 0.25 mm is one pixel, 0.5 two, 1.0
+  four, 2.11 a little over eight. Weights up to 0.25 mm all look the same.
+- Listings give the lineweight where they gave the width: `OUTLINE: white,
+  0.50 mm, continuous, ...`, `Layer A made: red, 0.25 mm, continuous.`,
+  `lineweight: bylayer (0.25 mm)`, `with its own lineweight 0.50 mm`. The
+  row of the properties panel is `Weight`, and its arrowheads go through
+  `bylayer` and the list from lightest to heaviest.
+- `examples/layers.cmd` gives its layers lineweights: the outline 0.5 mm,
+  hidden edges, centre lines and hatching 0.25, construction lines and
+  dimensions 0.18. The plate in its picture is drawn as it was.
+  `examples/properties-refused.cmd` refuses a lineweight off the list and
+  a width in pixels where it refused widths outside 1 to 8.
+- `help` names `lwt`, and shows `break` without its short name `br`, which
+  still works.
+- The entry for `list` at the foot of this file named a commit, `7a27ad1`,
+  that is not in this repository. That work is in `766bc56`, and the
+  heading now says so.
+- The pictures with the properties panel in them are redrawn for its row
+  `Weight`: `docs/layers.png`, `docs/layers-far.png`,
+  `docs/layers-close.png`, `docs/ltscale-2.png`, `docs/ltscale-own.png`
+  and `docs/properties.png`.
+- The heading of the entry below named no commit; it is in `f94fd00`.
+
+### Added
+
+- `lwdisplay` (`lwt`) `on` or `off`: off, every line is drawn one pixel
+  wide whatever its lineweight is; on, as wide as it says. It is on in a
+  new window, the status bar says `lwdisplay off` while it is off, and it
+  is a setting: typed while another command runs, that command carries on.
+  The layers and objects keep their lineweights, and the samples in the
+  layer panel and the properties panel show them either way.
+- `examples/lwdisplay.cmd` (the plate with every line thin, with the
+  picture `docs/layers-thin.png`) and `examples/lineweight-refused.cmd`
+  (widths in pixels and lineweights off the list; it ends with exit status
+  1 on purpose). Both are run after `examples/layers.cmd`.
+
+### Inside
+
+- `src/lineweight.rs`: `Lineweight`, in hundredths of a millimetre;
+  `named` reads a word and says why not (`Fault`); `pixels`; `complaint`.
+- `Layer::weight`, `Own::weight`, `Look::weight`, `Prop::Weight`,
+  `Summary::weight` and `look_weight` replace the fields called `width`.
+- `Commands::lineweights` and `Commands::drawn_width`, which is what the
+  renderer and `list` ask for the width of a line in pixels.
+- `Cmd::LwDisplay`, `Active::LwDisplay`.
+- 517 unit tests and 42 real-window tests, up from 509 and 40.
+
+## 2026-12-09: line type scale (`f94fd00`)
+
+### Changed
+
+- The dashes of a line type are measured in drawing units, not in pixels
+  on the screen. An object has the same dashes at any zoom, as many of
+  them and at the same places along it; zooming makes them longer or
+  shorter on the screen with the object. They used to stay the same size
+  on the screen and slide along the object as the zoom changed.
+- At a scale of 1 a hidden line has dashes of 6 units and gaps of 3, a
+  centre line long dashes of 15 and short dashes and gaps of 3. With the
+  200 unit plate of `examples/layers.cmd` filling the default window that
+  is nearly twice the size the pixel pattern gave: the counterbore has 24
+  dashes where it had 43.
+- Seen from so far off that its shortest dash or gap would be under 2
+  pixels, an object is drawn unbroken. At a scale of 1 that is below about
+  0.67 pixels a unit; on the plate, between 0.64 and 0.70 for the long
+  objects and 1.3 for the crosses on the holes. It used to keep its dashes
+  at any distance. From close to, one dash or one gap can fill the window.
+- A wide line no longer has a longer pattern. Its gaps have to be half its
+  width on the screen before it is drawn in dashes.
+- A short object still gets a smaller pattern before it is drawn whole,
+  now by its length in the drawing: at a scale of 1 a hidden line down to
+  5 units and a centre line down to 7, where it was 10 and 14 pixels.
+- The properties panel has a fifth row and takes 138 rows from the layer
+  panel, not 116: at 1280 by 800 the layer panel has room for 20 layers
+  where it had 21. `properties` typed alone lists five things, and the
+  heading of that list is the first line to scroll out of the six rows of
+  the command panel.
+- `help` names `ltscale`. To keep its line within the window, `snapshot`
+  is shown by its short name `shot`.
+- `docs/layers.png`, `docs/layers-far.png`, `docs/layers-close.png` and
+  `docs/properties.png` are redrawn.
+- The heading of the entry below named no commit; it is in `b478885`.
+
+### Added
+
+- `ltscale` (`lts`): the line type scale of the drawing, by which every
+  pattern is multiplied. `ltscale 2` makes dashes and gaps twice as long.
+  It is 1 in a new drawing, and the status bar shows it while it is not.
+  Typed alone it says what it is and asks. It is a setting: typed while
+  another command runs, that command carries on.
+- `properties scale` and a number: a line type scale of their own for the
+  selected objects, on top of the drawing's, so the two multiply.
+  `properties scale 1` gives it up. The properties panel has a `Scale`
+  row; its arrowheads double and halve the scale, and a click on the
+  value asks for it. A copy, an array, an offset and the other edits take
+  the scale along with the rest of what an object has of its own.
+- Refused, with nothing changed: a scale of 0, a negative one, one below
+  0.000001 or above 1000000, and a word, by `ltscale` and by `properties
+  scale`; `bylayer` as the scale of an object, since no layer has one.
+- `list` adds a line for an object with a broken line type: how many
+  dashes it has, how long they and the gaps are, and the zoom below which
+  it is drawn unbroken, or that it is too short for its dashes.
+  `line type hidden at scale 1: 15 dashes of 5.87, gaps of 2.93; drawn
+  unbroken when zoomed out below 0.681 px/unit`
+- `examples/ltscale.cmd` (the plate at a scale of 2, with the picture
+  `docs/ltscale-2.png`), `examples/ltscale-own.cmd` (run after it: the
+  groove at half the scale of its own, `docs/ltscale-own.png`) and
+  `examples/ltscale-refused.cmd` (what is refused; it ends with exit
+  status 1 on purpose). All are run after `examples/layers.cmd`.
+
+### Inside
+
+- `LineType::pattern` is in drawing units. `fit` takes a length in units
+  of the pattern and knows nothing of pixels or widths; `on_screen`
+  scales its dashes by the line type scale and the zoom and gives none
+  below `least_on_screen`; `laid` is what `list` prints; `sample` is the
+  fixed size the panels draw.
+- `Drawing::ltscale`; `Own::scale`, `scaled`; `Look::scale` is the two
+  multiplied; `Prop::Scale`, `Summary::scale`, `props::step_scale`.
+- `Cmd::LtScale`, `Active::LtScale`; `Entity::comes_round`; `Dash::by`,
+  `parts`, `shortest`.
+- 509 unit tests and 40 real-window tests, up from 498 and 39.
+
+## 2026-12-09: properties (`b478885`)
+
+### Added
+
+- An object can have a colour, a width and a line type of its own in place
+  of its layer's. It keeps them whatever its layer has and on whichever
+  layer it is put, until `bylayer` gives them back.
+- `properties` (`pr`, `props`) acts on what is selected, and asks for the
+  objects first when nothing is:
+  - `layer NAME`: the selection goes on that layer.
+  - `color`, `type`, `width` and a value: the selection's own. `bylayer`:
+    the layer's again.
+  - alone, or `list`: what the selection has of each of the four. `varies`
+    where the objects differ, with how many have which; after `bylayer`,
+    what the layers give when they all give the same.
+- A properties panel under the layer panel: the layer, colour, line type
+  and width of the selection. `varies` is in the dimmest text, `bylayer`
+  brighter, a value that is the objects' own brightest. A patch of the
+  colour, a line of the line type and a line of the width follow when
+  everything selected is drawn with the same. Arrowheads before and after
+  each value step through the choices, and a click on the value asks for
+  it at the command line. Each click is the `properties` line it stands
+  for.
+- Refused, with the drawing and the selection left as they were: a locked
+  layer as the layer to put things on; an object on a locked layer; a
+  colour, a line type or a width that is none; a colour too dark to show.
+- What is made from an object has what the object has of its own: a copy,
+  the copies of an array, an offset, the piece beyond a trim or a break,
+  the sides of an exploded polyline. The arc of a fillet or the line of a
+  chamfer has what its two objects both have the same.
+- `list` names what an object has of its own:
+  `object 23 of 37, on layer HIDDEN, with its own color red: line ...`
+- `examples/properties.cmd` (three lines of the plate's hatching put on
+  HIDDEN, one of them made red, all six selected at the end, with the
+  picture `docs/properties.png`) and `examples/properties-refused.cmd`
+  (what is refused; it ends with exit status 1 on purpose). Both are run
+  after `examples/layers.cmd`.
+
+### Changed
+
+- `layer put` onto a locked layer is refused: `Layer OUTLINE is locked, so
+  nothing can be put on it. Unlock it first: layer unlock OUTLINE.` It
+  used to put the objects there and let go of them. `properties layer` is
+  the same thing and refuses the same.
+- The layer panel gives up its last 116 rows to the properties panel, in
+  a window high enough for both: at 1280 by 800 it has room for 21 layers
+  where it had 26. `docs/layers.png`, `docs/layers-far.png` and
+  `docs/layers-close.png` are redrawn with the properties panel in them.
+- `help` names `properties`. To keep its lines within the window, `join`,
+  `explode` and `array` are shown without their short names `j`, `xp` and
+  `ar`, which still work, and the label `Set:` is gone from before
+  `osnap snap ortho polar`.
+- The wheel does nothing over the properties panel; it does not zoom the
+  drawing from there.
+- The heading of the entry below named no commit; it is in `e9c714c`. The
+  commits of the two entries below were made as another author; they are
+  now by the author of the rest, which changed their names: layers is
+  `20b454b` where it was `6a4f462`.
+
+### Inside
+
+- `src/props.rs`: `Own`, `Look`, `Prop`, `Summary` (what a selection has
+  in common, and how it is drawn), `choices` and `step`.
+- `Drawing` has, beside `entities`, what each has of its own, kept in
+  step as the layers' places are; `own`, `set_own`, `look`, `filed`,
+  `add_filed`, `add_like`. The commands that add what they make from an
+  object use `add_like`.
+- `src/commands/props.rs`: `Active::Props`, `Edit::Properties`,
+  `Commands::prop_click`. `Commands::put_selection` is what `layer put`
+  did, shared. `Commands::chosen` is the selection as `tidy` leaves it.
+- `Layout::props`; `App::prop_rows` and `prop_heading`. `render.rs` draws
+  each object by `Drawing::look`, and the panel.
+
+### Checked
+
+- The whole suite: 498 unit tests and 39 window tests pass, among them
+  `tests/drive_props.sh`, which clicks through the properties panel in
+  the real window.
+
+### Not done, now listed in `FEATURES.md`
+
+- The properties panel is shown only with the layer panel: in a drawing
+  with no layer besides `0`, type the command or `layer panel on`.
+- A selected object is drawn in the colour of the selection, so a new
+  colour shows in the panel at once and in the drawing when the object is
+  let go of.
+- Properties cannot be copied from one object to another, and objects
+  cannot be selected by what they have. Nothing here can be undone but by
+  doing the opposite.
+
+### Documents
+
+- `README.md` has a section on properties with the picture, `DESIGN.md`
+  the decisions behind them and the known limits, `FEATURES.md` the items
+  above.
+
+## 2026-12-09: line types (`e9c714c`)
+
+### Added
+
+- A layer has a line type: `continuous`, `hidden` (dashes twice as long as
+  the gaps between them) or `center` (a long dash and a short one in
+  turn). Every line, arc, circle and polyline on the layer is drawn that
+  way. `solid`, `dashed` and `centre` are read as the same three.
+- `layer type NAME TYPE` (also `linetype`, `lt`, `t`) sets it, and a
+  fourth word after `layer new NAME COLOR WIDTH` gives it to a new layer.
+  A name that is no line type is refused, the layer keeps the type it has
+  and the question is asked again:
+  `"dotted" is not a line type. Type one of continuous, hidden, center.`
+- The pattern is measured in pixels on the screen: 12 and 6 for a hidden
+  line, 30, 6, 6, 6 for a centre line, a quarter more for each pixel of
+  width over one. It is the same size at any zoom, from the whole drawing
+  as a speck to a million pixels a unit.
+- The pattern is fitted to each object. A line or an arc begins and ends
+  with a whole dash. A circle or a closed polyline takes whole rounds and
+  closes without a seam. A polyline has one pattern from end to end, which
+  runs on through its corners and round its arc sides, whichever way they
+  turn.
+- A short object gets a smaller pattern, down to gaps of 2 pixels: a
+  hidden line keeps two dashes down to 10 pixels on the screen, a centre
+  line its long, short, long down to 14. Shorter than that it is drawn
+  whole.
+- The sample line of each layer in the panel is drawn in its line type,
+  and selected and marked objects keep their dashes.
+- `examples/layers-far.cmd` and `examples/layers-close.cmd`, each run after
+  `examples/layers.cmd`: the plate at a third of the size and 18 times
+  closer, with the pictures `docs/layers-far.png` and
+  `docs/layers-close.png`.
+
+### Changed
+
+- `layer` alone and `layer list` name the line type of each layer after
+  its width, and so does the report of a new layer:
+  `Layer DIMS made: green, width 1, continuous.`
+- `layer new` with a name alone asks for the line type after the colour
+  and the width; Enter keeps continuous. With the name, the colour and the
+  width on one line it ends there, as before.
+- `examples/layers.cmd`: CENTRE is made `centre` and HIDDEN `hidden`, and
+  the groove is one polyline with a round end, where it was three lines,
+  so that its dashes run on round the end. The last line of the hatching
+  stops at that end. The plate has 37 objects, where it had 39, 2 of them
+  on HIDDEN; `docs/layers.png` is redrawn. The object numbers that
+  `examples/layers-locked.cmd` refuses are as they were.
+- The heading of the entry below named no commit; it is in `20b454b`.
+
+### Fixed
+
+- Round the start of a dashed arc, the part of its rounded end that lies
+  before the start took its dash or gap from most of a turn further on,
+  so it could be drawn where the arc began with a gap. On the rubber
+  band, one pixel wide, that was a pixel at most; a pattern that has to
+  meet the side before it could not have it.
+
+### Inside
+
+- `src/linetype.rs`: `LineType`, its names and patterns, and `fit`, which
+  gives the dashes for an object of a length on the screen, open or
+  closed.
+- `canvas::Dash` is a pattern of up to two dashes and two gaps with the
+  place in it where a stroke begins (`phase`) and whether it is laid from
+  the far end (`back`); `Dash::even` is what `Dash { on, off }` was.
+  `Canvas::line` and `Canvas::arc` draw any such pattern.
+- `render.rs`: `draw_entity` takes how the outline is broken (not, evenly
+  for the rubber band, or as a line type breaks a line of a width) and
+  gives each side of a polyline the pattern where the side before left
+  it.
+- `Layer::line_type`; `Op::Type` and `Ask::Type` in `commands/layers.rs`.
+
+### Checked
+
+- The whole suite: 478 unit tests and 36 window tests pass. The new ones
+  count dashes and gaps pixel by pixel in the drawn picture, at zooms from
+  0.004 to a million pixels a unit; walk polylines with sharp corners and
+  with arc sides that turn either way against the one pattern fitted to
+  their length; and, in the real window, measure the same centre line and
+  the same groove in the plate from far off and from close to.
+- Taking out the line that hands each side of a polyline the place the
+  pattern has reached, or the one that lays it from the far end of an arc
+  that turns right, makes two of those tests fail.
+
+### Not done, now listed in `FEATURES.md`
+
+- More line types, a line type for one object, a scale for the pattern,
+  and a pattern in millimetres for printing.
+- A corner of a dashed polyline can fall in a gap: that is what one
+  pattern running on round the corners means.
+- The dashes slide along an object while the zoom changes, since they are
+  measured on the screen. Panning does not move them.
+
+### Documents
+
+- `README.md` has line types in its section on layers, with the two
+  pictures; `DESIGN.md` the decisions behind them and the known limits;
+  `FEATURES.md` the items above.
+
+## 2026-12-09: layers (`20b454b`)
+
+### Added
+
+- Every object is on a layer. A layer has a name (up to 16 letters, digits,
+  `-`, `_` and `.`), a colour (white, red, yellow, green, cyan, blue,
+  magenta, orange, gray, or `#rrggbb`), a line width of 1 to 8 pixels, and
+  is on or off, frozen or thawed, locked or unlocked. A drawing starts with
+  layer `0`, white and 1 wide.
+- `layer` (`la`) takes one option and what it needs, then ends:
+  - `new NAME [COLOR [WIDTH]]`; with the name alone the colour and the
+    width are asked for, and Enter keeps white and 1.
+  - `set NAME`: the current layer, which new shapes land on.
+  - `color NAME COLOR`, `width NAME N`, `rename OLD NEW`, `delete NAME`
+    (an empty layer, not `0`, not the current one).
+  - `on`, `off`, `freeze`, `thaw`, `lock`, `unlock` and a name, or `*` for
+    every layer (for `off` and `freeze`, every layer but the current one).
+  - `put NAME`: what is selected goes on that layer.
+  - `panel on`, `off` or `auto`.
+  - alone, or `list`: every layer with its colour, width, state and number
+    of objects.
+- Objects are drawn in the colour and width of their layer. A layer that
+  is off or frozen is not drawn, cannot be pointed at by a click, a box or
+  a typed point, and gives no snaps. Off, it is still counted by
+  `select all` (which says how many of what it took cannot be seen) and
+  `zoom extents`; frozen, by neither.
+- A locked layer is drawn and gives every snap, and `list` reads it.
+  Nothing on it is selected or changed: a click or a typed point on one of
+  its objects, in `select`, `move`, `copy`, `delete`, `trim`, `extend`,
+  `offset`, `fillet`, `chamfer`, `break`, `join`, `explode` and `array`,
+  is refused with `Object 5 (circle) is on layer OUTLINE, which is locked:
+  it can be seen and snapped to, but not selected or changed. To change
+  it, type layer unlock OUTLINE first.` A window or crossing box and
+  `select all` leave such objects out and say how many. Locking or
+  freezing a layer drops what was selected on it.
+- New shapes land on the current layer, which cannot be turned off or
+  frozen. A copy, the copies of an array, an offset, the piece beyond a
+  trim or a break and the sides of an exploded polyline are on the layer
+  of the object they come from; a joined object on that of its first
+  piece; the arc of a fillet or the line of a chamfer on the layer its two
+  objects share, or else on the current one.
+- A layer panel at the right of the drawing area, shown when the drawing
+  has a layer besides `0`: for each layer an arrowhead if it is the
+  current one, a line in its colour and width, its name, a lamp (lit: on),
+  a snowflake (lit: frozen) and a padlock (shut and lit: locked). A click
+  on the name makes the layer current and a click on a mark switches it;
+  the command line shows the `layer` line each click stands for. The
+  wheel over the panel scrolls it when there are more layers than rows.
+- With a layer besides `0` in the drawing, the status bar names the
+  current layer and `list` names the layer of the object
+  (`object 5 of 39, on layer OUTLINE, which is locked: circle ...`).
+- `examples/layers.cmd` (a plate on six layers, one off, one frozen, one
+  locked, with the picture `docs/layers.png`) and
+  `examples/layers-locked.cmd` (what the locked layer refuses and what it
+  still allows; it ends with exit status 1 on purpose).
+
+### Changed
+
+- A drawing that has only layer `0` is drawn, listed and scripted as
+  before: no panel, no layer in the status bar or in `list`. The examples
+  and pictures that were there are unchanged.
+- An object that is selected or marked is drawn one pixel wider than its
+  layer draws it. On a layer 1 wide that is the 2 pixels it always was.
+- `select last` and `list last` take the last object that can be seen.
+- `help` names `layer`. To keep its lines within the window, `osnap` and
+  `quit` are shown without their short names `os` and `q`, which still
+  work.
+- The headings of the five entries below named no commit; they are in
+  `e90b0f4`.
+
+### Inside
+
+- `src/layer.rs`: `Layer`, the named colours, `parse_color`, `color_name`,
+  `too_dark`, `name_fault`.
+- `Drawing` has `layers`, `current` and, beside `entities`, the layer of
+  each entity. `add`, `add_on`, `pop` and `remove_all` are now the only
+  ways the commands change how many entities there are; `layer_of`,
+  `seen`, `open`, `put_on`, `remove_layer`, `last_seen`. `Drawing::of`
+  takes the place of `Drawing { entities }`.
+- `Drawing::pick`, `select::nearest`, `select::in_box`, `snap::find` and
+  `snap::nearest_of` pass over what is not seen; `pick` and `nearest` put
+  a locked object after an unlocked one; `select::locked_in_box`.
+  `Drawing::bounds` leaves out frozen layers.
+- `src/commands/layers.rs`: `Active::Layer` with `Ask` and `Op`,
+  `Commands::barred` (the refusal for a locked object), `layer_click`,
+  `panel_shown`. `Commands::tidy` also drops what is on a locked or
+  frozen layer.
+- `Layout::with_layers` and `Layout::layers`; `App::layer_rows`,
+  `layer_heading` and the scrolling; `App::handle` settles the layout
+  after every event. `render.rs` draws the panel.
+
+### Checked
+
+- The whole suite: 457 unit tests and 35 window tests pass, among them
+  `tests/drive_layers.sh`, which clicks through the panel in the real
+  window.
+
+### Not done, now listed in `FEATURES.md`
+
+- Line types. Hidden edges and centre lines differ from the outline by
+  colour and width only.
+- A locked object cannot be a boundary for `trim` or `extend`.
+- `layer`, typed or clicked in the panel, ends the command that is
+  running; the current layer cannot be changed between two points.
+- The panel is not shown while layer `0` is the only one, cannot be made
+  narrower, and cannot make, rename or recolour a layer.
+- Locked layers are not drawn fainter; an object has no colour or width
+  of its own; widths are pixels, not millimetres.
+
+### Documents
+
+- `README.md` has a section on layers, `DESIGN.md` the decisions behind
+  them with the new known limits, and `FEATURES.md` the items above.
+
+## 2026-12-09: arrays, and what turned up on the way (`e90b0f4`)
 
 ### Added
 
@@ -87,7 +707,7 @@ first entry is in the git history (`git log`).
   them and behind `exact.rs`, with the new known limits, and
   `FEATURES.md` the items above.
 
-## 2026-12-09: break, join and explode (not committed yet)
+## 2026-12-09: break, join and explode (`e90b0f4`)
 
 ### Added
 
@@ -153,7 +773,7 @@ first entry is in the git history (`git log`).
   piece a break would take out. `Modes::without`.
 - `corner::bulge_on` is shared with `join.rs`.
 
-## 2026-12-09: fillet and chamfer (not committed yet)
+## 2026-12-09: fillet and chamfer (`e90b0f4`)
 
 ### Added
 
@@ -209,7 +829,7 @@ first entry is in the git history (`git log`).
   or line a click would make.
 - `offset::beside` and `offset::nearest_on` are shared with `corner.rs`.
 
-## 2026-12-09: offset, and arcs that keep their points (not committed yet)
+## 2026-12-09: offset, and arcs that keep their points (`e90b0f4`)
 
 ### Added
 
@@ -289,7 +909,7 @@ first entry is in the git history (`git log`).
 - Cutting off a very sharp corner of an offset; rounded corners by choice.
 - Offset to both sides at once; a distance given by two points.
 
-## 2026-12-09: trim and extend (not committed yet)
+## 2026-12-09: trim and extend (`e90b0f4`)
 
 ### Added
 
@@ -577,7 +1197,7 @@ first entry is in the git history (`git log`).
   mouse on a polar guide.
 - 234 unit tests and 9 real-window tests, up from 167 and 6.
 
-## 2026-12-08: list, and a command panel that wraps and scrolls (`7a27ad1`)
+## 2026-12-08: list, and a command panel that wraps and scrolls (`766bc56`)
 
 ### Added
 

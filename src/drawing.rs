@@ -1,6 +1,8 @@
 //! The drawing itself: the list of things drawn, in world units.
 
 use crate::geom::{Bounds, Point, angle_in_sweep, arc_bounds, bulge_arc, dist_to_segment, sweep};
+use crate::layer::{self, Layer};
+use crate::props::{Look, Own};
 
 /// A corner of a polyline and the shape of the side that leaves it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -44,6 +46,16 @@ impl Entity {
     #[cfg(test)]
     pub fn arc(center: Point, radius: f64, start: f64, end: f64) -> Entity {
         Entity::Arc { center, radius, start, end, from: center.polar(radius, start), to: center.polar(radius, end) }
+    }
+
+    /// Whether the outline comes round to where it began: a circle, or a
+    /// closed polyline of more than one corner.
+    pub fn comes_round(&self) -> bool {
+        match self {
+            Entity::Circle { .. } => true,
+            Entity::Polyline { verts, closed } => *closed && verts.len() > 1,
+            Entity::Line { .. } | Entity::Arc { .. } => false,
+        }
     }
 
     /// The simple shapes this is made of: the sides of a polyline as lines
@@ -147,28 +159,283 @@ impl Entity {
     }
 }
 
-#[derive(Default)]
 pub struct Drawing {
     pub entities: Vec<Entity>,
+    /// The layers, in the order they were made. The first is `0` and is
+    /// always there.
+    pub layers: Vec<Layer>,
+    /// The layer new shapes land on, by its place in `layers`. It is
+    /// never off or frozen, so what is drawn is seen.
+    pub current: usize,
+    /// The layer of each entity, by its place in `layers`, in step with
+    /// `entities`. An entity that has no number here yet is on layer `0`:
+    /// that is where one pushed straight onto `entities` is.
+    places: Vec<usize>,
+    /// What each entity has of its own in place of what its layer gives
+    /// it, in step with `entities` as `places` is. An entity that has no
+    /// entry yet has nothing of its own.
+    owns: Vec<Own>,
+    /// The line type scale: how many times the size their patterns have
+    /// the dashes and gaps of every broken line in the drawing are, in
+    /// drawing units. 1 in a new drawing, and always more than nothing.
+    pub ltscale: f64,
+}
+
+/// How the objects of a drawing are filed and drawn, apart from their
+/// shapes: the layers, which of them is current, the layer of each object
+/// and what it has of its own, and the line type scale. Taken before a
+/// line of `layer` or `properties` is carried out, to go back to if the
+/// line turns out to have a mistake in it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Filing {
+    layers: Vec<Layer>,
+    current: usize,
+    places: Vec<usize>,
+    owns: Vec<Own>,
+    ltscale: f64,
+}
+
+impl Filing {
+    /// The names of the layers made since this was taken: those `now`
+    /// has at the end of its list, beyond as many as there were.
+    pub fn made_since<'a>(&self, now: &'a Drawing) -> Vec<&'a str> {
+        now.layers.iter().skip(self.layers.len()).map(|layer| layer.name.as_str()).collect()
+    }
+}
+
+impl Default for Drawing {
+    fn default() -> Drawing {
+        Drawing::of(Vec::new())
+    }
 }
 
 impl Drawing {
-    /// The entity nearest to `p` and no further from it than `reach`, as
-    /// its place in `entities`. Of two equally near, the one drawn later.
-    pub fn pick(&self, p: Point, reach: f64) -> Option<usize> {
-        let mut best: Option<(usize, f64)> = None;
-        for (i, entity) in self.entities.iter().enumerate() {
-            let d = entity.distance_to(p);
-            if d <= reach && best.is_none_or(|(_, nearest)| d <= nearest) {
-                best = Some((i, d));
-            }
-        }
-        best.map(|(i, _)| i)
+    /// A drawing of these entities, all on layer `0`.
+    pub fn of(entities: Vec<Entity>) -> Drawing {
+        Drawing { entities, layers: vec![Layer::new(layer::FIRST)], current: 0, places: Vec::new(), owns: Vec::new(), ltscale: 1.0 }
     }
 
+    /// Whether the drawing has any layer besides `0`. One that has not
+    /// looks, lists and behaves as if there were no layers at all.
+    pub fn layered(&self) -> bool {
+        self.layers.len() > 1
+    }
 
+    /// The place in `layers` of the layer the entity at `index` is on.
+    pub fn layer_of(&self, index: usize) -> usize {
+        self.places.get(index).copied().filter(|&layer| layer < self.layers.len()).unwrap_or(0)
+    }
+
+    /// The layer the entity at `index` is on.
+    pub fn layer(&self, index: usize) -> &Layer {
+        &self.layers[self.layer_of(index)]
+    }
+
+    /// Whether the entity at `index` is on the screen: its layer is on and
+    /// not frozen. Only what is seen can be pointed at or snapped to.
+    pub fn seen(&self, index: usize) -> bool {
+        self.layer(index).seen()
+    }
+
+    /// Whether the entity at `index` is seen and its layer is not locked,
+    /// so that pointing at it can select it or change it.
+    pub fn open(&self, index: usize) -> bool {
+        let layer = self.layer(index);
+        layer.seen() && !layer.locked
+    }
+
+    /// The place of the layer called `name`, whatever the case of its letters.
+    pub fn find_layer(&self, name: &str) -> Option<usize> {
+        self.layers.iter().position(|layer| layer.name.eq_ignore_ascii_case(name))
+    }
+
+    /// How many entities are on the layer at `layer`.
+    pub fn count_on(&self, layer: usize) -> usize {
+        (0..self.entities.len()).filter(|&i| self.layer_of(i) == layer).count()
+    }
+
+    /// The colour, lineweight and line type the entity at `index` has of its
+    /// own, each `None` where it takes its layer's, and its line type scale.
+    pub fn own(&self, index: usize) -> Own {
+        self.owns.get(index).copied().unwrap_or_default()
+    }
+
+    /// Gives the entity at `index` these of its own, in place of what it had.
+    pub fn set_own(&mut self, index: usize, own: Own) {
+        self.in_step();
+        if let Some(entry) = self.owns.get_mut(index) {
+            *entry = own;
+        }
+    }
+
+    /// How the entity at `index` is drawn: what it has of its own, and for
+    /// the rest what its layer has; its dashes at the drawing's line type
+    /// scale times its own.
+    pub fn look(&self, index: usize) -> Look {
+        let (own, layer) = (self.own(index), self.layer(index));
+        Look {
+            color: own.color.unwrap_or(layer.color),
+            weight: own.weight.unwrap_or(layer.weight),
+            line_type: own.line_type.unwrap_or(layer.line_type),
+            scale: self.ltscale * own.scale(),
+        }
+    }
+
+    /// How the objects are filed and drawn now, written out for every
+    /// object, so that two of these are equal exactly when nothing differs.
+    pub fn filing(&self) -> Filing {
+        let count = self.entities.len();
+        Filing {
+            layers: self.layers.clone(),
+            current: self.current,
+            places: (0..count).map(|i| self.layer_of(i)).collect(),
+            owns: (0..count).map(|i| self.own(i)).collect(),
+            ltscale: self.ltscale,
+        }
+    }
+
+    /// Files the objects as they were when `filing` was taken. It has to
+    /// be of the same objects: false, and nothing done, if the drawing
+    /// has more or fewer by now.
+    pub fn refile(&mut self, filing: Filing) -> bool {
+        if filing.places.len() != self.entities.len() {
+            return false;
+        }
+        self.layers = filing.layers;
+        self.current = filing.current;
+        self.places = filing.places;
+        self.owns = filing.owns;
+        self.ltscale = filing.ltscale;
+        true
+    }
+
+    /// Brings `places` and `owns` into step with `entities`.
+    fn in_step(&mut self) {
+        self.places.resize(self.entities.len(), 0);
+        self.owns.resize(self.entities.len(), Own::default());
+    }
+
+    /// Whether every entity has its layer written down: true unless an
+    /// entity has been pushed straight onto `entities`.
+    #[cfg(test)]
+    pub fn in_step_now(&self) -> bool {
+        self.places.len() == self.entities.len() && self.owns.len() == self.entities.len()
+    }
+
+    /// Adds an entity on the current layer, at the end of the drawing.
+    pub fn add(&mut self, entity: Entity) {
+        self.add_on(entity, self.current);
+    }
+
+    /// Adds an entity on the layer at `layer`, at the end of the drawing,
+    /// with nothing of its own.
+    pub fn add_on(&mut self, entity: Entity, layer: usize) {
+        self.add_filed(entity, (layer, Own::default()));
+    }
+
+    /// Where the entity at `index` is filed: its layer, and what it has of
+    /// its own. What is made from an entity is filed as it is.
+    pub fn filed(&self, index: usize) -> (usize, Own) {
+        (self.layer_of(index), self.own(index))
+    }
+
+    /// Adds an entity filed as `filed` says, at the end of the drawing.
+    pub fn add_filed(&mut self, entity: Entity, filed: (usize, Own)) {
+        self.in_step();
+        self.entities.push(entity);
+        self.places.push(if filed.0 < self.layers.len() { filed.0 } else { 0 });
+        self.owns.push(filed.1);
+    }
+
+    /// Adds an entity made from the one at `index`: on its layer, with
+    /// what it has of its own.
+    pub fn add_like(&mut self, entity: Entity, index: usize) {
+        self.add_filed(entity, self.filed(index));
+    }
+
+    /// Takes the last entity out again.
+    pub fn pop(&mut self) -> Option<Entity> {
+        self.in_step();
+        self.places.pop();
+        self.owns.pop();
+        self.entities.pop()
+    }
+
+    /// Takes the entities at `gone` (ascending) out of the drawing. Those
+    /// after them move up.
+    pub fn remove_all(&mut self, gone: &[usize]) {
+        self.in_step();
+        let mut place = 0;
+        self.entities.retain(|_| {
+            place += 1;
+            gone.binary_search(&(place - 1)).is_err()
+        });
+        place = 0;
+        self.places.retain(|_| {
+            place += 1;
+            gone.binary_search(&(place - 1)).is_err()
+        });
+        place = 0;
+        self.owns.retain(|_| {
+            place += 1;
+            gone.binary_search(&(place - 1)).is_err()
+        });
+    }
+
+    /// Puts the entity at `index` on the layer at `layer`.
+    pub fn put_on(&mut self, index: usize, layer: usize) {
+        self.in_step();
+        if let (Some(place), true) = (self.places.get_mut(index), layer < self.layers.len()) {
+            *place = layer;
+        }
+    }
+
+    /// Takes the layer at `layer` out of the list. It has to be empty, and
+    /// neither `0` nor the current one; false if it is not.
+    pub fn remove_layer(&mut self, layer: usize) -> bool {
+        if layer == 0 || layer >= self.layers.len() || layer == self.current || self.count_on(layer) > 0 {
+            return false;
+        }
+        self.in_step();
+        self.layers.remove(layer);
+        // The layers after it have moved up one.
+        for place in self.places.iter_mut().filter(|place| **place > layer) {
+            *place -= 1;
+        }
+        if self.current > layer {
+            self.current -= 1;
+        }
+        true
+    }
+
+    /// The entity pointed at from `p` with a reach of `reach`: the nearest
+    /// that is seen, as its place in `entities`. One on a locked layer is
+    /// given only when nothing else is within reach, so that a locked
+    /// object never stands in the way of the one beside it. Of two equally
+    /// near, the one drawn later.
+    pub fn pick(&self, p: Point, reach: f64) -> Option<usize> {
+        let mut best: Option<(usize, f64, bool)> = None;
+        for (i, entity) in self.entities.iter().enumerate() {
+            if !self.seen(i) {
+                continue;
+            }
+            let (d, open) = (entity.distance_to(p), self.open(i));
+            if d <= reach && best.is_none_or(|(_, nearest, was_open)| if open == was_open { d <= nearest } else { open }) {
+                best = Some((i, d, open));
+            }
+        }
+        best.map(|(i, ..)| i)
+    }
+
+    /// The last entity drawn that is seen.
+    pub fn last_seen(&self) -> Option<usize> {
+        (0..self.entities.len()).rev().find(|&i| self.seen(i))
+    }
+
+    /// The box round everything that is not on a frozen layer.
     pub fn bounds(&self) -> Option<Bounds> {
-        self.entities.iter().map(Entity::bounds).reduce(Bounds::union)
+        let thawed = self.entities.iter().enumerate().filter(|(i, _)| !self.layer(*i).frozen);
+        thawed.map(|(_, entity)| entity.bounds()).reduce(Bounds::union)
     }
 }
 
@@ -185,6 +452,183 @@ mod tests {
         let b = d.bounds().unwrap();
         assert_eq!(b.min, Point::new(-3.0, 0.0));
         assert_eq!(b.max, Point::new(10.0, 20.0));
+    }
+
+    /// Lines level at y = 0, 10, 20 ... on the layers named, which are made
+    /// as they are first met.
+    fn on_layers(names: &[&str]) -> Drawing {
+        let mut d = Drawing::default();
+        for (nth, name) in names.iter().enumerate() {
+            let layer = d.find_layer(name).unwrap_or_else(|| {
+                d.layers.push(Layer::new(name));
+                d.layers.len() - 1
+            });
+            let y = 10.0 * nth as f64;
+            d.add_on(Entity::Line { a: Point::new(0.0, y), b: Point::new(50.0, y) }, layer);
+        }
+        d
+    }
+
+    fn names(d: &Drawing) -> Vec<&str> {
+        (0..d.entities.len()).map(|i| d.layer(i).name.as_str()).collect()
+    }
+
+    #[test]
+    fn the_filing_of_a_drawing_is_kept_compared_and_put_back() {
+        let mut d = on_layers(&["A", "B", "A"]);
+        let kept = d.filing();
+        // the same however it is asked for, and however the lists stand behind it
+        assert!(d.filing() == kept);
+        d.entities.push(Entity::Circle { center: Point::ORIGIN, radius: 9.0 });
+        assert!(d.filing() != kept, "one object more");
+        d.entities.pop();
+        assert!(d.filing() == kept);
+        // each thing it holds makes it differ
+        d.put_on(0, 2);
+        assert!(d.filing() != kept, "an object on another layer");
+        assert!(d.refile(kept.clone()) && d.filing() == kept);
+        d.set_own(1, Own { color: Some(0xff0000), ..Own::default() });
+        assert!(d.filing() != kept, "an object with a colour of its own");
+        assert!(d.refile(kept.clone()));
+        d.layers[1].color = 0x00ff00;
+        assert!(d.filing() != kept, "a layer of another colour");
+        assert!(d.refile(kept.clone()));
+        d.current = 1;
+        assert!(d.filing() != kept, "another current layer");
+        assert!(d.refile(kept.clone()));
+        d.ltscale = 2.0;
+        assert!(d.filing() != kept, "another line type scale");
+        assert!(d.refile(kept.clone()));
+        // layers made since are named, a layer renamed is not; and all of it goes back
+        assert!(kept.made_since(&d).is_empty());
+        d.layers[1].name = "Q".to_string();
+        d.layers.push(Layer::new("C"));
+        d.layers.push(Layer::new("D"));
+        d.put_on(2, 3);
+        assert_eq!(kept.made_since(&d), ["C", "D"]);
+        assert!(d.refile(kept.clone()));
+        assert_eq!((names(&d), d.layers.len(), d.current, d.ltscale), (vec!["A", "B", "A"], 3, 0, 1.0));
+        assert!(d.filing() == kept && d.in_step_now());
+        // it is the filing of these objects: with one more or one fewer it is not put back
+        d.add(Entity::Circle { center: Point::ORIGIN, radius: 9.0 });
+        d.layers[1].color = 0x00ff00;
+        assert!(!d.refile(kept.clone()));
+        assert_eq!(d.layers[1].color, 0x00ff00, "nothing done");
+        d.pop();
+        d.pop();
+        assert!(!d.refile(kept));
+    }
+
+    #[test]
+    fn every_entity_has_a_layer() {
+        let mut d = Drawing::default();
+        assert_eq!((d.layers.len(), d.layers[0].name.as_str(), d.current, d.layered()), (1, "0", 0, false));
+        // pushed straight onto the list, an entity is on layer 0, and what is added after is in step
+        d.entities.push(Entity::Circle { center: Point::ORIGIN, radius: 1.0 });
+        assert!(!d.in_step_now());
+        assert_eq!(d.layer_of(0), 0);
+        d.layers.push(Layer::new("A"));
+        d.layers.push(Layer::new("B"));
+        assert!(d.layered());
+        d.current = 2;
+        d.add(Entity::Circle { center: Point::ORIGIN, radius: 2.0 });
+        d.add_on(Entity::Circle { center: Point::ORIGIN, radius: 3.0 }, 1);
+        d.add_on(Entity::Circle { center: Point::ORIGIN, radius: 4.0 }, 7);
+        assert!(d.in_step_now());
+        assert_eq!(names(&d), ["0", "B", "A", "0"], "a layer that is not there is layer 0");
+        assert_eq!((d.count_on(0), d.count_on(1), d.count_on(2)), (2, 1, 1));
+        assert_eq!((d.find_layer("a"), d.find_layer("B"), d.find_layer("C")), (Some(1), Some(2), None));
+        // the last one off again, and one moved to another layer
+        assert_eq!(d.pop(), Some(Entity::Circle { center: Point::ORIGIN, radius: 4.0 }));
+        d.put_on(0, 1);
+        d.put_on(1, 9);
+        d.put_on(9, 1);
+        assert_eq!(names(&d), ["A", "B", "A"]);
+        assert!(d.in_step_now());
+        let mut empty = Drawing::default();
+        assert_eq!(empty.pop(), None);
+        assert!(empty.in_step_now());
+    }
+
+    #[test]
+    fn taking_entities_out_keeps_the_rest_on_their_layers() {
+        let mut d = on_layers(&["A", "B", "C", "A", "B", "C"]);
+        d.remove_all(&[0, 4]);
+        assert_eq!(names(&d), ["B", "C", "A", "C"]);
+        assert_eq!(d.entities.iter().map(|e| e.bounds().min.y).collect::<Vec<_>>(), [10.0, 20.0, 30.0, 50.0]);
+        d.remove_all(&[]);
+        assert_eq!(d.entities.len(), 4);
+        d.remove_all(&[0, 1, 2, 3]);
+        assert!(d.entities.is_empty() && d.in_step_now());
+    }
+
+    #[test]
+    fn a_layer_is_taken_out_only_when_it_is_empty_and_not_in_use() {
+        let mut d = on_layers(&["A", "C", "C"]);
+        d.layers.insert(2, Layer::new("B"));
+        // the entities on C were on the layer at place 2, which is B now: put them back
+        d.put_on(1, 3);
+        d.put_on(2, 3);
+        assert_eq!(names(&d), ["A", "C", "C"]);
+        d.current = 3;
+        assert!(!d.remove_layer(0), "layer 0 stays");
+        assert!(!d.remove_layer(1), "A has an entity on it");
+        assert!(!d.remove_layer(3), "C is the current layer");
+        assert!(!d.remove_layer(4), "there is no such layer");
+        assert_eq!(d.layers.len(), 4);
+        assert!(d.remove_layer(2));
+        assert_eq!(d.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["0", "A", "C"]);
+        assert_eq!(names(&d), ["A", "C", "C"], "the entities after it are on the layers they were on");
+        assert_eq!(d.layers[d.current].name, "C");
+    }
+
+    #[test]
+    fn what_is_seen_and_what_can_be_changed() {
+        let mut d = on_layers(&["A", "B", "C", "D"]);
+        d.layers[2].on = false;
+        d.layers[3].frozen = true;
+        d.layers[4].locked = true;
+        assert_eq!((0..4).map(|i| d.seen(i)).collect::<Vec<_>>(), [true, false, false, true]);
+        assert_eq!((0..4).map(|i| d.open(i)).collect::<Vec<_>>(), [true, false, false, false]);
+        assert_eq!(d.last_seen(), Some(3));
+        d.layers[4].frozen = true;
+        assert_eq!(d.last_seen(), Some(0));
+        d.layers[1].on = false;
+        assert_eq!(d.last_seen(), None);
+        // the box round the drawing leaves out what is frozen, not what is off
+        assert_eq!(d.bounds(), Some(Bounds::of(Point::new(0.0, 0.0), Point::new(50.0, 10.0))));
+        d.layers[2].frozen = true;
+        assert_eq!(d.bounds(), Some(Bounds::of(Point::new(0.0, 0.0), Point::new(50.0, 0.0))));
+        d.layers[1].frozen = true;
+        assert_eq!(d.bounds(), None);
+    }
+
+    #[test]
+    fn pick_passes_over_what_is_hidden_and_puts_locked_last() {
+        let p = Point::new;
+        // lines at y = 0 (A), 1 (B) and 2 (C)
+        let mut d = Drawing::default();
+        for (y, name) in [(0.0, "A"), (1.0, "B"), (2.0, "C")] {
+            d.layers.push(Layer::new(name));
+            d.add_on(Entity::Line { a: p(0.0, y), b: p(50.0, y) }, d.layers.len() - 1);
+        }
+        assert_eq!(d.pick(p(25.0, 1.1), 3.0), Some(1));
+        // off or frozen, the line is not there to be pointed at
+        d.layers[2].on = false;
+        assert_eq!(d.pick(p(25.0, 1.1), 3.0), Some(2));
+        assert_eq!(d.pick(p(25.0, 1.1), 0.5), None);
+        d.layers[2].on = true;
+        d.layers[2].frozen = true;
+        assert_eq!(d.pick(p(25.0, 1.1), 3.0), Some(2));
+        d.layers[2].frozen = false;
+        // locked, it is given only when nothing else is within reach
+        d.layers[2].locked = true;
+        assert_eq!(d.pick(p(25.0, 1.1), 3.0), Some(2), "the line at 2 is further off but can be changed");
+        assert_eq!(d.pick(p(25.0, 1.1), 0.5), Some(1), "nothing else within reach");
+        d.layers[1].locked = true;
+        d.layers[3].locked = true;
+        assert_eq!(d.pick(p(25.0, 1.1), 3.0), Some(1), "all locked: the nearest");
+        assert_eq!(d.pick(p(25.0, 1.5), 3.0), Some(2), "and of two equally near the one drawn later");
     }
 
     #[test]

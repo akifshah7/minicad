@@ -335,7 +335,8 @@ impl Pointed {
 /// End, mid, cen and int are points to point at: the nearest one within
 /// reach wins. Failing those, the object under the mouse decides, nearest
 /// object first: per, then tan, then nea, then the centre of the circle or
-/// arc whose outline is pointed at.
+/// arc whose outline is pointed at. Objects on layers that are off or
+/// frozen take no part; those on locked layers do.
 pub fn find(drawing: &Drawing, cursor: Point, reach: f64, from: Option<Point>, modes: Modes) -> Option<Snap> {
     if modes.is_empty() || !(reach > 0.0) || !(cursor.x.is_finite() && cursor.y.is_finite()) {
         return None;
@@ -343,7 +344,11 @@ pub fn find(drawing: &Drawing, cursor: Point, reach: f64, from: Option<Point>, m
     let mut pointed = Pointed { cursor, reach, modes, held: None };
     // The lines, arcs and circles within reach, polylines side by side.
     let mut near: Vec<(Entity, f64)> = Vec::new();
-    for entity in &drawing.entities {
+    for (place, entity) in drawing.entities.iter().enumerate() {
+        // What is not on the screen cannot be pointed at.
+        if !drawing.seen(place) {
+            continue;
+        }
         let sides = entity.sides();
         fixed_points(entity, &sides, &mut |mode, point| pointed.offer(mode, point));
         for side in sides {
@@ -400,14 +405,18 @@ pub fn find(drawing: &Drawing, cursor: Point, reach: f64, from: Option<Point>, m
 /// drawing; for `cen` that is the nearest centre, not the centre of the
 /// nearest outline. `per` and `tan` choose among the points where a line
 /// from `from` meets any object squarely or touches any circle or arc.
-/// `nea` is the nearest point of any object.
+/// `nea` is the nearest point of any object. Objects on layers that are off
+/// or frozen take no part; those on locked layers do.
 pub fn nearest_of(drawing: &Drawing, mode: Mode, to: Point, from: Option<Point>) -> Option<Point> {
     if !(to.x.is_finite() && to.y.is_finite()) {
         return None;
     }
     let mut found: Vec<Point> = Vec::new();
     let mut shapes: Vec<Entity> = Vec::new();
-    for entity in &drawing.entities {
+    for (place, entity) in drawing.entities.iter().enumerate() {
+        if !drawing.seen(place) {
+            continue;
+        }
         let sides = entity.sides();
         fixed_points(entity, &sides, &mut |kind, point| {
             if kind == mode {
@@ -464,7 +473,7 @@ mod tests {
     }
 
     fn drawing(entities: Vec<Entity>) -> Drawing {
-        Drawing { entities }
+        Drawing::of(entities)
     }
 
     /// The snap of one kind for a mouse at `x, y` that reaches 2 units.

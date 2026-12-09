@@ -360,7 +360,7 @@ mod tests {
     }
 
     fn drawing(entities: Vec<Entity>) -> Drawing {
-        Drawing { entities }
+        Drawing::of(entities)
     }
 
     /// Trim of object 0 against every other object.

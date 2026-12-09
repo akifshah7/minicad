@@ -1,5 +1,5 @@
 //! Draws the whole window into a canvas: grid, axes, drawing, rubber band,
-//! crosshair, command panel and status bar.
+//! crosshair, layer panel, command panel and status bar.
 
 use crate::app::{App, LOG_LINES, SelectionBox};
 use crate::canvas::{Canvas, Dash, Rect, mix, text_width};
@@ -7,6 +7,8 @@ use crate::commands::LogKind;
 use crate::drawing::Entity;
 use crate::font;
 use crate::geom::{Point, fmt_exact, fmt_num, fmt_sig};
+use crate::linetype::LineType;
+use crate::props::{BYLAYER, Prop, Summary, VARIES};
 use crate::snap::Mode;
 use crate::track::By;
 use crate::view::{MIN_GRID_PX, View, grid_value};
@@ -15,7 +17,9 @@ pub const BACKGROUND: u32 = 0x15181c;
 pub const GRID: u32 = 0x3a424c;
 pub const AXIS_X: u32 = 0xa04848;
 pub const AXIS_Y: u32 = 0x4a9a58;
-pub const ENTITY: u32 = 0xf0f0f0;
+/// What layer `0` and every new layer is drawn in.
+#[cfg(test)]
+pub const ENTITY: u32 = crate::layer::WHITE;
 pub const PREVIEW: u32 = 0xf2c14e;
 /// The object `list` described last, the one a click would pick, and those
 /// the selection box being dragged would take.
@@ -49,6 +53,13 @@ pub const TEXT_INPUT: u32 = 0xffffff;
 pub const STATUS: u32 = 0x22272e;
 pub const TEXT_STATUS: u32 = 0xc3ccd6;
 pub const TEXT_STATUS_DIM: u32 = 0x8e99a6;
+/// In the layer panel: the lamp of a layer that is on, the snowflake of one
+/// that is frozen, the padlock of one that is locked, and each of the
+/// three when it is not.
+pub const LAMP_ON: u32 = 0xffd84a;
+pub const FROZEN: u32 = 0x7fd4ff;
+pub const LOCKED: u32 = 0xffa040;
+pub const ICON_UNSET: u32 = 0x4a5460;
 
 /// How strongly grid lines a given number of pixels apart are drawn, 0 to 1.
 /// It depends only on the spacing, so lines keep their look when the grid
@@ -98,12 +109,26 @@ fn draw_origin(c: &mut Canvas, view: &View, area: Rect, scale: i32) {
     }
 }
 
-fn draw_entity(c: &mut Canvas, view: &View, area: Rect, entity: &Entity, width: f64, color: u32, dash: Option<Dash>) {
+/// How an outline is broken into dashes.
+#[derive(Clone, Copy)]
+enum Broken {
+    No,
+    /// The same dashes on whatever is drawn, begun again on each side of a
+    /// polyline: the rubber band, and anything else a click would make.
+    Evenly(Dash),
+    /// As this line type breaks a line this many pixels wide, with its
+    /// pattern this many times its size in drawing units: fitted to each
+    /// object, and run on through the corners of a polyline.
+    As(LineType, f64, f64),
+}
+
+/// A line, a circle or an arc with the dashes given.
+fn draw_stroke(c: &mut Canvas, view: &View, area: Rect, shape: &Entity, width: f64, color: u32, dash: Option<Dash>) {
     let screen = |p: Point| {
         let (x, y) = view.to_screen(p);
         (area.x0 as f64 + x, area.y0 as f64 + y)
     };
-    match entity {
+    match shape {
         Entity::Line { a, b } => c.line(screen(*a), screen(*b), width, color, dash),
         Entity::Circle { center, radius } => {
             c.arc(screen(*center), radius * view.scale, None, width, color, dash);
@@ -111,13 +136,39 @@ fn draw_entity(c: &mut Canvas, view: &View, area: Rect, entity: &Entity, width: 
         Entity::Arc { center, radius, start, end, .. } => {
             c.arc(screen(*center), radius * view.scale, Some((*start, *end)), width, color, dash);
         }
-        Entity::Polyline { .. } => {
-            for side in entity.sides() {
-                draw_entity(c, view, area, &side, width, color, dash);
+        Entity::Polyline { .. } => {}
+    }
+}
+
+fn draw_entity(c: &mut Canvas, view: &View, area: Rect, entity: &Entity, width: f64, color: u32, broken: Broken) {
+    // The dashes for the whole of an object: its length in the drawing
+    // decides how a line type is fitted to it, and the zoom only how long
+    // the dashes then are on the screen.
+    let dash = match broken {
+        Broken::No => None,
+        Broken::Evenly(dash) => Some(dash),
+        Broken::As(kind, wide, scale) => kind.on_screen(entity.length(), entity.comes_round(), scale, view.scale, wide),
+    };
+    match entity {
+        Entity::Line { .. } | Entity::Arc { .. } | Entity::Circle { .. } => draw_stroke(c, view, area, entity, width, color, dash),
+        Entity::Polyline { verts, .. } => {
+            let fitted = matches!(broken, Broken::As(..));
+            // How far along the outline, in pixels, the side being drawn begins.
+            let mut run = 0.0;
+            for (side, from) in entity.sides().iter().zip(verts) {
+                // A side takes the pattern up where the one before left it.
+                // An arc is drawn counterclockwise: one the outline goes
+                // round the other way has the pattern laid from its far end.
+                let here = dash.map(|d| if fitted { d.from(d.phase + run).backwards(from.bulge < 0.0) } else { d });
+                draw_stroke(c, view, area, side, width, color, here);
+                run += side.length() * view.scale;
             }
         }
     }
 }
+
+/// The dashes of what a click would draw.
+const RUBBER_BAND: Broken = Broken::Evenly(Dash::even(6.0, 4.0));
 
 /// Half the width and height of a snap marker, in pixels.
 pub fn marker_half(scale: i32) -> f64 {
@@ -192,7 +243,7 @@ fn draw_selection_box(c: &mut Canvas, view: &View, area: Rect, span: &SelectionB
     };
     let (from, to) = (screen(span.from), screen(span.to));
     let (color, dash) =
-        if span.crossing { (CROSSING_BOX, Some(Dash { on: 6.0, off: 4.0 })) } else { (WINDOW_BOX, None) };
+        if span.crossing { (CROSSING_BOX, Some(Dash::even(6.0, 4.0))) } else { (WINDOW_BOX, None) };
     let (x0, x1) = (pixel(from.0.min(to.0)), pixel(from.0.max(to.0)));
     let (y0, y1) = (pixel(from.1.min(to.1)), pixel(from.1.max(to.1)));
     c.tint_rect(Rect { x0, y0, x1: x1 + 1, y1: y1 + 1 }, color, BOX_TINT);
@@ -216,25 +267,38 @@ fn draw_drawing_area(c: &mut Canvas, app: &App) {
     draw_grid(c, view, area);
     draw_origin(c, view, area, app.layout.scale);
 
-    for entity in &app.drawing.entities {
-        draw_entity(c, view, area, entity, 1.0, ENTITY, None);
+    // Each object in the colour, lineweight and line type of its layer, or in
+    // its own where it has one; nothing of a layer that is off or frozen.
+    let seen = |index: &usize| app.drawing.seen(*index);
+    // A line is as wide as its lineweight says, or thin while those are not shown.
+    let width = |index: usize| app.commands.drawn_width(app.drawing.look(index).weight);
+    let broken = |index: usize| {
+        let look = app.drawing.look(index);
+        Broken::As(look.line_type, width(index), look.scale)
+    };
+    for (index, entity) in app.drawing.entities.iter().enumerate().filter(|(index, _)| seen(index)) {
+        let look = app.drawing.look(index);
+        draw_entity(c, view, area, entity, width(index), look.color, broken(index));
     }
     // The box goes under what is selected and what it would take, so that
     // those keep their own colours inside it.
     if let Some(span) = app.selection_box() {
         draw_selection_box(c, view, area, &span, app.layout.scale);
     }
-    for entity in app.commands.selection().iter().filter_map(|&index| app.drawing.entities.get(index)) {
-        draw_entity(c, view, area, entity, 2.0, SELECTED, None);
+    // Selected and marked objects are a pixel wider than they are drawn
+    // otherwise, over the same dashes.
+    let wider = |index: usize| width(index) + 1.0;
+    for &index in app.commands.selection().iter().filter(|index| **index < app.drawing.entities.len() && seen(index)) {
+        draw_entity(c, view, area, &app.drawing.entities[index], wider(index), SELECTED, broken(index));
     }
     for index in app.marked() {
-        draw_entity(c, view, area, &app.drawing.entities[index], 2.0, MARKED, None);
+        draw_entity(c, view, area, &app.drawing.entities[index], wider(index), MARKED, broken(index));
     }
     // What a click would cut off is marked; what it would add is dashed,
     // like anything else a click would draw.
     match app.piece() {
-        Some((piece, false)) => draw_entity(c, view, area, &piece, 2.0, MARKED, None),
-        Some((piece, true)) => draw_entity(c, view, area, &piece, 1.0, PREVIEW, Some(Dash { on: 6.0, off: 4.0 })),
+        Some((piece, false)) => draw_entity(c, view, area, &piece, 2.0, MARKED, Broken::No),
+        Some((piece, true)) => draw_entity(c, view, area, &piece, 1.0, PREVIEW, RUBBER_BAND),
         None => {}
     }
 
@@ -249,13 +313,13 @@ fn draw_drawing_area(c: &mut Canvas, app: &App) {
         // point of the command out past the edge of the view.
         if let (By::Polar(deg), Some(from)) = (aim.by, app.commands.anchor()) {
             let far = from.dist(view.center) + (view.w + view.h) / view.scale;
-            c.line(screen(from), screen(from.polar(far, deg)), 1.0, GUIDE, Some(Dash { on: 4.0, off: 4.0 }));
+            c.line(screen(from), screen(from.polar(far, deg)), 1.0, GUIDE, Some(Dash::even(4.0, 4.0)));
         }
         // The rubber band goes to the point a click would give, which is
         // not the mouse when a snap, ortho, a guide or the grid has a say.
         let carried = app.commands.carried(aim.point, &app.drawing);
         for shape in app.commands.preview(aim.point).iter().chain(&carried) {
-            draw_entity(c, view, area, shape, 1.0, PREVIEW, Some(Dash { on: 6.0, off: 4.0 }));
+            draw_entity(c, view, area, shape, 1.0, PREVIEW, RUBBER_BAND);
         }
         let arm = 10 * s;
         let (x, y) = (pixel(m.0), pixel(m.1));
@@ -347,6 +411,195 @@ fn draw_panel(c: &mut Canvas, app: &App) {
     c.clear_clip();
 }
 
+/// A filled disc of radius `r` about the middle of pixel `cx`, `cy`.
+fn disc(c: &mut Canvas, cx: i32, cy: i32, r: i32, color: u32) {
+    for dy in -r..=r {
+        let half = (((r * r - dy * dy) as f64).sqrt() + 0.25) as i32;
+        c.hline(cx - half, cx + half + 1, cy + dy, color);
+    }
+}
+
+/// The lamp of the layer panel: a disc for a layer that is on, a ring for
+/// one that is off.
+fn draw_lamp(c: &mut Canvas, cell: Rect, on: bool, s: i32) {
+    let (cx, cy) = ((cell.x0 + cell.x1) / 2, (cell.y0 + cell.y1) / 2);
+    disc(c, cx, cy, 3 * s, if on { LAMP_ON } else { ICON_UNSET });
+    if !on {
+        disc(c, cx, cy, 2 * s, PANEL);
+    }
+}
+
+/// The snowflake: three strokes through one point.
+fn draw_snowflake(c: &mut Canvas, cell: Rect, frozen: bool, s: i32) {
+    let (cx, cy) = ((cell.x0 + cell.x1) as f64 / 2.0, (cell.y0 + cell.y1) as f64 / 2.0);
+    let (color, arm) = (if frozen { FROZEN } else { ICON_UNSET }, 3.5 * s as f64);
+    for deg in [90.0f64, 30.0, 150.0] {
+        let (dx, dy) = (arm * deg.to_radians().cos(), arm * deg.to_radians().sin());
+        c.line((cx - dx, cy - dy), (cx + dx, cy + dy), s as f64, color, None);
+    }
+}
+
+/// The padlock: shut for a locked layer; for any other its shackle is
+/// lifted clear of the body on one side.
+fn draw_padlock(c: &mut Canvas, cell: Rect, locked: bool, s: i32) {
+    let (cx, cy) = ((cell.x0 + cell.x1) / 2, (cell.y0 + cell.y1) / 2);
+    let color = if locked { LOCKED } else { ICON_UNSET };
+    let body = Rect::new(cx - 3 * s, cy - s / 2, 6 * s + 1, 4 * s);
+    c.fill_rect(body, color);
+    let top = body.y0 - if locked { 3 * s } else { 4 * s };
+    let (left, right) = (cx - 2 * s, cx + 2 * s);
+    c.fill_rect(Rect { x0: left, y0: top, x1: right + s, y1: top + s }, color);
+    c.fill_rect(Rect { x0: left, y0: top, x1: left + s, y1: body.y0 }, color);
+    c.fill_rect(Rect { x0: right, y0: top, x1: right + s, y1: body.y0 - if locked { 0 } else { 2 * s } }, color);
+}
+
+/// The layer panel: one row for each layer, with the mark of the current
+/// one, a line in its colour, lineweight and line type, its name, and its lamp,
+/// snowflake and padlock.
+fn draw_layers(c: &mut Canvas, app: &App) {
+    let l = app.layout;
+    let (area, s) = (l.layers, l.scale);
+    if area.w() == 0 {
+        return;
+    }
+    c.set_clip(area);
+    c.fill_rect(area, PANEL);
+    c.vline(area.x0, area.y0, area.y1, PANEL_EDGE);
+    let text_y = |row_top: i32| row_top + (l.line_h - font::GLYPH_H as i32 * s) / 2;
+    let top = area.y0 + l.pad / 2 + 1;
+    c.text(area.x0 + 1 + l.pad, text_y(top), &app.layer_heading(), TEXT_STATUS_DIM, s);
+    c.hline(area.x0 + 1, area.x1, top + l.line_h - 1, PANEL_EDGE);
+    for row in app.layer_rows() {
+        let layer = &app.drawing.layers[row.layer];
+        let current = row.layer == app.drawing.current;
+        if current {
+            c.fill_rect(Rect { y1: row.row.y1 - 1, ..row.row }, PROMPT_ROW);
+            // An arrowhead pointing at the layer new shapes land on.
+            let (x, mid) = (row.mark.x0, (row.mark.y0 + row.mark.y1) / 2);
+            for step in 0..3 * s {
+                c.vline(x + step, mid - (3 * s - step), mid + (3 * s - step) + 1, TEXT_PROMPT);
+            }
+        }
+        // The sample is drawn as the layer's objects are, on the drawing's own background.
+        c.fill_rect(Rect { x0: row.sample.x0, y0: row.sample.y0 + s, x1: row.sample.x1, y1: row.sample.y1 - s - 1 }, BACKGROUND);
+        let mid = (row.sample.y0 + row.sample.y1) as f64 / 2.0;
+        let ends = ((row.sample.x0 + 2 * s) as f64, (row.sample.x1 - 2 * s) as f64);
+        // (at its lineweight even while the drawing shows none: the panel is where they can still be told apart)
+        let wide = layer.weight.pixels();
+        c.line((ends.0, mid), (ends.1, mid), wide, layer.color, layer.line_type.sample(ends.1 - ends.0, wide, false));
+        let color = match (current, layer.seen()) {
+            (true, _) => TEXT_INPUT,
+            (false, true) => TEXT_STATUS,
+            (false, false) => TEXT_STATUS_DIM,
+        };
+        c.text(row.name.x0, text_y(row.row.y0), head(&layer.name, row.name.w(), s), color, s);
+        draw_lamp(c, row.on, layer.on, s);
+        draw_snowflake(c, row.frozen, layer.frozen, s);
+        draw_padlock(c, row.locked, layer.locked, s);
+    }
+    // The buttons at the foot, each in a box; the one whose question is
+    // being asked is lit until it is answered.
+    let lit = app.commands.layer_button_lit();
+    for (button, rect) in app.layer_buttons() {
+        let on = lit == Some(button);
+        let (edge, ink) = if on { (TEXT_PROMPT, TEXT_INPUT) } else { (PANEL_EDGE, TEXT_STATUS) };
+        // The box clears the tallest and the deepest letters by a pixel.
+        let frame = Rect { y0: rect.y0 + 1, y1: rect.y1 - 1, ..rect };
+        if on {
+            c.fill_rect(frame, PROMPT_ROW);
+        }
+        c.hline(frame.x0, frame.x1, frame.y0, edge);
+        c.hline(frame.x0, frame.x1, frame.y1 - 1, edge);
+        c.vline(frame.x0, frame.y0, frame.y1, edge);
+        c.vline(frame.x1 - 1, frame.y0, frame.y1, edge);
+        let label = button.label();
+        let x = (rect.x0 + rect.x1 - label.len() as i32 * font::ADVANCE as i32 * s) / 2 + s / 2;
+        c.text(x, text_y(rect.y0), label, ink, s);
+    }
+    c.clear_clip();
+}
+
+/// An arrowhead in the middle of `cell`, pointing right or left.
+fn draw_arrowhead(c: &mut Canvas, cell: Rect, right: bool, color: u32, s: i32) {
+    let (mid_x, mid_y) = ((cell.x0 + cell.x1) / 2, (cell.y0 + cell.y1) / 2);
+    let long = 3 * s;
+    for step in 0..long {
+        // The column `step` from the blunt end is that much shorter each way.
+        let x = if right { mid_x - long / 2 + step } else { mid_x + long / 2 - step };
+        c.vline(x, mid_y - (long - step), mid_y + (long - step) + 1, color);
+    }
+}
+
+/// The properties panel: what the selection has of layer, colour, line
+/// type, lineweight and line type scale. `bylayer` where each object takes its
+/// layer's, `varies` where the objects differ, and the value brightest
+/// where it is the objects' own. Beside it a patch of the colour, or a line of the line
+/// type or the width, when all of the selection is drawn with the same;
+/// and before and after it the arrowheads that step through the choices.
+fn draw_props(c: &mut Canvas, app: &App) {
+    let l = app.layout;
+    let (area, s) = (l.props, l.scale);
+    if area.h() == 0 {
+        return;
+    }
+    c.set_clip(area);
+    c.fill_rect(area, PANEL);
+    c.vline(area.x0, area.y0, area.y1, PANEL_EDGE);
+    c.hline(area.x0, area.x1, area.y0, PANEL_EDGE);
+    let text_y = |row_top: i32| row_top + (l.line_h - font::GLYPH_H as i32 * s) / 2;
+    let top = area.y0 + l.pad / 2 + 1;
+    c.text(area.x0 + 1 + l.pad, text_y(top), &app.prop_heading(), TEXT_STATUS_DIM, s);
+    c.hline(area.x0 + 1, area.x1, top + l.line_h - 1, PANEL_EDGE);
+    let summary = Summary::of(&app.drawing, &app.commands.chosen(&app.drawing));
+    // What a sample line is drawn in: the colour of the selection if it
+    // has one, and otherwise the colour of the text.
+    let ink = summary.look_color.all().unwrap_or(TEXT_STATUS);
+    for row in app.prop_rows() {
+        c.text(row.label.x0, text_y(row.row.y0), row.prop.label(), TEXT_STATUS_DIM, s);
+        if summary.count == 0 {
+            continue;
+        }
+        let value = summary.value(row.prop, &app.drawing);
+        let color = match value.as_str() {
+            VARIES => TEXT_STATUS_DIM,
+            BYLAYER => TEXT_STATUS,
+            // A line type scale of 1 is no more an object's own than `bylayer` is.
+            "1" if row.prop == Prop::Scale => TEXT_STATUS,
+            _ => TEXT_INPUT,
+        };
+        // The name of a layer may run on over where the others have their sample.
+        let room = if row.prop == Prop::Layer { row.sample.x1 - row.value.x0 } else { row.value.w() };
+        c.text(row.value.x0, text_y(row.row.y0), head(&value, room, s), color, s);
+        draw_arrowhead(c, row.back, false, MORE_MARK, s);
+        draw_arrowhead(c, row.on, true, MORE_MARK, s);
+        let patch = Rect { x0: row.sample.x0, y0: row.sample.y0 + s, x1: row.sample.x1, y1: row.sample.y1 - s - 1 };
+        let mid = (row.sample.y0 + row.sample.y1) as f64 / 2.0;
+        let ends = ((row.sample.x0 + 2 * s) as f64, (row.sample.x1 - 2 * s) as f64);
+        match row.prop {
+            Prop::Layer | Prop::Scale => {}
+            Prop::Color => {
+                if let Some(rgb) = summary.look_color.all() {
+                    c.fill_rect(patch, BACKGROUND);
+                    c.fill_rect(Rect { x0: patch.x0 + 2 * s, y0: patch.y0 + 2 * s, x1: patch.x1 - 2 * s, y1: patch.y1 - 2 * s }, rgb);
+                }
+            }
+            Prop::Type => {
+                if let Some(kind) = summary.look_type.all() {
+                    c.fill_rect(patch, BACKGROUND);
+                    c.line((ends.0, mid), (ends.1, mid), 1.0, ink, kind.sample(ends.1 - ends.0, 1.0, false));
+                }
+            }
+            Prop::Weight => {
+                if let Some(weight) = summary.look_weight.all() {
+                    c.fill_rect(patch, BACKGROUND);
+                    c.line((ends.0, mid), (ends.1, mid), weight.pixels(), ink, None);
+                }
+            }
+        }
+    }
+    c.clear_clip();
+}
+
 /// The coordinate readout: the point a click would give (where an object
 /// snap, ortho, a polar guide or the snap grid puts it, otherwise the one
 /// under the mouse) and,
@@ -394,8 +647,9 @@ pub fn status_flags(app: &App) -> String {
 }
 
 /// The right-hand end of the status bar: how many objects the drawing has
-/// (a polyline counts once), the grid spacing, the zoom and the aids that
-/// are switched from how they start.
+/// (a polyline counts once), the grid spacing, the zoom, the line type
+/// scale if it is not 1, that lineweights are not shown if they are not,
+/// and the aids that are switched from how they start.
 pub fn status_summary(app: &App) -> String {
     let count = app.drawing.entities.len();
     let flags = status_flags(app);
@@ -403,8 +657,20 @@ pub fn status_summary(app: &App) -> String {
         0 => String::new(),
         n => format!(" ({n} selected)"),
     };
+    // The layer new shapes land on, once there is more than the one.
+    let layer = match app.drawing.layered() {
+        true => format!("layer {}   ", app.drawing.layers[app.drawing.current].name),
+        false => String::new(),
+    };
+    // The line type scale, once it is not the 1 of a new drawing.
+    let ltscale = match app.drawing.ltscale {
+        1.0 => String::new(),
+        scale => format!("   ltscale {}", fmt_exact(scale)),
+    };
+    // And that lineweights are not shown, while they are not.
+    let thin = if app.commands.lineweights { "" } else { "   lwdisplay off" };
     format!(
-        "{count} {}{selected}   grid {}   zoom {} px/unit{}{flags}",
+        "{layer}{count} {}{selected}   grid {}   zoom {} px/unit{ltscale}{thin}{}{flags}",
         if count == 1 { "object" } else { "objects" },
         grid_label(&app.view),
         fmt_sig(app.view.scale, 4),
@@ -434,6 +700,8 @@ fn draw_status(c: &mut Canvas, app: &App) {
 
 pub fn render(app: &App, c: &mut Canvas) {
     draw_drawing_area(c, app);
+    draw_layers(c, app);
+    draw_props(c, app);
     draw_panel(c, app);
     draw_status(c, app);
 }
@@ -441,7 +709,7 @@ pub fn render(app: &App, c: &mut Canvas) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{Button, Event};
+    use crate::app::{Button, Event, Layout};
 
     fn typed(app: &mut App, line: &str) {
         app.handle(Event::Text(line.to_string()));
@@ -1358,5 +1626,925 @@ mod tests {
         // the mouse leaves: nothing is shown
         app.handle(Event::MouseLeave);
         assert_eq!(count(&drawn(&app), area, PREVIEW), 0);
+    }
+
+    /// A 1280 x 800 window with layers A (red, 1 wide) and B (#80ff80, 3
+    /// wide) and a level line on each: object 1 on A at y = 13, object 2 on
+    /// B at y = 33, both from x = 12 to 62. B is the current layer.
+    fn two_layers() -> App {
+        let mut app = App::new(1280, 800, 2);
+        for line in ["layer new A red 0.25", "layer new B #80ff80 1.0", "layer set A", "line 12,13 62,13", "", "layer set B", "line 12,33 62,33", ""] {
+            typed(&mut app, line);
+        }
+        app
+    }
+
+    /// The pixel the world point `x`, `y` falls in.
+    fn pixel_of(app: &App, x: f64, y: f64) -> (i32, i32) {
+        let (sx, sy) = app.view.to_screen(Point::new(x, y));
+        (app.layout.drawing.x0 + sx.floor() as i32, app.layout.drawing.y0 + sy.floor() as i32)
+    }
+
+    const RED: u32 = 0xff5050;
+    const PALE_GREEN: u32 = 0x80ff80;
+
+    #[test]
+    fn objects_are_drawn_in_the_colour_and_lineweight_of_their_layer() {
+        let mut app = two_layers();
+        let area = app.layout.drawing;
+        let (ax, ay) = pixel_of(&app, 37.0, 13.0);
+        let (bx, by) = pixel_of(&app, 37.0, 33.0);
+        let c = drawn(&app);
+        // one pixel row of red, 200 long
+        assert_eq!([c.get(ax, ay - 1), c.get(ax, ay), c.get(ax, ay + 1)], [BACKGROUND, RED, BACKGROUND]);
+        assert_eq!(count(&c, area, RED), 200);
+        // the other is 1 mm, four pixels: three rows of its colour and a fainter one either side
+        assert_eq!([-3, -1, 0, 1, 3].map(|dy| c.get(bx, by + dy)), [BACKGROUND, PALE_GREEN, PALE_GREEN, PALE_GREEN, BACKGROUND]);
+        for dy in [-2, 2] {
+            assert!(![BACKGROUND, PALE_GREEN].contains(&c.get(bx, by + dy)), "half covered at {dy}");
+        }
+        assert_eq!(count(&c, Rect::new(bx - 20, by - 3, 40, 7), PALE_GREEN), 120);
+        assert_eq!(count(&c, area, crate::layer::WHITE), 0, "nothing is on layer 0");
+        // a new colour and a new width show at once
+        typed(&mut app, "layer color A cyan");
+        typed(&mut app, "layer lineweight A 0.5");
+        let c = drawn(&app);
+        assert_eq!(count(&c, area, RED), 0);
+        assert_eq!(count(&c, Rect::new(ax - 20, ay - 3, 40, 7), 0x40e0e0), 40, "two wide: one full row between two fainter");
+        assert_ne!(c.get(ax, ay - 1), BACKGROUND);
+        assert_ne!(c.get(ax, ay + 1), BACKGROUND);
+        typed(&mut app, "layer color A red");
+        typed(&mut app, "layer lineweight A 0.25");
+        // off, a layer is not drawn; nor frozen; on again and thawed, it is back
+        for (hide, show) in [("layer off A", "layer on A"), ("layer freeze A", "layer thaw A")] {
+            typed(&mut app, hide);
+            let c = drawn(&app);
+            assert_eq!(count(&c, area, RED), 0, "{hide}");
+            assert_eq!(c.get(ax, ay), BACKGROUND);
+            assert_eq!(c.get(bx, by), PALE_GREEN, "the other layer is still there");
+            typed(&mut app, show);
+            assert_eq!(count(&drawn(&app), area, RED), 200, "{show}");
+        }
+        // locked, it is drawn as before
+        typed(&mut app, "layer lock A");
+        assert_eq!(count(&drawn(&app), area, RED), 200);
+    }
+
+    #[test]
+    fn selected_and_marked_objects_are_a_pixel_wider_than_their_layer() {
+        let mut app = two_layers();
+        let (ax, ay) = pixel_of(&app, 37.0, 13.0);
+        let (bx, by) = pixel_of(&app, 37.0, 33.0);
+        typed(&mut app, "select all");
+        typed(&mut app, "");
+        let c = drawn(&app);
+        // the line of the 1-wide layer is 2 wide, as selected objects always were
+        assert_eq!(c.get(ax, ay), SELECTED);
+        assert_eq!(count(&c, Rect::new(ax - 20, ay - 4, 40, 9), SELECTED), 40);
+        // the line of the 3-wide layer is 4 wide: its three rows, and a fainter one either side
+        assert_eq!([-1, 0, 1].map(|dy| c.get(bx, by + dy)), [SELECTED; 3]);
+        assert_ne!(c.get(bx, by - 2), BACKGROUND);
+        assert_ne!(c.get(bx, by + 2), BACKGROUND);
+        assert_eq!(c.get(bx, by - 3), BACKGROUND);
+        assert_eq!(count(&c, app.layout.drawing, PALE_GREEN), 0, "none of the layer's own colour is left showing");
+        // selected on a layer that is then turned off, an object is not drawn at all
+        typed(&mut app, "layer off A");
+        let c = drawn(&app);
+        assert_eq!(c.get(ax, ay), BACKGROUND);
+        assert!(status_summary(&app).contains("(2 selected)"));
+        // the object a click would pick is marked the same way
+        app.handle(Event::Escape);
+        app.handle(Event::MouseMove { x: bx + 30, y: by + 3 });
+        let c = drawn(&app);
+        assert_eq!([-1, 0, 1].map(|dy| c.get(bx, by + dy)), [MARKED; 3]);
+        // but not one on a locked layer
+        typed(&mut app, "layer lock B");
+        assert_eq!(drawn(&app).get(bx, by), PALE_GREEN);
+    }
+
+    #[test]
+    fn the_status_bar_names_the_current_layer_once_there_are_layers() {
+        let mut app = App::new(1280, 800, 2);
+        typed(&mut app, "circle 0,0 5");
+        assert_eq!(status_summary(&app), "1 object   grid 10   zoom 4 px/unit");
+        typed(&mut app, "layer new HIDDEN");
+        assert_eq!(status_summary(&app), "layer 0   1 object   grid 10   zoom 4 px/unit");
+        typed(&mut app, "layer set HIDDEN");
+        assert_eq!(status_summary(&app), "layer HIDDEN   1 object   grid 10   zoom 4 px/unit");
+        // with the panel put away it is the only place that says
+        typed(&mut app, "layer panel off");
+        assert_eq!(status_summary(&app), "layer HIDDEN   1 object   grid 10   zoom 4 px/unit");
+        typed(&mut app, "layer set 0");
+        typed(&mut app, "layer delete HIDDEN");
+        assert_eq!(status_summary(&app), "1 object   grid 10   zoom 4 px/unit");
+    }
+
+    #[test]
+    fn the_layer_panel_shows_each_layer_as_it_stands() {
+        let mut app = two_layers();
+        let rows = app.layer_rows();
+        let (zero, a, b) = (rows[0], rows[1], rows[2]);
+        let panel = app.layout.layers;
+        let c = drawn(&app);
+        // its own background, an edge line down its left side, its heading
+        assert_eq!(c.get(panel.x0, 300), PANEL_EDGE);
+        assert_eq!(c.get(panel.x0 + 40, 300), PANEL);
+        assert_eq!(c.get(panel.x0 - 1, 300), BACKGROUND);
+        let mut alone = Canvas::new(200, 30);
+        alone.text(0, 0, "Layers", TEXT_STATUS_DIM, 2);
+        let letters = count(&alone, Rect::new(0, 0, 200, 30), TEXT_STATUS_DIM);
+        assert!(letters > 100);
+        assert_eq!(count(&c, Rect { y1: zero.row.y0, ..panel }, TEXT_STATUS_DIM), letters, "the heading, and nothing else in that colour");
+        // the sample of each layer: its colour, its width
+        let sample = |c: &Canvas, row: &crate::app::LayerRow, color: u32| count(c, row.sample, color);
+        // (28 pixels long; the heavy one has three full rows, with a little more at its ends)
+        assert_eq!((sample(&c, &a, RED), sample(&c, &b, PALE_GREEN), sample(&c, &zero, crate::layer::WHITE)), (28, 92, 28));
+        // the current layer: its row lit, an arrowhead before it, its name in the brightest text
+        assert_eq!(count(&c, b.mark, TEXT_PROMPT), 48, "six columns, from 13 pixels high down to 3");
+        assert_eq!(count(&c, a.mark, TEXT_PROMPT) + count(&c, zero.mark, TEXT_PROMPT), 0);
+        assert!(count(&c, b.row, PROMPT_ROW) > 5000 && count(&c, a.row, PROMPT_ROW) == 0);
+        assert!(count(&c, b.name, TEXT_INPUT) > 20 && count(&c, a.name, TEXT_INPUT) == 0);
+        assert!(count(&c, a.name, TEXT_STATUS) > 20 && count(&c, zero.name, TEXT_STATUS) > 20);
+        // every layer on, none frozen, none locked
+        for row in &rows {
+            assert_eq!(count(&c, row.on, LAMP_ON), 117, "a disc 13 across");
+            assert_eq!(count(&c, row.on, ICON_UNSET), 0);
+            assert!(count(&c, row.frozen, ICON_UNSET) > 30 && count(&c, row.frozen, FROZEN) == 0);
+            assert!(count(&c, row.locked, ICON_UNSET) > 100 && count(&c, row.locked, LOCKED) == 0);
+        }
+        // off: the lamp is a ring, and the name is dimmed
+        typed(&mut app, "layer off A");
+        let c = drawn(&app);
+        assert_eq!((count(&c, a.on, LAMP_ON), count(&c, a.on, ICON_UNSET)), (0, 117 - 53), "less a disc 9 across");
+        assert!(count(&c, a.name, TEXT_STATUS_DIM) > 20 && count(&c, a.name, TEXT_STATUS) == 0);
+        assert_eq!(count(&c, zero.on, LAMP_ON), 117, "the others are as they were");
+        // frozen: the snowflake is lit, and the name is dimmed though the lamp is on
+        typed(&mut app, "layer on A");
+        typed(&mut app, "layer freeze A");
+        let c = drawn(&app);
+        assert!(count(&c, a.frozen, FROZEN) > 30 && count(&c, a.frozen, ICON_UNSET) == 0);
+        assert_eq!(count(&c, a.on, LAMP_ON), 117);
+        assert!(count(&c, a.name, TEXT_STATUS_DIM) > 20);
+        // locked: the padlock is lit and shut, where it stood open with one leg of its shackle short of
+        // the body; the name is not dimmed
+        typed(&mut app, "layer thaw A");
+        let leg = ((a.locked.x0 + a.locked.x1) / 2 + 4, (a.locked.y0 + a.locked.y1) / 2 - 2);
+        let c = drawn(&app);
+        let open = count(&c, a.locked, ICON_UNSET);
+        assert_eq!(c.get(leg.0, leg.1), PANEL);
+        typed(&mut app, "layer lock A");
+        let c = drawn(&app);
+        assert_eq!((count(&c, a.locked, ICON_UNSET), count(&c, a.locked, LOCKED)), (0, open));
+        assert_eq!(c.get(leg.0, leg.1), LOCKED);
+        assert!(count(&c, a.name, TEXT_STATUS) > 20);
+        // nothing of the drawing shows through: a line that runs on under the panel stops at its edge
+        typed(&mut app, "line 0,60 400,60");
+        typed(&mut app, "");
+        let c = drawn(&app);
+        let (_, y) = pixel_of(&app, 0.0, 60.0);
+        assert_eq!(c.get(panel.x0 - 1, y), PALE_GREEN);
+        assert_eq!(c.get(panel.x0, y), PANEL_EDGE);
+        assert_eq!(count(&c, Rect { y0: b.row.y1, ..panel }, PALE_GREEN), 0);
+        // with the panel put away the drawing has the width again
+        typed(&mut app, "layer panel off");
+        let c = drawn(&app);
+        assert_eq!(c.get(panel.x0 + 40, y), PALE_GREEN);
+        assert_eq!(count(&c, Rect::new(0, 0, 1280, 612), PANEL), 0);
+    }
+
+    #[test]
+    fn the_layer_panel_says_which_layers_are_in_view_when_not_all_are() {
+        let mut app = App::new(1280, 322, 2);
+        for name in ["A", "B", "C", "D"] {
+            typed(&mut app, &format!("layer new {name} #80ff80 0.25"));
+        }
+        typed(&mut app, "layer set D");
+        // three rows: 0, A and B. D, the current layer, is out of view, so no row is lit
+        let c = drawn(&app);
+        let panel = app.layout.layers;
+        assert_eq!(app.layer_rows().len(), 3);
+        assert_eq!(count(&c, panel, TEXT_PROMPT), 0);
+        let wide = text_width("Layers 1 to 3 of 5", 2);
+        let lit = |c: &Canvas, x0: i32, x1: i32| count(c, Rect { x0, y0: 0, x1, y1: 26 }, TEXT_STATUS_DIM);
+        assert!(lit(&c, panel.x0 + 7 + wide - 12, panel.x0 + 7 + wide) > 0, "the heading runs to its last character");
+        assert_eq!(lit(&c, panel.x0 + 7 + wide, panel.x1), 0);
+        app.handle(Event::MouseMove { x: panel.x0 + 50, y: 50 });
+        app.handle(Event::Wheel { notches: -2.0 });
+        let c = drawn(&app);
+        assert_eq!(count(&c, app.layer_rows()[2].mark, TEXT_PROMPT), 48, "scrolled to the end, the last row is the current layer");
+        // nothing is drawn below the last row that fits
+        assert_eq!(count(&c, Rect { y0: app.layer_rows()[2].row.y1, ..panel }, PALE_GREEN), 0);
+    }
+
+    #[test]
+    fn the_layer_panel_has_its_buttons_at_the_foot_and_lights_the_one_that_is_asking() {
+        let mut app = App::new(1280, 800, 2);
+        typed(&mut app, "layer new A #80ff80 0.25");
+        let c = drawn(&app);
+        let buttons = app.layer_buttons();
+        // each label in its box, in the grey of the panel's text; nothing is lit
+        for (button, rect) in &buttons {
+            let label = text_width(button.label(), 2);
+            assert!(label <= rect.w() - 4, "{} fits its box", button.label());
+            assert!(count(&c, *rect, TEXT_STATUS) > 20 * button.label().len(), "{} is written", button.label());
+            // the box: a line along the top and the bottom and up each side
+            assert_eq!(count(&c, *rect, PANEL_EDGE), 2 * rect.w() as usize + 2 * (rect.h() as usize - 2 - 2));
+            assert_eq!(count(&c, *rect, TEXT_PROMPT) + count(&c, *rect, TEXT_INPUT), 0);
+        }
+        // between two boxes, and between the last and the edge of the panel, there is the panel
+        let gap = Rect { x0: buttons[0].1.x1, x1: buttons[1].1.x0, ..buttons[0].1 };
+        assert!(gap.w() > 0 && count(&c, gap, PANEL) == (gap.w() * gap.h()) as usize);
+        // Delete asked: its box is edged in the colour of the prompt and its label is bright;
+        // the other two are as they were
+        typed(&mut app, "layer delete");
+        let c = drawn(&app);
+        for (button, rect) in &buttons {
+            let lit = *button == crate::commands::LayerButton::Delete;
+            assert_eq!(count(&c, *rect, TEXT_PROMPT) > 0, lit, "{}", button.label());
+            assert_eq!(count(&c, *rect, TEXT_INPUT) > 0, lit, "{}", button.label());
+            assert_eq!(count(&c, *rect, TEXT_STATUS) > 0, !lit, "{}", button.label());
+        }
+        // answered, it goes out
+        typed(&mut app, "A");
+        let c = drawn(&app);
+        assert_eq!(buttons.iter().map(|(_, rect)| count(&c, *rect, TEXT_PROMPT)).sum::<usize>(), 0);
+        assert!(app.layer_buttons().is_empty(), "with layer A gone the panel is too");
+    }
+
+    /// Whether something drawn in red is at the point `at` of the drawing
+    /// area, given in continuous pixels: the pixel there or one next to it
+    /// is at least half red. Nothing else on the screen is that red but the
+    /// X axis, which the scenes below keep clear of.
+    fn red_at(c: &Canvas, area: Rect, at: (f64, f64)) -> bool {
+        let (x, y) = (area.x0 + at.0.floor() as i32, area.y0 + at.1.floor() as i32);
+        (-1..=1).any(|dy| (-1..=1).any(|dx| area.contains(x + dx, y + dy) && c.get(x + dx, y + dy) >> 16 > 0x70))
+    }
+
+    /// The lengths, in pixels, of what is drawn and what is not along row
+    /// `y` of the drawing area between two columns, the first of them drawn.
+    fn runs(c: &Canvas, y: i32, x0: i32, x1: i32) -> Vec<i32> {
+        let lit = |x: i32| c.get(x, y) >> 16 > 0x70;
+        let mut out = vec![0];
+        let mut on = true;
+        for x in x0..x1 {
+            if lit(x) != on {
+                on = !on;
+                out.push(0);
+            }
+            *out.last_mut().unwrap() += 1;
+        }
+        out
+    }
+
+    /// A window with one layer, red and one pixel wide, of the line type
+    /// given, and that layer the current one.
+    fn typed_layer(kind: &str) -> App {
+        let mut app = App::new(1280, 800, 2);
+        typed(&mut app, &format!("layer new A red 0.25 {kind}"));
+        typed(&mut app, "layer set A");
+        app
+    }
+
+    #[test]
+    fn a_hidden_line_is_dashes_and_a_centre_line_long_and_short_ones_in_turn() {
+        // 50 units at 4 pixels a unit: 200 pixels
+        let mut app = typed_layer("hidden");
+        typed(&mut app, "line 12,13 62,13");
+        typed(&mut app, "");
+        let (x0, y) = pixel_of(&app, 12.0, 13.0);
+        let c = drawn(&app);
+        // 5 rounds of 9 units and a dash of 6 are 51 units: each a little shorter, to end
+        // the line with a whole dash. Dashes of 5.9 units, 23.5 pixels, and gaps of half that.
+        let parts = runs(&c, y, x0, x0 + 200);
+        assert_eq!(parts.len(), 11, "{parts:?}");
+        assert!(parts.iter().step_by(2).all(|dash| (23..=24).contains(dash)), "{parts:?}");
+        assert!(parts.iter().skip(1).step_by(2).all(|gap| (11..=12).contains(gap)), "{parts:?}");
+        assert_eq!(parts.iter().sum::<i32>(), 200);
+        assert_eq!((c.get(x0, y), c.get(x0 + 199, y)), (RED, RED), "a whole dash at each end");
+        assert_eq!((c.get(x0 - 1, y), c.get(x0 + 200, y)), (BACKGROUND, BACKGROUND));
+        // the same line as a centre line: 2 rounds of 24 units and a long dash of 15 are 63,
+        // so each is a fifth shorter: long, short, long, short, long
+        typed(&mut app, "layer type A centre");
+        let c = drawn(&app);
+        let parts = runs(&c, y, x0, x0 + 200);
+        assert_eq!(parts.len(), 9, "{parts:?}");
+        for (i, part) in parts.iter().enumerate() {
+            let want = if i % 4 == 0 { 47..=48 } else { 9..=10 };
+            assert!(want.contains(part), "part {i} of {parts:?}");
+        }
+        // back to continuous, it is whole again
+        typed(&mut app, "layer type A continuous");
+        assert_eq!(runs(&drawn(&app), y, x0, x0 + 200), [200]);
+    }
+
+    /// The dashes and gaps along the level line from x = `from` to `to`
+    /// at y = 13, as the window shows them: their lengths in pixels, the
+    /// first of them a dash.
+    fn along(app: &App, from: f64, to: f64) -> Vec<i32> {
+        let (x0, y) = pixel_of(app, from, 13.0);
+        runs(&drawn(app), y, x0, pixel_of(app, to, 13.0).0)
+    }
+
+    #[test]
+    fn an_object_has_the_same_dashes_at_any_zoom() {
+        // A hidden line 200 units long: 22 rounds of 9 units and a dash are 204, so each
+        // dash is 5.88 units and each gap 2.94, and there are 23 dashes.
+        let mut app = typed_layer("hidden");
+        typed(&mut app, "line 0,13 200,13");
+        typed(&mut app, "");
+        app.view.center = Point::new(100.0, 13.0);
+        let laid = app.drawing.layers[1].line_type.laid(200.0, false, 1.0, 1.0).unwrap();
+        assert_eq!(laid.dashes, 23);
+        // from the closest that shows the whole of it to the farthest that still shows gaps
+        for scale in [4.5, 3.0, 1.7, 1.0, 0.7] {
+            app.view.scale = scale;
+            let parts = along(&app, 0.0, 200.0);
+            assert_eq!(parts.len(), 45, "23 dashes and the 22 gaps between them at {scale}: {parts:?}");
+            // (a pixel a dash only partly covers counts as part of it)
+            let near = |part: &i32, units: f64| (*part as f64 - units * scale).abs() <= 1.5;
+            assert!(parts.iter().step_by(2).all(|dash| near(dash, laid.round[0])), "dashes at {scale}: {parts:?}");
+            assert!(parts.iter().skip(1).step_by(2).all(|gap| near(gap, laid.round[1])), "gaps at {scale}: {parts:?}");
+        }
+        // closer in, what is in the window is the same dashes larger: the 12th of them is
+        // in the middle of the line and the 6th gap ends 50 units along it
+        for scale in [37.3, 1e3, 1e5, crate::view::MAX_SCALE] {
+            app.view.scale = scale;
+            let c = drawn(&app);
+            let lit = |x: f64| red_at(&c, app.layout.drawing, app.view.to_screen(Point::new(x, 13.0)));
+            assert!(lit(100.0), "the middle dash at {scale}");
+            app.view.center = Point::new(6.0 * (laid.round[0] + laid.round[1]) - laid.round[1] / 2.0, 13.0);
+            let c = drawn(&app);
+            let dark = !red_at(&c, app.layout.drawing, app.view.to_screen(app.view.center));
+            assert!(dark, "the middle of the sixth gap at {scale}");
+            app.view.center = Point::new(100.0, 13.0);
+        }
+    }
+
+    #[test]
+    fn seen_from_too_far_off_a_broken_line_is_drawn_whole() {
+        // The gaps of the same line are 2.94 units: under 0.68 pixels a unit they would be
+        // less than 2 pixels, and the line is drawn unbroken.
+        let mut app = typed_layer("hidden");
+        // well above the X axis, which this far out would otherwise be in the same row of pixels
+        typed(&mut app, "line 0,5000 200,5000");
+        typed(&mut app, "");
+        app.view.center = Point::new(100.0, 5000.0);
+        let laid = app.drawing.layers[1].line_type.laid(200.0, false, 1.0, 1.0).unwrap();
+        assert!((laid.solid_below - 0.68).abs() < 1e-9, "{}", laid.solid_below);
+        let parts = |app: &App| {
+            let (x0, y) = pixel_of(app, 0.0, 5000.0);
+            runs(&drawn(app), y, x0, pixel_of(app, 200.0, 5000.0).0).len()
+        };
+        for (scale, want) in [(0.7, 45), (0.681, 45), (0.679, 1), (0.5, 1), (0.01, 1)] {
+            app.view.scale = scale;
+            assert_eq!(parts(&app), want, "at {scale}");
+        }
+        // a heavier line gives up sooner: its gaps have to be half its width, here 4 of
+        // the 8 pixels that 2 mm is drawn with
+        typed(&mut app, "layer lineweight A 2.0");
+        for (scale, want) in [(1.37, 45), (1.35, 1)] {
+            app.view.scale = scale;
+            assert_eq!(parts(&app), want, "2 mm at {scale}");
+        }
+        // unless lineweights are not shown: one pixel wide, it goes as a light line does
+        typed(&mut app, "lwdisplay off");
+        for (scale, want) in [(0.681, 45), (0.679, 1)] {
+            app.view.scale = scale;
+            assert_eq!(parts(&app), want, "2 mm, drawn thin, at {scale}");
+        }
+        typed(&mut app, "lwdisplay on");
+        // and one with larger dashes later: at a scale of 4, at a quarter of the zoom
+        typed(&mut app, "layer lineweight A 0.25");
+        typed(&mut app, "ltscale 4");
+        let dashes = app.drawing.look(0).line_type.laid(200.0, false, 4.0, 1.0).unwrap();
+        assert_eq!(dashes.dashes, 6);
+        assert!((dashes.round[0] - 200.0 / 8.5).abs() < 1e-9 && (dashes.round[1] - 100.0 / 8.5).abs() < 1e-9, "{:?}", dashes.round);
+        for (scale, want) in [(0.18, 11), (0.16, 1)] {
+            app.view.scale = scale;
+            assert_eq!(parts(&app), want, "ltscale 4 at {scale}");
+        }
+    }
+
+    #[test]
+    fn the_line_type_scale_of_the_drawing_and_of_an_object_make_the_dashes_longer() {
+        // Two hidden lines of 200 units, one above the other, at 4 pixels a unit.
+        let mut app = typed_layer("hidden");
+        for line in ["line 0,13 200,13", "", "line 0,33 200,33", ""] {
+            typed(&mut app, line);
+        }
+        app.view.center = Point::new(100.0, 23.0);
+        let upper = |app: &App| {
+            let (x0, y) = pixel_of(app, 0.0, 33.0);
+            runs(&drawn(app), y, x0, pixel_of(app, 200.0, 33.0).0)
+        };
+        assert_eq!((along(&app, 0.0, 200.0).len(), upper(&app).len()), (45, 45));
+        // twice the scale: 10 rounds of 18 and a dash of 12 are 192, so 11 dashes of 12.5
+        // units, 50 pixels, on both
+        typed(&mut app, "ltscale 2");
+        let parts = along(&app, 0.0, 200.0);
+        assert_eq!((parts.len(), upper(&app).len()), (21, 21));
+        assert!(parts.iter().step_by(2).all(|dash| (49..=51).contains(dash)), "{parts:?}");
+        assert!(parts.iter().skip(1).step_by(2).all(|gap| (24..=26).contains(gap)), "{parts:?}");
+        // the lower one at half of that of its own: as it was at 1; the upper one as it is
+        for line in ["select 100,13", "", "properties scale 0.5", "select none"] {
+            typed(&mut app, line);
+        }
+        app.handle(Event::Escape);
+        assert_eq!((app.drawing.look(0).scale, app.drawing.look(1).scale), (1.0, 2.0));
+        assert_eq!((along(&app, 0.0, 200.0).len(), upper(&app).len()), (45, 21));
+        // the drawing's back to 1: the lower one at half, the upper one at 1
+        typed(&mut app, "ltscale 1");
+        assert_eq!((along(&app, 0.0, 200.0).len(), upper(&app).len()), (89, 45));
+        // the status bar says what the scale is while it is not 1
+        assert!(!status_summary(&app).contains("ltscale"));
+        typed(&mut app, "ltscale 0.25");
+        assert!(status_summary(&app).ends_with("px/unit   ltscale 0.25"), "{}", status_summary(&app));
+    }
+
+    #[test]
+    fn panning_moves_the_dashes_with_the_line() {
+        // a line far longer than the window, so that what is in view is cut out of it
+        let mut app = typed_layer("hidden");
+        typed(&mut app, "line -1000,13 1000,13");
+        typed(&mut app, "");
+        let area = app.layout.drawing;
+        let y = pixel_of(&app, 0.0, 13.0).1;
+        let row = |app: &App| -> Vec<u32> {
+            let c = drawn(app);
+            (area.x0..area.x1).map(|x| c.get(x, y)).collect()
+        };
+        let before = row(&app);
+        let dashes = before.windows(2).filter(|pair| pair[0] != RED && pair[1] == RED).count();
+        // 233 units of it are in the window, 9 to a round
+        assert!((25..=27).contains(&dashes), "{dashes} dashes across the window");
+        app.view.pan_px(37.0, 0.0);
+        let after = row(&app);
+        // the grid moves too, by whole pixels, so the whole row does
+        assert_eq!(after[37..], before[..before.len() - 37]);
+    }
+
+    /// Checks a polyline on the screen against the pattern fitted to its
+    /// whole length: walking along it a quarter of a pixel at a time,
+    /// through its corners and round its arcs, the screen is red wherever
+    /// the pattern is well inside a dash and not red in the middle of each
+    /// gap. Returns how many dashes were walked through, and at how many
+    /// places a gap was looked at.
+    fn follows_one_pattern(app: &App, index: usize) -> (usize, usize) {
+        let Entity::Polyline { verts, closed } = &app.drawing.entities[index] else { panic!("not a polyline") };
+        let area = app.layout.drawing;
+        let c = drawn(app);
+        let scale = app.view.scale;
+        let look = app.drawing.look(index);
+        let units = app.drawing.entities[index].length();
+        let length = units * scale;
+        let dash = look.line_type.on_screen(units, *closed, look.scale, scale, look.weight.pixels()).expect("dashes");
+        let sides = if *closed { verts.len() } else { verts.len() - 1 };
+        let (mut run, mut dashes, mut was_in, mut gaps) = (0.0, 0, false, 0);
+        for i in 0..sides {
+            let (from, to) = (verts[i], verts[(i + 1) % verts.len()].p);
+            let arc = (from.bulge != 0.0).then(|| crate::geom::bulge_arc(from.p, to, from.bulge));
+            let side = match arc {
+                Some((_, radius, start, end)) => radius * crate::geom::sweep(start, end).to_radians(),
+                None => from.p.dist(to),
+            } * scale;
+            let steps = (side * 4.0) as usize;
+            for step in 0..=steps {
+                let part = step as f64 / (side * 4.0);
+                let world = match arc {
+                    // counterclockwise from its start for a side that turns left, back from its end for one that turns right
+                    Some((center, radius, start, end)) => {
+                        let turn = crate::geom::sweep(start, end);
+                        center.polar(radius, if from.bulge > 0.0 { start + part * turn } else { end - part * turn })
+                    }
+                    None => Point::new(from.p.x + (to.x - from.p.x) * part, from.p.y + (to.y - from.p.y) * part),
+                };
+                let at = app.view.to_screen(world);
+                // closer in than the window can show all of it, only what is in the window is looked at
+                if !Rect::new(2, 2, area.w() - 4, area.h() - 4).contains(at.0.floor() as i32, at.1.floor() as i32) {
+                    continue;
+                }
+                let depth = dash.inside(run + part * side, length);
+                if depth > 1.5 {
+                    assert!(red_at(&c, area, at), "no dash at {world:?}, {} pixels along side {}", part * side, i + 1);
+                    dashes += !was_in as usize;
+                    was_in = true;
+                } else if depth < 0.0 {
+                    was_in = false;
+                    // Well into a gap nothing reaches the pixel, not even a dash
+                    // that begins just round a corner.
+                    if depth < -2.4 {
+                        let (x, y) = (area.x0 + at.0.floor() as i32, area.y0 + at.1.floor() as i32);
+                        assert!(c.get(x, y) >> 16 <= 0x70, "no gap at {world:?}, {} pixels along side {}", part * side, i + 1);
+                        gaps += 1;
+                    }
+                }
+            }
+            run += side;
+        }
+        (dashes, gaps)
+    }
+
+    #[test]
+    fn the_pattern_runs_on_round_the_corners_of_a_polyline() {
+        // Each of these at 4 pixels a unit, at a zoom that puts corners in other places of
+        // the pattern, and closer in.
+        let shapes = [
+            // two corners, the sides 31.4, 17 and 23.1 long: no side a whole number of rounds
+            ("an open polyline", "hidden", "pl 12.3,13.2 @31.4,0 @0,17 @-23.1,0", false),
+            ("a centre line with corners", "centre", "pl 12.3,13.2 @31.4,0 @0,17 @-23.1,0", false),
+            // a sloping zigzag
+            ("a zigzag", "hidden", "pl 12,13 @17,9 @11,-9 @13,21 @9,-14", false),
+            // a groove with a round end, and the same from the other end, round which it turns right
+            // (its two straight sides of different lengths, or an arc laid from the wrong
+            // end would look the same)
+            ("a round end", "hidden", "pl 12,13 @30,0 a @0,16 l @-19,0", false),
+            ("a round end the other way", "hidden", "pl 12,29 @30,0 a @0,-16 l @-19,0", false),
+            ("a round end, centre", "center", "pl 12,29 @30,0 a @0,-16 l @-19,0", false),
+            // closed: a rectangle and a slot
+            ("a rectangle", "hidden", "rect 12.5,13.5 @33,19", true),
+            ("a slot", "hidden", "pl 20,13 @24,0 a @0,16 l @-24,0 a close", true),
+            ("a slot, centre", "centre", "pl 20,13 @24,0 a @0,16 l @-24,0 a close", true),
+        ];
+        for (name, kind, shape, closed) in shapes {
+            let mut looked = 0;
+            for zoom in [1.0, 0.61, 3.7, 11.3] {
+                let mut app = typed_layer(kind);
+                typed(&mut app, shape);
+                typed(&mut app, "");
+                assert!(matches!(&app.drawing.entities[0], Entity::Polyline { closed: is, .. } if *is == closed), "{name}");
+                app.view.center = app.drawing.entities[0].bounds().center();
+                app.view.scale = 4.0 * zoom;
+                let (dashes, gaps) = follows_one_pattern(&app, 0);
+                looked += gaps;
+                // as many dashes as the whole length takes, whatever the zoom: not a dash
+                // more for the corners
+                let line_type = app.drawing.layers[1].line_type;
+                let want = line_type.laid(app.drawing.entities[0].length(), closed, 1.0, 1.0).unwrap().dashes;
+                // the dash a closed outline begins in is met again at the end of the walk
+                if zoom < 10.0 {
+                    assert!(dashes == want + closed as usize, "{name} at {zoom}: {dashes} dashes, not {want}");
+                }
+            }
+            assert!(looked > 100, "{name}: {looked} places in gaps");
+        }
+    }
+
+    #[test]
+    fn a_polyline_drawn_from_its_other_end_has_the_same_dashes() {
+        // A groove with a round end and one side shorter than the other, from the bottom
+        // round to the top and from the top round to the bottom: the arc turns left in one
+        // and right in the other.
+        let picture = |shape: &str| {
+            let mut app = typed_layer("hidden");
+            typed(&mut app, shape);
+            typed(&mut app, "");
+            drawn(&app)
+        };
+        let (one, other) = (picture("pl 0,52 @52,0 a @0,16 l @-30,0"), picture("pl 22,68 @30,0 a @0,-16 l @-52,0"));
+        let area = App::new(1280, 800, 2).layout.drawing;
+        let far = |a: u32, b: u32| (0..3).any(|ch| ((a >> (8 * ch)) & 0xff).abs_diff((b >> (8 * ch)) & 0xff) > 4);
+        let mut differing = 0;
+        for y in area.y0..area.y1 {
+            for x in area.x0..area.x1 - Layout::layers_w(2) {
+                differing += far(one.get(x, y), other.get(x, y)) as usize;
+            }
+        }
+        assert_eq!(differing, 0);
+        assert!(count(&one, area, RED) > 200);
+    }
+
+    #[test]
+    fn circles_and_arcs_take_a_whole_number_of_dashes() {
+        // A circle of radius 20 is 125.66 units round: 14 rounds of 8.98. An arc of a
+        // quarter of it is 31.42 long: 3 rounds and a dash, 4 dashes.
+        let round = |app: &App, from: f64, to: f64| -> Vec<bool> {
+            let c = drawn(app);
+            let steps = ((to - from) * 16.0) as usize;
+            (0..=steps)
+                .map(|i| red_at(&c, app.layout.drawing, app.view.to_screen(Point::new(50.0, 40.0).polar(20.0, from + i as f64 / 16.0))))
+                .collect()
+        };
+        let dashes = |lit: &[bool]| lit.windows(2).filter(|pair| !pair[0] && pair[1]).count();
+        let mut app = typed_layer("hidden");
+        typed(&mut app, "circle 50,40 20");
+        let lit = round(&app, 0.0, 360.0);
+        assert!(lit[0] && lit[lit.len() - 1], "a dash is centred on where the circle begins");
+        assert_eq!(dashes(&lit), 14);
+        let share = lit.iter().filter(|on| **on).count() as f64 / lit.len() as f64;
+        assert!((0.6..0.8).contains(&share), "{share}");
+        // closer in and farther off there are as many of them, longer and shorter
+        for by in [2.0, 0.25] {
+            app.view.zoom_at(400.0, 300.0, by);
+            assert_eq!(dashes(&round(&app, 0.0, 360.0)), 14, "at {}", app.view.scale);
+        }
+
+        let mut app = typed_layer("hidden");
+        typed(&mut app, "arc c 50,40 @20,0 50,60");
+        let lit = round(&app, 0.0, 90.0);
+        assert!(lit[..16].iter().all(|on| *on) && lit[lit.len() - 16..].iter().all(|on| *on), "a dash at each end");
+        assert_eq!(dashes(&lit), 3, "four dashes, the first already begun");
+        // a centre line round the circle: long and short dashes, 5 rounds of 25.1 units
+        let mut app = typed_layer("center");
+        typed(&mut app, "circle 50,40 20");
+        assert_eq!(dashes(&round(&app, 0.0, 360.0)), 10);
+    }
+
+    #[test]
+    fn selected_and_marked_objects_keep_the_dashes_of_their_layer() {
+        let mut app = typed_layer("hidden");
+        typed(&mut app, "line 12,13 62,13");
+        typed(&mut app, "");
+        let (x0, y) = pixel_of(&app, 12.0, 13.0);
+        let plain = drawn(&app);
+        let shown: Vec<bool> = (x0..x0 + 200).map(|x| plain.get(x, y) == RED).collect();
+        typed(&mut app, "select all");
+        typed(&mut app, "");
+        let c = drawn(&app);
+        // the same pixels, in the colour of the selection, and none between the dashes
+        for (i, on) in shown.iter().enumerate() {
+            assert_eq!(c.get(x0 + i as i32, y) == SELECTED, *on, "pixel {i}");
+        }
+        assert_eq!(count(&c, app.layout.drawing, RED), 0);
+        // and the object a click would pick, in the colour of the mark
+        app.handle(Event::Escape);
+        typed(&mut app, "select none");
+        app.handle(Event::MouseMove { x: x0 + 3, y: y + 2 });
+        let c = drawn(&app);
+        for (i, on) in shown.iter().enumerate().skip(30) {
+            assert_eq!(c.get(x0 + i as i32, y) == MARKED, *on, "pixel {i}");
+        }
+        // a gap can be pointed at: the object is there between its dashes too
+        let gap = shown.iter().position(|on| !on).unwrap() as i32 + 3;
+        app.handle(Event::MouseMove { x: x0 + gap, y });
+        assert_eq!(app.marked(), [0]);
+    }
+
+    #[test]
+    fn the_layer_panel_shows_the_line_type_of_each_layer() {
+        let mut app = App::new(1280, 800, 2);
+        for line in ["layer new SOLID red 0.25", "layer new HIDDEN red 0.25 hidden", "layer new CENTRE red 0.25 centre", "layer new WIDE red 1.0 hidden"] {
+            typed(&mut app, line);
+        }
+        typed(&mut app, "");
+        let c = drawn(&app);
+        let rows = app.layer_rows();
+        let sample = |nth: usize| {
+            let r = rows[nth].sample;
+            let mid = (r.y0 + r.y1) / 2;
+            // without the dark pixels before the line and after it
+            let mut parts = runs(&c, mid, r.x0, r.x1);
+            parts.drain(..2);
+            parts.pop();
+            parts
+        };
+        assert_eq!(sample(1).len(), 1);
+        // two dashes with a gap between; long, short, long
+        let hidden = sample(2);
+        assert_eq!(hidden.len(), 3, "{hidden:?}");
+        assert!(hidden[0] >= 10 && hidden[1] >= 5 && hidden[2] >= 10, "{hidden:?}");
+        let centre = sample(3);
+        assert_eq!(centre.len(), 5, "{centre:?}");
+        assert!(centre[0] >= 9 && centre[2] >= 2 && centre[4] >= 9 && centre[1] >= 2 && centre[3] >= 2, "{centre:?}");
+        assert!(centre[0] > 3 * centre[2], "{centre:?}");
+        // a wide line has the same two dashes: its pattern is longer, and is shrunk more
+        let wide = sample(4);
+        assert_eq!(wide.len(), 3, "{wide:?}");
+        assert!(wide[1] >= 4, "{wide:?}");
+    }
+
+    #[test]
+    fn an_object_with_a_colour_a_lineweight_or_a_line_type_of_its_own_is_drawn_with_it() {
+        let mut app = two_layers();
+        let area = app.layout.drawing;
+        let (ax, ay) = pixel_of(&app, 37.0, 13.0);
+        let (bx, by) = pixel_of(&app, 37.0, 33.0);
+        // the red line gets yellow of its own: none of its layer's red is left, and the
+        // other line is as it was
+        typed(&mut app, "select 37,13");
+        typed(&mut app, "");
+        typed(&mut app, "properties color yellow");
+        typed(&mut app, "select none");
+        app.handle(Event::Escape);
+        let c = drawn(&app);
+        assert_eq!((count(&c, area, RED), count(&c, area, 0xffe04a)), (0, 200));
+        assert_eq!(c.get(ax, ay), 0xffe04a);
+        assert_eq!(c.get(bx, by), PALE_GREEN);
+        // the layer's colour changes under it: the line keeps its own
+        typed(&mut app, "layer color A cyan");
+        assert_eq!(count(&drawn(&app), area, 0xffe04a), 200);
+        // a width of its own: three rows, on a layer one wide
+        typed(&mut app, "select 37,13");
+        typed(&mut app, "");
+        typed(&mut app, "properties lineweight 1.0");
+        typed(&mut app, "select none");
+        app.handle(Event::Escape);
+        let c = drawn(&app);
+        assert_eq!([-2, -1, 0, 1, 2].map(|dy| c.get(ax, ay + dy) == 0xffe04a), [false, true, true, true, false]);
+        // a line type of its own: dashes, on a layer that is continuous; in the middle of
+        // a gap nothing of it is drawn
+        typed(&mut app, "select 37,13");
+        typed(&mut app, "");
+        typed(&mut app, "properties type hidden");
+        typed(&mut app, "select none");
+        app.handle(Event::Escape);
+        let c = drawn(&app);
+        let x0 = pixel_of(&app, 12.0, 13.0).0;
+        let lit: Vec<bool> = (x0..x0 + 200).map(|x| c.get(x, ay) == 0xffe04a).collect();
+        let dashes = lit.windows(2).filter(|pair| !pair[0] && pair[1]).count() + lit[0] as usize;
+        // 50 units take 5 rounds and a dash, whatever the width of the line
+        assert_eq!(dashes, 6, "{lit:?}");
+        assert!(lit[0] && lit[199]);
+        // the other way about: a continuous line of its own on a dashed layer
+        typed(&mut app, "layer type B center");
+        let dashed = count(&drawn(&app), area, PALE_GREEN);
+        typed(&mut app, "select 37,33");
+        typed(&mut app, "");
+        typed(&mut app, "properties type continuous");
+        typed(&mut app, "select none");
+        app.handle(Event::Escape);
+        let whole = count(&drawn(&app), area, PALE_GREEN);
+        // (three rows of 200, and a little more at each end)
+        assert!(whole == 608 && dashed < 520, "{dashed} of {whole}");
+        // set back to bylayer, each is its layer's again
+        typed(&mut app, "select all");
+        typed(&mut app, "");
+        for prop in ["color", "lineweight", "type"] {
+            typed(&mut app, &format!("properties {prop} bylayer"));
+        }
+        typed(&mut app, "select none");
+        app.handle(Event::Escape);
+        let c = drawn(&app);
+        assert_eq!((count(&c, area, 0xffe04a), count(&c, area, 0x40e0e0)), (0, 200));
+        assert_eq!(count(&c, area, PALE_GREEN), dashed);
+        // selected, an object with a width of its own is a pixel wider than that
+        typed(&mut app, "select 37,13");
+        typed(&mut app, "");
+        typed(&mut app, "properties lineweight 1.0");
+        let c = drawn(&app);
+        assert_eq!([-2, -1, 0, 1].map(|dy| c.get(ax, ay + dy)), [SELECTED; 4]);
+    }
+
+    #[test]
+    fn with_lineweights_not_shown_every_line_is_one_pixel_wide() {
+        // a red line of 0.25 mm and a pale green one of 1 mm, which is four pixels
+        let mut app = two_layers();
+        let area = app.layout.drawing;
+        let (bx, by) = pixel_of(&app, 37.0, 33.0);
+        let b_row = app.layer_rows()[2];
+        let shown = drawn(&app);
+        assert_eq!(count(&shown, Rect::new(bx - 20, by - 3, 40, 7), PALE_GREEN), 120);
+        let sample = count(&shown, b_row.sample, PALE_GREEN);
+        assert!(!status_summary(&app).contains("lwdisplay"));
+        typed(&mut app, "lwdisplay off");
+        let c = drawn(&app);
+        // one row of each, 200 long
+        assert_eq!([-1, 0, 1].map(|dy| c.get(bx, by + dy)), [BACKGROUND, PALE_GREEN, BACKGROUND]);
+        assert_eq!((count(&c, area, PALE_GREEN), count(&c, area, RED)), (200, 200));
+        // the layer has the lineweight it had, and its sample in the panel shows it still
+        assert_eq!(app.drawing.layers[2].weight, crate::lineweight::lw(1.0));
+        assert_eq!(count(&c, b_row.sample, PALE_GREEN), sample);
+        assert!(status_summary(&app).ends_with("px/unit   lwdisplay off"), "{}", status_summary(&app));
+        // selected, a line is a pixel wider than it is drawn: two, not five
+        typed(&mut app, "select 37,33");
+        typed(&mut app, "");
+        let c = drawn(&app);
+        assert_eq!([-2, 0, 2].map(|dy| c.get(bx, by + dy)), [BACKGROUND, SELECTED, BACKGROUND]);
+        // a lineweight given meanwhile is kept, and shown when they are shown again
+        typed(&mut app, "properties lineweight 2.0");
+        typed(&mut app, "select none");
+        app.handle(Event::Escape);
+        assert_eq!(count(&drawn(&app), area, PALE_GREEN), 200);
+        typed(&mut app, "lwdisplay on");
+        let c = drawn(&app);
+        assert_eq!([-3, -2, -1, 0, 1, 2, 3].map(|dy| c.get(bx, by + dy)), [PALE_GREEN; 7], "2 mm is eight pixels: seven full rows");
+        assert!(!status_summary(&app).contains("lwdisplay"));
+    }
+
+    /// The pixels of exactly `color` that `text` takes when drawn alone.
+    fn letters(text: &str, color: u32) -> usize {
+        let mut alone = Canvas::new(400, 30);
+        alone.text(0, 0, text, color, 2);
+        count(&alone, Rect::new(0, 0, 400, 30), color)
+    }
+
+    #[test]
+    fn the_properties_panel_shows_what_the_selection_has() {
+        let mut app = two_layers();
+        let (panel, layers) = (app.layout.props, app.layout.layers);
+        let rows = app.prop_rows();
+        let [layer, color, kind, width, scale] = [rows[0], rows[1], rows[2], rows[3], rows[4]];
+        let c = drawn(&app);
+        // under the layer panel, with its own background, an edge line along its top and
+        // down its left side, and its heading
+        assert_eq!((panel.x0, panel.x1, panel.y0, panel.y1), (layers.x0, layers.x1, layers.y1, app.layout.drawing.y1));
+        assert_eq!(c.get(panel.x0 + 40, panel.y0), PANEL_EDGE);
+        assert_eq!(c.get(panel.x0, panel.y0 + 40), PANEL_EDGE);
+        assert_eq!(c.get(panel.x0 + 200, panel.y0 + 40), PANEL);
+        let heading = Rect { y1: layer.row.y0, ..panel };
+        assert_eq!(count(&c, heading, TEXT_STATUS_DIM), letters("Properties: no selection", TEXT_STATUS_DIM));
+        // nothing selected: the names of the five properties, and no values, arrowheads or samples
+        for (row, name) in [(layer, "Layer"), (color, "Color"), (kind, "Type"), (width, "Weight"), (scale, "Scale")] {
+            assert_eq!(count(&c, row.label, TEXT_STATUS_DIM), letters(name, TEXT_STATUS_DIM), "{name}");
+            let rest = Rect { x0: row.label.x1, ..row.row };
+            assert_eq!(count(&c, rest, PANEL), (rest.w() * rest.h()) as usize, "{name}");
+        }
+        // one object of layer A: the name of its layer in the brightest text; bylayer for the
+        // rest, less bright; a patch of the layer's red, a line of its line type and one of
+        // its width; an arrowhead either side of each value
+        typed(&mut app, "select 37,13");
+        typed(&mut app, "");
+        let c = drawn(&app);
+        assert_eq!(count(&c, heading, TEXT_STATUS_DIM), letters("Properties: 1 object", TEXT_STATUS_DIM));
+        assert_eq!(count(&c, layer.value, TEXT_INPUT), letters("A", TEXT_INPUT));
+        for row in [color, kind, width] {
+            assert_eq!(count(&c, row.value, TEXT_STATUS), letters("bylayer", TEXT_STATUS));
+            assert_eq!(count(&c, row.value, TEXT_INPUT), 0);
+        }
+        // its line type scale is 1, no brighter than bylayer, and has no sample
+        assert_eq!((count(&c, scale.value, TEXT_STATUS), count(&c, scale.value, TEXT_INPUT)), (letters("1", TEXT_STATUS), 0));
+        assert_eq!(count(&c, scale.sample, PANEL), (scale.sample.w() * scale.sample.h()) as usize);
+        for row in rows.iter() {
+            assert_eq!(count(&c, row.back, MORE_MARK), 48, "six columns, from 13 pixels high down to 3");
+            assert_eq!(count(&c, row.on, MORE_MARK), 48);
+            // the one points left and the other right: each is highest at its blunt end
+            let high = |cell: Rect, x: i32| (cell.y0..cell.y1).filter(|y| c.get(x, *y) == MORE_MARK).count();
+            let (back, on) = ((row.back.x0 + row.back.x1) / 2, (row.on.x0 + row.on.x1) / 2);
+            assert!(high(row.back, back + 2) > high(row.back, back - 2), "back");
+            assert!(high(row.on, on - 2) > high(row.on, on + 1), "on");
+        }
+        assert_eq!(count(&c, color.sample, RED), 64 * 9, "a patch of the colour");
+        assert_eq!(count(&c, kind.sample, RED), 64, "a whole line: the layer is continuous");
+        assert_eq!(count(&c, width.sample, RED), 64);
+        assert_eq!(count(&c, layer.sample, RED) + count(&c, layer.sample, BACKGROUND), 0, "the layer has no sample");
+        // a colour of its own: its name in the brightest text, and the patch in that colour
+        typed(&mut app, "properties color yellow");
+        let c = drawn(&app);
+        assert_eq!(count(&c, color.value, TEXT_INPUT), letters("yellow", TEXT_INPUT));
+        assert_eq!(count(&c, color.value, TEXT_STATUS), 0);
+        assert_eq!((count(&c, color.sample, 0xffe04a), count(&c, color.sample, RED)), (64 * 9, 0));
+        // the samples of line type and lineweight are drawn in the colour the object has
+        assert_eq!(count(&c, kind.sample, 0xffe04a), 64);
+        // a line type and a lineweight of its own: dashes in the one sample, a heavy line in the other
+        typed(&mut app, "properties type center");
+        typed(&mut app, "properties lineweight 1.0");
+        let c = drawn(&app);
+        assert_eq!(count(&c, kind.value, TEXT_INPUT), letters("center", TEXT_INPUT));
+        assert_eq!(count(&c, width.value, TEXT_INPUT), letters("1.00 mm", TEXT_INPUT));
+        let line: Vec<bool> = (kind.sample.x0..kind.sample.x1).map(|x| c.get(x, (kind.sample.y0 + kind.sample.y1) / 2) == 0xffe04a).collect();
+        assert_eq!(line.windows(2).filter(|pair| !pair[0] && pair[1]).count(), 3, "long, short, long: {line:?}");
+        let across = (width.sample.x0 + width.sample.x1) / 2;
+        let wide = (width.sample.y0..width.sample.y1).filter(|y| c.get(across, *y) == 0xffe04a).count();
+        let faint = (width.sample.y0..width.sample.y1).filter(|y| ![BACKGROUND, 0xffe04a, PANEL].contains(&c.get(across, *y))).count();
+        assert_eq!((wide, faint), (3, 2), "1 mm is four wide: three full rows and a fainter one either side");
+        // the line of the other layer as well: the layer varies, and so does each of the
+        // rest; "varies" is in the dimmest text, and nothing that differs has a sample
+        // (all but the line type scale, which is 1 for both: one of them gets its own first)
+        typed(&mut app, "properties scale 0.5");
+        assert_eq!(count(&drawn(&app), scale.value, TEXT_INPUT), letters("0.5", TEXT_INPUT), "its own, in the brightest text");
+        // (and the other layer is made lighter than the 1 mm this line has of its own)
+        typed(&mut app, "layer lineweight B 0.7");
+        typed(&mut app, "select 37,33");
+        typed(&mut app, "");
+        let c = drawn(&app);
+        assert_eq!(count(&c, heading, TEXT_STATUS_DIM), letters("Properties: 2 objects", TEXT_STATUS_DIM));
+        for row in rows.iter() {
+            let value = Rect { x1: row.sample.x1, ..row.value };
+            assert_eq!(count(&c, value, TEXT_STATUS_DIM), letters("varies", TEXT_STATUS_DIM), "{:?}", row.prop);
+            assert_eq!(count(&c, value, TEXT_INPUT) + count(&c, value, TEXT_STATUS) + count(&c, value, BACKGROUND), 0);
+            assert_eq!(count(&c, row.back, MORE_MARK), 48);
+        }
+        // both with the same lineweight of their own: one value again, with its sample, drawn in
+        // the colour of the text since the two differ in colour
+        typed(&mut app, "properties lineweight 0.5");
+        let c = drawn(&app);
+        assert_eq!(count(&c, width.value, TEXT_INPUT), letters("0.50 mm", TEXT_INPUT));
+        assert!(count(&c, width.sample, TEXT_STATUS) >= 64);
+        assert_eq!(count(&c, width.sample, 0xffe04a) + count(&c, width.sample, PALE_GREEN), 0);
+        // both taking their colour from their layers, which are not the same colour: bylayer, and no patch
+        typed(&mut app, "properties color bylayer");
+        let c = drawn(&app);
+        assert_eq!(count(&c, color.value, TEXT_STATUS), letters("bylayer", TEXT_STATUS));
+        assert_eq!(count(&c, color.sample, BACKGROUND), 0);
+        // nothing of the drawing shows through, and the layer panel above is as it was
+        assert_eq!(count(&c, panel, SELECTED), 0);
+        assert_eq!(count(&c, layers, LAMP_ON), 3 * 117);
+        // the panel goes with the layer panel
+        typed(&mut app, "layer panel off");
+        assert!(app.prop_rows().is_empty());
+        assert_eq!(count(&drawn(&app), Rect::new(0, 0, 1280, 612), PANEL), 0);
+    }
+
+    #[test]
+    fn a_long_layer_name_runs_on_over_where_the_other_rows_have_their_sample() {
+        let mut app = App::new(1280, 800, 2);
+        for line in ["layer new ABCDEFGHIJKLMNOP red 0.25", "layer set ABCDEFGHIJKLMNOP", "line 12,13 62,13", "", "select last", ""] {
+            typed(&mut app, line);
+        }
+        let row = app.prop_rows()[0];
+        let c = drawn(&app);
+        let name = Rect { x1: row.sample.x1, ..row.value };
+        assert_eq!(count(&c, name, TEXT_INPUT), letters("ABCDEFGHIJKLMNOP", TEXT_INPUT));
+        assert_eq!(count(&c, row.on, TEXT_INPUT), 0, "and stops short of the arrowhead");
+        assert_eq!(count(&c, row.on, MORE_MARK), 48);
     }
 }

@@ -3,11 +3,13 @@
 //! real input into `Event`s, a script makes the same `Event`s from a file.
 
 use crate::canvas::Rect;
-use crate::commands::{Commands, Effect};
+use crate::commands::{Commands, Effect, LayerButton, PanelClick, PropClick};
 use crate::drawing::{Drawing, Entity};
 use crate::font;
 use crate::geom::Point;
 use crate::history::{Row, last_rows};
+use crate::layer;
+use crate::props::Prop;
 use crate::select;
 #[cfg(test)]
 use crate::snap::Snap;
@@ -80,10 +82,105 @@ pub struct SelectionBox {
     pub remove: bool,
 }
 
+/// Rows of the layer panel the wheel moves for one notch.
+pub const LAYER_WHEEL_ROWS: f64 = 1.0;
+/// The layer panel in character cells: the mark of the current layer, the
+/// sample line, a gap, the longest name there can be, a gap, and two cells
+/// each for the lamp, the snowflake and the padlock.
+const LAYER_MARK_COLS: i32 = 1;
+const LAYER_SAMPLE_COLS: i32 = 3;
+const LAYER_ICON_COLS: i32 = 2;
+const LAYER_COLS: i32 = LAYER_MARK_COLS + LAYER_SAMPLE_COLS + 1 + layer::NAME_MAX as i32 + 1 + 3 * LAYER_ICON_COLS;
+
+/// One layer's row in the layer panel, and the parts of it a click can be on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerRow {
+    /// The place of the layer in the drawing's list.
+    pub layer: usize,
+    pub row: Rect,
+    /// Where the mark of the current layer goes.
+    pub mark: Rect,
+    /// The line drawn in the layer's colour and width.
+    pub sample: Rect,
+    pub name: Rect,
+    /// The lamp (on or off), the snowflake (frozen or not) and the padlock
+    /// (locked or not).
+    pub on: Rect,
+    pub frozen: Rect,
+    pub locked: Rect,
+}
+
+/// The properties panel in character cells: what the row is of, an
+/// arrowhead, the value, a sample of how it is drawn, and an arrowhead.
+/// Value and sample together hold the longest name a layer can have.
+const PROP_LABEL_COLS: i32 = 6;
+const PROP_ARROW_COLS: i32 = 2;
+const PROP_SAMPLE_COLS: i32 = 6;
+const PROP_VALUE_COLS: i32 = LAYER_COLS - PROP_LABEL_COLS - 2 * PROP_ARROW_COLS - PROP_SAMPLE_COLS;
+/// The rows the properties panel has: its heading and the five properties.
+const PROP_ROWS: i32 = 1 + Prop::ALL.len() as i32;
+/// The fewest rows left to the layer panel above it, its heading and its
+/// buttons among them, for the properties panel to be shown at all.
+const LAYER_ROWS_LEFT: i32 = 5;
+
+/// One property's row in the properties panel, and the parts of it a
+/// click can be on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PropRow {
+    pub prop: Prop,
+    pub row: Rect,
+    pub label: Rect,
+    /// The arrowhead that steps back through the choices.
+    pub back: Rect,
+    pub value: Rect,
+    /// A patch of the colour, or a line of the line type or the width,
+    /// when the whole selection is drawn with the same.
+    pub sample: Rect,
+    /// The arrowhead that steps on.
+    pub on: Rect,
+}
+
+impl PropRow {
+    /// What a click at window pixel `x`, `y` in this row is on, if it is
+    /// on anything that can be clicked.
+    pub fn click_at(&self, x: i32, y: i32) -> Option<PropClick> {
+        if self.back.contains(x, y) {
+            Some(PropClick::Back)
+        } else if self.on.contains(x, y) {
+            Some(PropClick::On)
+        } else if self.value.contains(x, y) || self.sample.contains(x, y) {
+            Some(PropClick::Value)
+        } else {
+            None
+        }
+    }
+}
+
+impl LayerRow {
+    /// What a click at window pixel `x`, `y` in this row is on.
+    pub fn click_at(&self, x: i32, y: i32) -> PanelClick {
+        if self.on.contains(x, y) {
+            PanelClick::On
+        } else if self.frozen.contains(x, y) {
+            PanelClick::Frozen
+        } else if self.locked.contains(x, y) {
+            PanelClick::Locked
+        } else {
+            PanelClick::Current
+        }
+    }
+}
+
 /// Where the parts of the window are, for a window size and text size.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
     pub drawing: Rect,
+    /// The layer panel, to the right of the drawing area; of no width
+    /// while it is not shown.
+    pub layers: Rect,
+    /// The properties panel, under the layer panel; of no size while that
+    /// is not shown or the window is too low for both.
+    pub props: Rect,
     pub panel: Rect,
     pub status: Rect,
     /// Screen pixels per font pixel.
@@ -103,15 +200,35 @@ pub struct History {
 }
 
 impl Layout {
+    /// The window without the layer panel.
     pub fn new(w: usize, h: usize, scale: i32) -> Layout {
+        Layout::with_layers(w, h, scale, false)
+    }
+
+    /// How wide the layer panel is, in pixels.
+    pub fn layers_w(scale: i32) -> i32 {
+        LAYER_COLS * font::ADVANCE as i32 * scale + 2 * 3 * scale + 1
+    }
+
+    /// The window with the layer panel beside the drawing area if
+    /// `layers` says so and the window is at least twice as wide as the
+    /// panel; a narrower window keeps all its width for the drawing.
+    pub fn with_layers(w: usize, h: usize, scale: i32, layers: bool) -> Layout {
         let (w, h) = (w as i32, h as i32);
         let line_h = 11 * scale;
         let pad = 3 * scale;
         let status_h = line_h + pad;
         let panel_h = (LOG_LINES + 1) * line_h + pad;
         let drawing_h = (h - status_h - panel_h).max(0);
+        let layers_w = if layers && w >= 2 * Layout::layers_w(scale) { Layout::layers_w(scale) } else { 0 };
+        // The properties panel takes the foot of the column, if that
+        // leaves the layer panel its heading, three rows and its buttons.
+        let props_h = PROP_ROWS * line_h + pad;
+        let props_h = if layers_w > 0 && drawing_h >= props_h + LAYER_ROWS_LEFT * line_h + pad { props_h } else { 0 };
         Layout {
-            drawing: Rect::new(0, 0, w, drawing_h),
+            drawing: Rect::new(0, 0, w - layers_w, drawing_h),
+            layers: Rect::new(w - layers_w, 0, layers_w, drawing_h - props_h),
+            props: Rect::new(w - layers_w, drawing_h - props_h, layers_w, props_h),
             panel: Rect::new(0, drawing_h, w, panel_h),
             status: Rect::new(0, drawing_h + panel_h, w, status_h),
             scale,
@@ -138,6 +255,11 @@ pub struct App {
     /// into view.
     scroll: usize,
     scroll_at: usize,
+    /// Rows the layer panel is scrolled down by, when it has more layers
+    /// than rows.
+    layer_scroll: usize,
+    /// The size of the window in pixels.
+    size: (usize, usize),
     pub layout: Layout,
 }
 
@@ -157,6 +279,8 @@ impl App {
             press: None,
             scroll: 0,
             scroll_at: 0,
+            layer_scroll: 0,
+            size: (w, h),
             layout,
         }
     }
@@ -193,6 +317,144 @@ impl App {
         let have = last_rows(&self.commands.log, self.history_cols(), shown + wanted).len();
         self.scroll = wanted.min(have.saturating_sub(shown));
         self.scroll_at = self.commands.log.len();
+    }
+
+    /// How many layers the layer panel has rows for, between its heading
+    /// and the buttons at its foot.
+    fn layer_rows_fit(&self) -> usize {
+        let l = self.layout;
+        ((l.layers.h() - l.pad / 2 - 2 * l.line_h - 2) / l.line_h).max(0) as usize
+    }
+
+    /// The buttons at the foot of the layer panel, left to right, each
+    /// with the box a click on it has to be in. None while the panel is
+    /// not shown.
+    pub fn layer_buttons(&self) -> Vec<(LayerButton, Rect)> {
+        let l = self.layout;
+        if l.layers.w() == 0 {
+            return Vec::new();
+        }
+        let cell = font::ADVANCE as i32 * l.scale;
+        let y = l.layers.y1 - l.line_h - 1;
+        // A box is its label and a third of a cell each side; a cell lies
+        // between one label and the next.
+        let edge = cell / 3;
+        let mut x = l.layers.x0 + 1 + l.pad + edge;
+        LayerButton::ALL
+            .iter()
+            .map(|&button| {
+                let wide = button.label().len() as i32 * cell;
+                let rect = Rect { x0: x - edge, y0: y, x1: x + wide + edge, y1: y + l.line_h };
+                x += wide + cell;
+                (button, rect)
+            })
+            .collect()
+    }
+
+    /// The first layer the panel shows: as far down as it was scrolled,
+    /// but never so far that rows are left empty.
+    fn layer_first(&self) -> usize {
+        self.layer_scroll.min(self.drawing.layers.len().saturating_sub(self.layer_rows_fit()))
+    }
+
+    /// The rows of the layer panel, top to bottom: one for each layer it
+    /// has room for. None while the panel is not shown.
+    pub fn layer_rows(&self) -> Vec<LayerRow> {
+        let l = self.layout;
+        if l.layers.w() == 0 {
+            return Vec::new();
+        }
+        let cell = font::ADVANCE as i32 * l.scale;
+        let top = l.layers.y0 + l.pad / 2 + 1 + l.line_h;
+        let left = l.layers.x0 + 1 + l.pad;
+        let right = l.layers.x1 - l.pad;
+        let first = self.layer_first();
+        (first..self.drawing.layers.len())
+            .take(self.layer_rows_fit())
+            .enumerate()
+            .map(|(nth, layer)| {
+                let y = top + nth as i32 * l.line_h;
+                let part = |x: i32, cols: i32| Rect::new(x, y, cols * cell, l.line_h);
+                let icon = |nth: i32| part(right - (3 - nth) * LAYER_ICON_COLS * cell, LAYER_ICON_COLS);
+                let sample = left + LAYER_MARK_COLS * cell;
+                LayerRow {
+                    layer,
+                    row: Rect { x0: l.layers.x0 + 1, y0: y, x1: l.layers.x1, y1: y + l.line_h },
+                    mark: part(left, LAYER_MARK_COLS),
+                    sample: part(sample, LAYER_SAMPLE_COLS),
+                    name: part(sample + (LAYER_SAMPLE_COLS + 1) * cell, layer::NAME_MAX as i32),
+                    on: icon(0),
+                    frozen: icon(1),
+                    locked: icon(2),
+                }
+            })
+            .collect()
+    }
+
+    /// The rows of the properties panel, top to bottom: layer, colour,
+    /// line type, width and line type scale. None while the panel is not shown.
+    pub fn prop_rows(&self) -> Vec<PropRow> {
+        let l = self.layout;
+        if l.props.h() == 0 {
+            return Vec::new();
+        }
+        let cell = font::ADVANCE as i32 * l.scale;
+        let top = l.props.y0 + l.pad / 2 + 1 + l.line_h;
+        let left = l.props.x0 + 1 + l.pad;
+        Prop::ALL
+            .iter()
+            .enumerate()
+            .map(|(nth, &prop)| {
+                let y = top + nth as i32 * l.line_h;
+                let part = |col: i32, cols: i32| Rect::new(left + col * cell, y, cols * cell, l.line_h);
+                let value = PROP_LABEL_COLS + PROP_ARROW_COLS;
+                PropRow {
+                    prop,
+                    row: Rect { x0: l.props.x0 + 1, y0: y, x1: l.props.x1, y1: y + l.line_h },
+                    label: part(0, PROP_LABEL_COLS),
+                    back: part(PROP_LABEL_COLS, PROP_ARROW_COLS),
+                    value: part(value, PROP_VALUE_COLS),
+                    sample: part(value + PROP_VALUE_COLS, PROP_SAMPLE_COLS),
+                    on: part(value + PROP_VALUE_COLS + PROP_SAMPLE_COLS, PROP_ARROW_COLS),
+                }
+            })
+            .collect()
+    }
+
+    /// What the properties panel is showing the properties of: the
+    /// selection, as its heading says it.
+    pub fn prop_heading(&self) -> String {
+        match self.commands.chosen(&self.drawing).len() {
+            0 => "Properties: no selection".to_string(),
+            1 => "Properties: 1 object".to_string(),
+            n => format!("Properties: {n} objects"),
+        }
+    }
+
+    /// The heading of the layer panel: `Layers`, and which of them are in
+    /// view when there are more than it has rows for.
+    pub fn layer_heading(&self) -> String {
+        let (count, fit) = (self.drawing.layers.len(), self.layer_rows_fit());
+        if count <= fit {
+            return "Layers".to_string();
+        }
+        let first = self.layer_first();
+        format!("Layers {} to {} of {count}", first + 1, first + fit)
+    }
+
+    /// Shows or hides the layer panel as the drawing and `layer panel`
+    /// now have it. The drawing stays where it is on the screen: the
+    /// panel covers or uncovers its right-hand part.
+    fn settle_layout(&mut self) {
+        let shown = self.commands.panel_shown(&self.drawing);
+        let next = Layout::with_layers(self.size.0, self.size.1, self.layout.scale, shown);
+        if next != self.layout {
+            let wider = (next.drawing.w() - self.layout.drawing.w()) as f64;
+            self.layout = next;
+            self.view.resize(next.drawing.w() as f64, next.drawing.h() as f64);
+            self.view.center.x += wider / 2.0 / self.view.scale;
+        }
+        self.layer_scroll = self.layer_first();
     }
 
     /// The mouse position in the view's continuous pixels (the middle of the
@@ -265,6 +527,12 @@ impl App {
     }
 
     pub fn handle(&mut self, event: Event) -> Vec<Effect> {
+        let effects = self.react(event);
+        self.settle_layout();
+        effects
+    }
+
+    fn react(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Text(text) => self.input.extend(text.chars().filter(|c| !c.is_control())),
             Event::Enter => return self.enter(),
@@ -306,6 +574,23 @@ impl App {
                 match button {
                     // Where the mouse picks objects, what the button means
                     // is known when it comes up: a click or a drag.
+                    // A click in the layer panel is the layer command it
+                    // stands for.
+                    Button::Left if self.layout.layers.contains(x, y) => {
+                        if let Some(row) = self.layer_rows().into_iter().find(|row| row.row.contains(x, y)) {
+                            self.commands.layer_click(row.click_at(x, y), row.layer, &mut self.drawing, &mut self.view);
+                        } else if let Some((button, _)) = self.layer_buttons().into_iter().find(|(_, rect)| rect.contains(x, y)) {
+                            self.commands.layer_button(button, &mut self.drawing, &mut self.view);
+                        }
+                    }
+                    // And one in the properties panel the properties
+                    // command it stands for.
+                    Button::Left if self.layout.props.contains(x, y) => {
+                        let row = self.prop_rows().into_iter().find(|row| row.row.contains(x, y));
+                        if let Some((row, click)) = row.and_then(|row| Some((row, row.click_at(x, y)?))) {
+                            self.commands.prop_click(row.prop, click, &mut self.drawing, &mut self.view);
+                        }
+                    }
                     Button::Left if on_drawing && self.commands.picks() => {
                         self.press = Some(Press { from: (x, y), to: (x, y), shift, dragging: false });
                     }
@@ -345,12 +630,23 @@ impl App {
                     self.scroll_history((notches * WHEEL_ROWS).round() as i64);
                     return Vec::new();
                 }
+                // Over the layer panel it scrolls the layers.
+                if self.mouse.is_some_and(|(x, y)| self.layout.layers.contains(x, y)) {
+                    let rows = (-notches * LAYER_WHEEL_ROWS).round() as i64;
+                    self.layer_scroll = (self.layer_first() as i64 + rows).max(0) as usize;
+                    return Vec::new();
+                }
+                // Over the properties panel it has nothing to move.
+                if self.mouse.is_some_and(|(x, y)| self.layout.props.contains(x, y)) {
+                    return Vec::new();
+                }
                 let (x, y) = self.mouse_in_drawing().unwrap_or((self.view.w / 2.0, self.view.h / 2.0));
                 self.view.zoom_at(x, y, WHEEL_STEP.powf(notches));
             }
             Event::MouseLeave => self.mouse = None,
             Event::Resize { w, h } => {
-                self.layout = Layout::new(w, h, self.layout.scale);
+                self.size = (w, h);
+                self.layout = Layout::with_layers(w, h, self.layout.scale, self.commands.panel_shown(&self.drawing));
                 self.view.resize(self.layout.drawing.w() as f64, self.layout.drawing.h() as f64);
             }
         }
@@ -989,5 +1285,482 @@ mod tests {
         click(&mut a, Button::Left, 559, 430);
         assert_eq!(*said(&a).last().unwrap(), "Object 6 (line) carried on from its end at 140.125,10.125 never meets a boundary. Nothing changed.");
         assert_eq!(a.drawing.entities.len(), 6);
+    }
+
+    /// The middle of a rectangle, as a place to click.
+    fn mid(r: Rect) -> (i32, i32) {
+        ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)
+    }
+
+    /// The row of the layer panel for the layer called `name`.
+    fn row(a: &App, name: &str) -> LayerRow {
+        let place = a.drawing.find_layer(name).unwrap();
+        a.layer_rows().into_iter().find(|row| row.layer == place).unwrap_or_else(|| panic!("{name} has no row"))
+    }
+
+    #[test]
+    fn the_layer_panel_takes_the_right_of_the_drawing_area() {
+        // 28 character cells of 12 pixels, 6 pixels either side and the edge line
+        assert_eq!(Layout::layers_w(2), 349);
+        let l = Layout::with_layers(1280, 800, 2, true);
+        assert_eq!(l.drawing, Rect::new(0, 0, 931, 612));
+        // the properties panel has the foot of the column: its heading, five rows and the
+        // padding; the layer panel the rest
+        assert_eq!(l.layers, Rect::new(931, 0, 349, 474));
+        assert_eq!(l.props, Rect::new(931, 474, 349, 138));
+        assert_eq!((l.panel, l.status), (Layout::new(1280, 800, 2).panel, Layout::new(1280, 800, 2).status));
+        // not shown, and in a window too narrow for it, the drawing has all the width
+        assert_eq!(Layout::with_layers(1280, 800, 2, false), Layout::new(1280, 800, 2));
+        assert_eq!(Layout::new(1280, 800, 2).layers.w(), 0);
+        assert_eq!(Layout::with_layers(697, 800, 2, true).drawing.w(), 697);
+        assert_eq!(Layout::with_layers(698, 800, 2, true).drawing.w(), 349);
+        assert_eq!(Layout::with_layers(1280, 800, 1, true).layers.w(), 175);
+        // a window too low to leave the layer panel its heading, three rows and its buttons
+        // above the properties panel has the layer panel only
+        let high = |h: usize| {
+            let l = Layout::with_layers(1280, h, 2, true);
+            (l.layers.h(), l.props.h())
+        };
+        assert_eq!(high(442), (116, 138));
+        assert_eq!(high(441), (253, 0));
+        assert_eq!(high(300), (112, 0));
+        assert_eq!(Layout::new(1280, 800, 2).props, Rect::new(1280, 612, 0, 0));
+    }
+
+    #[test]
+    fn the_properties_panel_has_a_row_for_each_property_with_its_parts() {
+        let mut a = App::new(1280, 800, 2);
+        assert!(a.prop_rows().is_empty(), "no panel, no rows");
+        typed(&mut a, "layer new A red 0.25");
+        let rows = a.prop_rows();
+        assert_eq!(rows.iter().map(|row| row.prop).collect::<Vec<_>>(), Prop::ALL);
+        let l = a.layout;
+        for (nth, r) in rows.iter().enumerate() {
+            assert_eq!((r.row.y0, r.row.h()), (l.props.y0 + 26 + 22 * nth as i32, 22), "one line of text each, under the heading");
+            assert_eq!((r.row.x0, r.row.x1), (l.props.x0 + 1, l.props.x1));
+            let parts = [r.label, r.back, r.value, r.sample, r.on];
+            for pair in parts.windows(2) {
+                assert_eq!(pair[0].x1, pair[1].x0, "side by side: {pair:?}");
+            }
+            assert!(parts.iter().all(|part| part.x0 >= r.row.x0 && part.x1 <= r.row.x1 && part.y0 == r.row.y0 && part.y1 == r.row.y1));
+            assert_eq!(r.value.w() + r.sample.w(), 18 * 12, "room for the longest name of a layer");
+            assert_eq!(r.sample.w(), 72);
+            let click = |part: Rect| r.click_at((part.x0 + part.x1) / 2, (part.y0 + part.y1) / 2);
+            assert_eq!(
+                [click(r.label), click(r.back), click(r.value), click(r.sample), click(r.on)],
+                [None, Some(PropClick::Back), Some(PropClick::Value), Some(PropClick::Value), Some(PropClick::On)]
+            );
+        }
+        assert!(rows.last().unwrap().row.y1 <= l.props.y1);
+        // the layer panel above it has fewer rows than the whole column would give it, and
+        // none of them reaches into it
+        assert!(a.layer_rows().iter().all(|row| row.row.y1 <= l.props.y0));
+        for nth in 0..25 {
+            typed(&mut a, &format!("layer new L{nth} red 0.25"));
+        }
+        assert_eq!(a.layer_rows().len(), 19);
+        assert!(a.layer_rows().iter().all(|row| row.row.y1 <= l.props.y0));
+        assert_eq!(a.layer_heading(), "Layers 1 to 19 of 27");
+    }
+
+    #[test]
+    fn the_properties_panel_says_how_much_is_selected() {
+        let mut a = App::new(1280, 800, 2);
+        for line in ["layer new A red 0.25", "layer new B green 0.25", "layer set A", "line 10,10 60,10", "", "layer set B", "line 10,20 60,20", ""] {
+            typed(&mut a, line);
+        }
+        assert_eq!(a.prop_heading(), "Properties: no selection");
+        typed(&mut a, "select 30,10");
+        assert_eq!(a.prop_heading(), "Properties: 1 object");
+        typed(&mut a, "30,20");
+        assert_eq!(a.prop_heading(), "Properties: 2 objects");
+        // an object on a layer that is then locked is let go of by the next command, and the
+        // panel does not count it meanwhile
+        a.drawing.layers[2].locked = true;
+        assert_eq!(a.prop_heading(), "Properties: 1 object");
+        a.drawing.layers[1].frozen = true;
+        assert_eq!(a.prop_heading(), "Properties: no selection");
+    }
+
+    /// A left click in the middle of one part of the row of `prop` in the
+    /// properties panel.
+    fn prop_hit(a: &mut App, prop: Prop, part: &str) {
+        let row = a.prop_rows().into_iter().find(|row| row.prop == prop).unwrap();
+        let at = mid(match part {
+            "label" => row.label,
+            "back" => row.back,
+            "value" => row.value,
+            "sample" => row.sample,
+            "on" => row.on,
+            _ => panic!("{part}"),
+        });
+        click(a, Button::Left, at.0, at.1);
+    }
+
+    #[test]
+    fn clicks_in_the_properties_panel_change_the_selection() {
+        let mut a = App::new(1280, 800, 2);
+        for line in ["layer new A red 0.25", "layer new B green 0.5 hidden", "layer set A", "line 10,10 60,10", "", "line 10,20 60,20", ""] {
+            typed(&mut a, line);
+        }
+        let hit = |a: &mut App, at: (i32, i32)| click(a, Button::Left, at.0, at.1);
+        let row = |a: &App, prop: Prop| a.prop_rows().into_iter().find(|row| row.prop == prop).unwrap();
+        let last = |a: &App| a.commands.log.last().unwrap().text.clone();
+        // nothing selected: a click anywhere in the panel does nothing
+        let count = a.commands.log.len();
+        for prop in Prop::ALL {
+            let r = row(&a, prop);
+            for part in [r.label, r.back, r.value, r.sample, r.on] {
+                hit(&mut a, mid(part));
+            }
+        }
+        assert_eq!((a.commands.log.len(), a.commands.prompt()), (count, "Command:"));
+        // the first line selected: the arrowhead after its colour gives it white, then red;
+        // the one before takes it back
+        typed(&mut a, "select 30,10");
+        typed(&mut a, "");
+        prop_hit(&mut a, Prop::Color, "on");
+        assert_eq!(a.drawing.own(0).color, Some(layer::WHITE));
+        assert_eq!(last(&a), "1 object now has white as its own color, whatever its layer has.");
+        prop_hit(&mut a, Prop::Color, "on");
+        assert_eq!(a.drawing.own(0).color, Some(0xff5050));
+        prop_hit(&mut a, Prop::Color, "back");
+        prop_hit(&mut a, Prop::Color, "back");
+        assert_eq!(a.drawing.own(0).color, None);
+        assert_eq!(last(&a), "1 object now takes its color from its layer again.");
+        // line type and lineweight the same way
+        prop_hit(&mut a, Prop::Type, "back");
+        assert_eq!(a.drawing.own(0).line_type, Some(crate::linetype::LineType::Center));
+        prop_hit(&mut a, Prop::Weight, "on");
+        prop_hit(&mut a, Prop::Weight, "on");
+        assert_eq!(a.drawing.own(0).weight, crate::lineweight::Lineweight::of(0.15));
+        assert_eq!(last(&a), "1 object now has 0.15 mm as its own lineweight, whatever its layer has.");
+        // the layer: on to the next that can take it
+        prop_hit(&mut a, Prop::Layer, "on");
+        assert_eq!((a.drawing.layer(0).name.as_str(), last(&a)), ("B", "1 object put on layer B.".to_string()));
+        assert_eq!(a.commands.selection(), [0], "it is still selected, for the next click");
+        // the value: the command line asks, and the answer is typed
+        prop_hit(&mut a, Prop::Color, "value");
+        assert_eq!(a.commands.prompt(), "properties color - bylayer, white, red, yellow, green, cyan, blue, magenta, orange, gray or #rrggbb:");
+        typed(&mut a, "#ff8000");
+        assert_eq!(a.drawing.own(0).color, Some(0xff8000));
+        prop_hit(&mut a, Prop::Weight, "sample");
+        let asking = "properties lineweight - bylayer, or millimetres from 0.13 to 2.11, such as 0.25, 0.35, 0.5 or 0.7:";
+        assert_eq!(a.commands.prompt(), asking);
+        // a click on the name of the property is on nothing, and the question stays
+        prop_hit(&mut a, Prop::Weight, "label");
+        assert_eq!(a.commands.prompt(), asking);
+        a.handle(Event::Escape);
+        // the right and the middle button do nothing there
+        let (count, at) = (a.commands.log.len(), mid(row(&a, Prop::Color).on));
+        click(&mut a, Button::Right, at.0, at.1);
+        click(&mut a, Button::Middle, at.0, at.1);
+        assert_eq!((a.commands.log.len(), a.drawing.own(0).color), (count, Some(0xff8000)));
+        // over the panel the mouse is not over the drawing, and the wheel does not zoom
+        let scale = a.view.scale;
+        a.handle(Event::Wheel { notches: 1.0 });
+        assert_eq!((a.mouse_in_drawing(), a.mouse_world(), a.view.scale), (None, None, scale));
+        assert!(a.drawing.in_step_now());
+    }
+
+    #[test]
+    fn the_layer_panel_comes_with_the_first_layer_and_leaves_the_drawing_where_it_is() {
+        let mut a = App::new(1280, 800, 2);
+        typed(&mut a, "line 10,10 60,40");
+        typed(&mut a, "");
+        typed(&mut a, "zoom 1.37");
+        let at = |a: &App| (a.view.to_screen(Point::new(10.0, 10.0)), a.view.to_screen(Point::new(60.0, 40.0)));
+        let before = at(&a);
+        assert!(a.layer_rows().is_empty());
+        assert_eq!(a.layout, Layout::new(1280, 800, 2));
+        typed(&mut a, "layer new HIDDEN yellow 0.25");
+        assert_eq!(a.layout, Layout::with_layers(1280, 800, 2, true));
+        assert_eq!((a.view.w, a.view.h), (931.0, 612.0));
+        let close = |p: ((f64, f64), (f64, f64)), q: ((f64, f64), (f64, f64))| {
+            [(p.0.0 - q.0.0), (p.0.1 - q.0.1), (p.1.0 - q.1.0), (p.1.1 - q.1.1)].iter().all(|d| d.abs() < 1e-9)
+        };
+        assert!(close(at(&a), before), "{:?} against {before:?}", at(&a));
+        assert_eq!(a.layer_rows().iter().map(|row| row.layer).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(a.layer_heading(), "Layers");
+        // told to go, it goes, and the drawing stays put again; told to stay, it stays without layers
+        typed(&mut a, "layer panel off");
+        assert_eq!(a.layout, Layout::new(1280, 800, 2));
+        assert!(close(at(&a), before));
+        typed(&mut a, "layer panel on");
+        typed(&mut a, "layer delete HIDDEN");
+        assert_eq!(a.layout.layers.w(), 349);
+        assert_eq!(a.layer_rows().len(), 1);
+        typed(&mut a, "layer panel auto");
+        assert_eq!(a.layout, Layout::new(1280, 800, 2));
+        assert!(close(at(&a), before));
+        // a window resized keeps the panel, down to the width that has no room for it
+        typed(&mut a, "layer new A");
+        a.handle(Event::Resize { w: 1000, h: 700 });
+        assert_eq!(a.layout, Layout::with_layers(1000, 700, 2, true));
+        assert_eq!(a.view.w, 651.0);
+        a.handle(Event::Resize { w: 600, h: 700 });
+        assert_eq!((a.layout.layers.w(), a.view.w), (0, 600.0));
+        assert!(a.layer_rows().is_empty());
+        a.handle(Event::Resize { w: 1280, h: 800 });
+        assert_eq!(a.layout.layers.w(), 349);
+    }
+
+    #[test]
+    fn rows_of_the_layer_panel_lie_under_its_heading() {
+        let mut a = App::new(1280, 800, 2);
+        for name in ["A", "B", "C"] {
+            typed(&mut a, &format!("layer new {name} red 0.25"));
+        }
+        let rows = a.layer_rows();
+        assert_eq!(rows.len(), 4);
+        let l = a.layout;
+        for (nth, r) in rows.iter().enumerate() {
+            assert_eq!(r.layer, nth);
+            assert_eq!((r.row.y0, r.row.h()), (26 + 22 * nth as i32, 22), "one line of text each, under the heading");
+            assert_eq!((r.row.x0, r.row.x1), (l.layers.x0 + 1, l.layers.x1));
+            // mark, sample, name and the three icons from left to right, none over another, all in the row
+            let parts = [r.mark, r.sample, r.name, r.on, r.frozen, r.locked];
+            for pair in parts.windows(2) {
+                assert!(pair[0].x1 <= pair[1].x0, "{pair:?}");
+            }
+            assert!(parts.iter().all(|part| part.x0 >= r.row.x0 && part.x1 <= r.row.x1 && part.y0 == r.row.y0 && part.y1 == r.row.y1));
+            assert_eq!(r.name.w(), 16 * 12, "room for the longest name");
+            let click = |part: Rect| r.click_at(mid(part).0, mid(part).1);
+            assert_eq!(
+                [click(r.mark), click(r.sample), click(r.name), click(r.on), click(r.frozen), click(r.locked)],
+                [PanelClick::Current, PanelClick::Current, PanelClick::Current, PanelClick::On, PanelClick::Frozen, PanelClick::Locked]
+            );
+        }
+    }
+
+    #[test]
+    fn clicks_in_the_layer_panel_set_the_current_layer_and_switch_the_rest() {
+        let mut a = App::new(1280, 800, 2);
+        typed(&mut a, "layer new A red 0.25");
+        typed(&mut a, "layer new B green 0.5");
+        typed(&mut a, "line 10,10 60,10");
+        typed(&mut a, "");
+        let hit = |a: &mut App, at: (i32, i32)| click(a, Button::Left, at.0, at.1);
+        // the name makes the layer the current one
+        let at = mid(row(&a, "B").name);
+        hit(&mut a, at);
+        assert_eq!(a.drawing.current, 2);
+        assert_eq!(said(&a)[said(&a).len() - 2..], ["Command: layer set B", "Current layer: B. New shapes land on it."]);
+        // the lamp turns a layer off and on again, the snowflake freezes and thaws it, the padlock locks and unlocks it
+        let lamp = mid(row(&a, "A").on);
+        hit(&mut a, lamp);
+        assert!(!a.drawing.layers[1].on);
+        hit(&mut a, lamp);
+        assert!(a.drawing.layers[1].on);
+        let flake = mid(row(&a, "A").frozen);
+        hit(&mut a, flake);
+        assert!(a.drawing.layers[1].frozen);
+        hit(&mut a, flake);
+        assert!(!a.drawing.layers[1].frozen);
+        let lock = mid(row(&a, "0").locked);
+        hit(&mut a, lock);
+        assert!(a.drawing.layers[0].locked);
+        assert_eq!(*said(&a).last().unwrap(), "Layer 0 is locked: its 1 object can be seen and snapped to, but not selected or changed.");
+        hit(&mut a, lock);
+        assert!(!a.drawing.layers[0].locked);
+        // the current layer's lamp: refused, as when typed
+        let lamp = mid(row(&a, "B").on);
+        hit(&mut a, lamp);
+        assert!(a.drawing.layers[2].on);
+        assert!(said(&a).last().unwrap().starts_with("B is the current layer"));
+        // the heading, the space between the rows and the buttons, the right and the middle button: nothing
+        let (count, l) = (a.commands.log.len(), a.layout);
+        hit(&mut a, (l.layers.x0 + 50, l.layers.y0 + 10));
+        let over_buttons = a.layer_buttons()[0].1.y0 - 3;
+        hit(&mut a, (l.layers.x0 + 50, over_buttons));
+        click(&mut a, Button::Right, lamp.0, lamp.1);
+        click(&mut a, Button::Middle, lamp.0, lamp.1);
+        assert_eq!(a.commands.log.len(), count);
+        // a click there is no point for the command that is running: it ends it
+        typed(&mut a, "line 10,20 60,20");
+        let at = mid(row(&a, "A").name);
+        hit(&mut a, at);
+        assert_eq!((a.drawing.entities.len(), a.drawing.current, a.commands.prompt()), (2, 1, "Command:"));
+        assert_eq!(a.drawing.layer(1).name, "B");
+        // over the panel the mouse is not over the drawing
+        assert_eq!((a.mouse_in_drawing(), a.mouse_world()), (None, None));
+        assert!(a.drawing.in_step_now());
+    }
+
+    #[test]
+    fn the_buttons_of_the_layer_panel_lie_at_its_foot_under_the_rows() {
+        let mut a = App::new(1280, 800, 2);
+        assert!(a.layer_buttons().is_empty(), "no panel, no buttons");
+        for nth in 0..25 {
+            typed(&mut a, &format!("layer new L{nth} red 0.25"));
+        }
+        let (l, buttons) = (a.layout, a.layer_buttons());
+        assert_eq!(buttons.iter().map(|(button, _)| button.label()).collect::<Vec<_>>(), ["Rename", "Delete", "Set by object"]);
+        // one row high, inside the panel, left to right with room between, and under the last row
+        let last = a.layer_rows().last().unwrap().row;
+        for (nth, (_, rect)) in buttons.iter().enumerate() {
+            assert_eq!(rect.h(), l.line_h);
+            assert!(rect.x0 > l.layers.x0 && rect.x1 <= l.layers.x1 - l.pad && rect.y1 < l.layers.y1, "{rect:?}");
+            assert!(rect.y0 >= last.y1, "{rect:?} under {last:?}");
+            if nth > 0 {
+                assert!(rect.x0 > buttons[nth - 1].1.x1);
+            }
+        }
+        // in a window with no room for the properties panel they are at the foot of the column
+        let low = App::new(1280, 400, 2);
+        assert!(low.layer_buttons().is_empty());
+        let mut low = App::new(1280, 400, 2);
+        typed(&mut low, "layer new A red 0.25");
+        assert_eq!(low.layout.props.h(), 0);
+        assert!(low.layer_buttons().iter().all(|(_, rect)| rect.y1 < low.layout.layers.y1 && rect.y0 >= low.layer_rows().last().unwrap().row.y1));
+    }
+
+    #[test]
+    fn clicks_on_the_buttons_of_the_layer_panel_rename_delete_and_set_by_object() {
+        let mut a = App::new(1280, 800, 2);
+        typed(&mut a, "layer new A red 0.25");
+        typed(&mut a, "layer new B green 0.5");
+        typed(&mut a, "layer new C blue 0.25");
+        typed(&mut a, "layer set B");
+        typed(&mut a, "line 10,10 60,10");
+        typed(&mut a, "");
+        typed(&mut a, "layer set 0");
+        let hit = |a: &mut App, at: (i32, i32)| click(a, Button::Left, at.0, at.1);
+        let button = |a: &App, which: LayerButton| mid(a.layer_buttons().into_iter().find(|(button, _)| *button == which).unwrap().1);
+        // Rename, the row of the layer, and the new name typed
+        let at = button(&a, LayerButton::Rename);
+        hit(&mut a, at);
+        assert_eq!(a.commands.prompt(), "layer rename - name of the layer (or click it in the panel):");
+        assert_eq!(a.commands.layer_button_lit(), Some(LayerButton::Rename));
+        let at = mid(row(&a, "A").on);
+        hit(&mut a, at);
+        assert_eq!(a.commands.prompt(), "layer rename - its new name:");
+        typed(&mut a, "AXES");
+        assert_eq!(a.drawing.layers[1], crate::layer::Layer { name: "AXES".into(), ..a.drawing.layers[1].clone() });
+        assert!(a.drawing.layers[1].on, "the click on its lamp named it, and did not turn it off");
+        // Delete and an empty layer; Delete and a layer with an object, then the layer that takes it
+        let at = button(&a, LayerButton::Delete);
+        hit(&mut a, at);
+        let at = mid(row(&a, "C").name);
+        hit(&mut a, at);
+        assert_eq!(*said(&a).last().unwrap(), "Layer C deleted; 3 layers left.");
+        let at = button(&a, LayerButton::Delete);
+        hit(&mut a, at);
+        let at = mid(row(&a, "B").name);
+        hit(&mut a, at);
+        assert_eq!(a.commands.prompt(), "layer delete - name of the layer its objects go on (or click it in the panel; Enter leaves the layer as it is):");
+        assert_eq!(a.commands.layer_button_lit(), Some(LayerButton::Delete));
+        let at = mid(row(&a, "AXES").name);
+        hit(&mut a, at);
+        assert_eq!(
+            *said(&a).last().unwrap(),
+            "Layer B deleted: its 1 object is on AXES now, and drawn as AXES is: red, 0.25 mm, continuous. 2 layers left."
+        );
+        assert_eq!((a.drawing.layers.len(), a.drawing.layer(0).name.as_str(), a.drawing.current), (2, "AXES", 0));
+        // Set by object, and a click on the line: its layer is the current one, and the
+        // line is not selected
+        let at = button(&a, LayerButton::ByObject);
+        hit(&mut a, at);
+        assert_eq!(a.commands.layer_button_lit(), Some(LayerButton::ByObject));
+        let on_line = a.view.to_screen(Point::new(35.0, 10.0));
+        hit(&mut a, (on_line.0.round() as i32, on_line.1.round() as i32));
+        assert_eq!(said(&a)[said(&a).len() - 2..], ["Object 1 (line) is on layer AXES.", "Current layer: AXES. New shapes land on it."]);
+        assert_eq!((a.drawing.current, a.commands.prompt()), (1, "Command:"));
+        assert!(a.commands.selection().is_empty());
+        // a button clicked again takes its question back, and one clicked in the middle of
+        // another command ends that command
+        let at = button(&a, LayerButton::Delete);
+        hit(&mut a, at);
+        hit(&mut a, at);
+        assert_eq!((a.commands.prompt(), a.commands.layer_button_lit()), ("Command:", None));
+        typed(&mut a, "line 10,20 60,20");
+        hit(&mut a, at);
+        assert_eq!((a.drawing.entities.len(), a.commands.layer_button_lit()), (2, Some(LayerButton::Delete)));
+        assert!(a.drawing.in_step_now());
+    }
+
+    #[test]
+    fn the_wheel_over_the_layer_panel_scrolls_it_when_there_are_more_layers_than_rows() {
+        // 322 high leaves a drawing area of 134: the heading, three rows and the buttons
+        let mut a = App::new(1280, 322, 2);
+        for name in ["A", "B", "C", "D"] {
+            typed(&mut a, &format!("layer new {name} red 0.25"));
+        }
+        let shown = |a: &App| a.layer_rows().iter().map(|row| a.drawing.layers[row.layer].name.clone()).collect::<Vec<_>>().join(" ");
+        assert_eq!((shown(&a), a.layer_heading()), ("0 A B".to_string(), "Layers 1 to 3 of 5".to_string()));
+        let scale = a.view.scale;
+        a.handle(Event::MouseMove { x: 1000, y: 50 });
+        a.handle(Event::Wheel { notches: -1.0 });
+        assert_eq!((shown(&a), a.layer_heading()), ("A B C".to_string(), "Layers 2 to 4 of 5".to_string()));
+        a.handle(Event::Wheel { notches: -5.0 });
+        assert_eq!((shown(&a), a.layer_heading()), ("B C D".to_string(), "Layers 3 to 5 of 5".to_string()));
+        a.handle(Event::Wheel { notches: 1.0 });
+        assert_eq!(shown(&a), "A B C");
+        a.handle(Event::Wheel { notches: 9.0 });
+        assert_eq!(shown(&a), "0 A B");
+        assert_eq!(a.view.scale, scale, "the wheel over the panel does not zoom");
+        // a click goes to the layer the row shows now
+        a.handle(Event::Wheel { notches: -2.0 });
+        let at = mid(a.layer_rows()[2].name);
+        click(&mut a, Button::Left, at.0, at.1);
+        assert_eq!(a.drawing.layers[a.drawing.current].name, "D");
+        // with layers deleted the rows close up again
+        typed(&mut a, "layer set 0");
+        typed(&mut a, "layer delete D");
+        typed(&mut a, "layer delete C");
+        assert_eq!((shown(&a), a.layer_heading()), ("0 A B".to_string(), "Layers".to_string()));
+        // over the drawing the wheel still zooms
+        a.handle(Event::MouseMove { x: 300, y: 50 });
+        a.handle(Event::Wheel { notches: 1.0 });
+        assert_eq!(a.view.scale, scale * WHEEL_STEP);
+    }
+
+    #[test]
+    fn the_mouse_cannot_take_what_is_on_a_locked_layer() {
+        let mut a = App::new(1280, 800, 2);
+        typed(&mut a, "layer new KEPT red 0.25");
+        typed(&mut a, "layer set KEPT");
+        typed(&mut a, "line 10,10 60,10");
+        typed(&mut a, "");
+        typed(&mut a, "layer set 0");
+        typed(&mut a, "line 10,20 60,20");
+        typed(&mut a, "");
+        typed(&mut a, "layer lock KEPT");
+        let px = |a: &App, x: f64, y: f64| {
+            let (sx, sy) = a.view.to_screen(Point::new(x, y));
+            (sx.floor() as i32, sy.floor() as i32)
+        };
+        // over the locked line nothing is marked; over the other, it is
+        let on_locked = px(&a, 35.0, 10.0);
+        a.handle(Event::MouseMove { x: on_locked.0, y: on_locked.1 + 2 });
+        assert!(a.marked().is_empty());
+        let on_free = px(&a, 35.0, 20.0);
+        a.handle(Event::MouseMove { x: on_free.0, y: on_free.1 + 2 });
+        assert_eq!(a.marked(), [1]);
+        // a click on it says why not
+        click(&mut a, Button::Left, on_locked.0, on_locked.1 + 2);
+        assert!(a.commands.selection().is_empty());
+        assert_eq!(
+            *said(&a).last().unwrap(),
+            "Object 1 (line) is on layer KEPT, which is locked: it can be seen and snapped to, but not selected or changed. \
+             To change it, type layer unlock KEPT first."
+        );
+        // a crossing box over both takes the one, and shows only that one as about to be taken
+        let (from, to) = (px(&a, 40.0, 25.0), px(&a, 30.0, 5.0));
+        a.handle(Event::MouseDown { button: Button::Left, x: from.0, y: from.1, shift: false });
+        a.handle(Event::MouseMove { x: to.0, y: to.1 });
+        assert_eq!(a.marked(), [1]);
+        a.handle(Event::MouseUp { button: Button::Left });
+        assert_eq!(a.commands.selection(), [1]);
+        assert!(said(&a).last().unwrap().ends_with("1 object touched, 1 added; 1 in the selection. 1 object on locked layers is left alone."));
+        // the Delete key takes the one selected and leaves the locked line
+        a.handle(Event::Delete);
+        assert_eq!(a.drawing.entities, [Entity::Line { a: Point::new(10.0, 10.0), b: Point::new(60.0, 10.0) }]);
+        assert_eq!(a.drawing.layer(0).name, "KEPT");
+        // a click near its end still snaps a new line onto it
+        typed(&mut a, "line");
+        let end = px(&a, 10.0, 10.0);
+        click(&mut a, Button::Left, end.0 + 3, end.1 - 3);
+        assert_eq!(*said(&a).last().unwrap(), "line - first point: end 10,10");
     }
 }

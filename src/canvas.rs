@@ -41,11 +41,96 @@ impl Rect {
     }
 }
 
-/// Lengths of the drawn and skipped parts of a dashed line, in pixels.
-#[derive(Clone, Copy)]
+/// How a stroke is broken into dashes: the lengths, in pixels, of what is
+/// drawn and what is skipped in turn, repeated along it. A line is measured
+/// from its first point and an arc from its start, counterclockwise.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Dash {
-    pub on: f64,
-    pub off: f64,
+    /// Drawn, skipped, drawn, skipped: the first `count` of them.
+    parts: [f64; Dash::PARTS],
+    count: usize,
+    /// How far into the pattern the stroke begins. The strokes of one
+    /// outline are given one after the other where the last left off, so
+    /// the pattern runs on through the corners between them.
+    pub phase: f64,
+    /// The pattern is measured from the far end of the stroke back to its
+    /// beginning: for an arc that its outline goes round clockwise.
+    pub back: bool,
+}
+
+impl Dash {
+    /// The most parts a pattern can have: two dashes and the gaps after them.
+    pub const PARTS: usize = 4;
+
+    /// Dashes `on` long with gaps of `off` between them.
+    pub const fn even(on: f64, off: f64) -> Dash {
+        Dash { parts: [on, off, 0.0, 0.0], count: 2, phase: 0.0, back: false }
+    }
+
+    /// The pattern `parts` is: drawn and skipped lengths in turn, two or
+    /// four of them, each `by` times as long.
+    pub fn of(parts: &[f64], by: f64) -> Dash {
+        debug_assert!(parts.len() == 2 || parts.len() == Dash::PARTS);
+        let mut own = [0.0; Dash::PARTS];
+        for (to, from) in own.iter_mut().zip(parts) {
+            *to = from * by;
+        }
+        Dash { parts: own, count: parts.len().min(Dash::PARTS) & !1, phase: 0.0, back: false }
+    }
+
+    /// The length after which the pattern repeats.
+    pub fn period(&self) -> f64 {
+        self.parts[..self.count].iter().sum()
+    }
+
+    /// The same pattern `by` times the size, begun as far into it in proportion.
+    pub fn by(self, by: f64) -> Dash {
+        Dash { parts: self.parts.map(|part| part * by), phase: self.phase * by, ..self }
+    }
+
+    /// What is drawn and what is skipped in turn, in one round of it.
+    pub fn parts(&self) -> &[f64] {
+        &self.parts[..self.count]
+    }
+
+    /// The shortest of its dashes and gaps.
+    pub fn shortest(&self) -> f64 {
+        self.parts().iter().copied().fold(f64::INFINITY, f64::min)
+    }
+
+    /// The same pattern for a stroke that begins `phase` pixels into it.
+    pub fn from(self, phase: f64) -> Dash {
+        Dash { phase, ..self }
+    }
+
+    /// The same pattern measured from the far end of the stroke.
+    pub fn backwards(self, back: bool) -> Dash {
+        Dash { back, ..self }
+    }
+
+    /// Whether the point `along` pixels from the beginning of a stroke
+    /// `length` long is in a dash.
+    #[cfg(test)]
+    pub fn covers(&self, along: f64, length: f64) -> bool {
+        self.inside(along, length) >= 0.0
+    }
+
+    /// How far inside a dash the point `along` pixels from the beginning of
+    /// a stroke `length` long is: negative in a gap, by how far it is to
+    /// the nearest dash.
+    pub fn inside(&self, along: f64, length: f64) -> f64 {
+        let period = self.period();
+        let at = self.phase + if self.back { length - along } else { along };
+        let m = at.rem_euclid(period);
+        // The first dash of the next round is the nearest one to the end of the last gap.
+        let mut best = m - period;
+        let mut from = 0.0;
+        for pair in self.parts[..self.count].chunks(2) {
+            best = best.max((m - from).min(from + pair[0] - m));
+            from += pair[0] + pair[1];
+        }
+        best
+    }
 }
 
 pub struct Canvas {
@@ -194,11 +279,7 @@ impl Canvas {
             match dash {
                 // How far inside a dash the pixel is, so dashes end as
                 // smoothly as the line's sides.
-                Some(d) => {
-                    let m = (along + skipped).rem_euclid(d.on + d.off);
-                    let inside = m.min(d.on - m).max(m - (d.on + d.off));
-                    across.min(inside + 0.5)
-                }
+                Some(d) => across.min(d.inside(along + skipped, len) + 0.5),
                 None => across,
             }
         };
@@ -268,6 +349,8 @@ impl Canvas {
             }
         });
         let start_rad = sweep.map_or(0.0, |(start, _)| start.to_radians());
+        let turn = sweep.map_or(std::f64::consts::TAU, |(start, end)| crate::geom::sweep(start, end).to_radians());
+        let length = r * turn;
 
         // The pixels that can be touched: the box around the arc, inside the clip.
         let (mut x_lo, mut x_hi, mut y_lo, mut y_hi) = (cx - outer, cx + outer, cy - outer, cy + outer);
@@ -304,10 +387,15 @@ impl Canvas {
             };
             match dash {
                 Some(d) if across > 0.0 => {
-                    let turned = (v.1.atan2(v.0) - start_rad).rem_euclid(std::f64::consts::TAU);
-                    let m = (turned * r).rem_euclid(d.on + d.off);
-                    let inside = m.min(d.on - m).max(m - (d.on + d.off));
-                    across.min(inside + 0.5)
+                    let mut turned = (v.1.atan2(v.0) - start_rad).rem_euclid(std::f64::consts::TAU);
+                    // Off the arc on the side of its start, the pattern is
+                    // that of just before the start, not of most of a turn
+                    // past the end, so that a dash another stroke brings up
+                    // to this one is met.
+                    if turned > turn && std::f64::consts::TAU - turned < turned - turn {
+                        turned -= std::f64::consts::TAU;
+                    }
+                    across.min(d.inside(turned * r, length) + 0.5)
                 }
                 _ => across,
             }
@@ -480,9 +568,93 @@ mod tests {
     #[test]
     fn dashes_leave_gaps() {
         let mut c = Canvas::new(40, 5);
-        c.line((0.0, 2.5), (40.0, 2.5), 1.0, WHITE, Some(Dash { on: 6.0, off: 4.0 }));
+        c.line((0.0, 2.5), (40.0, 2.5), 1.0, WHITE, Some(Dash::even(6.0, 4.0)));
         let row: String = (0..40).map(|x| if c.get(x, 2) != 0 { '#' } else { '.' }).collect();
         assert_eq!(row, "######....######....######....######....");
+    }
+
+    /// Row `y` of the picture from the left edge: `#` for a lit pixel.
+    fn row(c: &Canvas, y: i32) -> String {
+        (0..c.w as i32).map(|x| if c.get(x, y) != 0 { '#' } else { '.' }).collect()
+    }
+
+    #[test]
+    fn a_pattern_of_long_and_short_dashes_repeats() {
+        let mut c = Canvas::new(40, 5);
+        let dash = Dash::of(&[8.0, 2.0, 2.0, 2.0], 1.0);
+        assert_eq!(dash.period(), 14.0);
+        c.line((0.0, 2.5), (40.0, 2.5), 1.0, WHITE, Some(dash));
+        assert_eq!(row(&c, 2), "########..##..########..##..########..##");
+        // twice the size
+        let mut c = Canvas::new(40, 5);
+        c.line((0.0, 2.5), (40.0, 2.5), 1.0, WHITE, Some(Dash::of(&[8.0, 2.0, 2.0, 2.0], 2.0)));
+        assert_eq!(row(&c, 2), "################....####....############");
+        // how far inside a dash a point is: half its length in the middle, less than nothing in a gap
+        assert_eq!(dash.inside(4.0, 40.0), 4.0);
+        assert_eq!(dash.inside(9.0, 40.0), -1.0);
+        assert_eq!(dash.inside(11.0, 40.0), 1.0);
+        assert_eq!(dash.inside(13.5, 40.0), -0.5);
+        assert_eq!(dash.inside(14.0 + 4.0, 40.0), 4.0);
+        assert_eq!(dash.inside(-1.0, 40.0), -1.0);
+    }
+
+    #[test]
+    fn a_stroke_takes_the_pattern_up_part_way_through_or_from_its_far_end() {
+        // 5 pixels into dashes of 6 and gaps of 4: one more pixel of the first dash, then the gap
+        let mut c = Canvas::new(25, 5);
+        c.line((0.0, 2.5), (25.0, 2.5), 1.0, WHITE, Some(Dash::even(6.0, 4.0).from(5.0)));
+        assert_eq!(row(&c, 2), "#....######....######....");
+        // two strokes end to end with the second begun where the first left off are one
+        // stroke: no dash is cut short or begun again at the join
+        let mut whole = Canvas::new(40, 5);
+        whole.line((0.0, 2.5), (40.0, 2.5), 1.0, WHITE, Some(Dash::even(6.0, 4.0)));
+        let mut parts = Canvas::new(40, 5);
+        parts.line((0.0, 2.5), (13.0, 2.5), 1.0, WHITE, Some(Dash::even(6.0, 4.0)));
+        parts.line((13.0, 2.5), (40.0, 2.5), 1.0, WHITE, Some(Dash::even(6.0, 4.0).from(13.0)));
+        assert_eq!(row(&parts, 2), row(&whole, 2));
+        assert_eq!(row(&parts, 2), "######....######....######....######....");
+        // measured from the far end: the last 6 pixels are a dash
+        let mut c = Canvas::new(25, 5);
+        c.line((0.0, 2.5), (25.0, 2.5), 1.0, WHITE, Some(Dash::even(6.0, 4.0).backwards(true)));
+        assert_eq!(row(&c, 2), "#####....######....######");
+    }
+
+    #[test]
+    fn dashes_are_laid_along_an_arc_from_its_start_or_back_from_its_end() {
+        // A quarter circle of radius 40 is 62.83 long: dashes and gaps of a tenth of that
+        // each, so it begins with a dash and ends with a gap, or the other way about.
+        let part = 40.0 * std::f64::consts::FRAC_PI_2 / 10.0;
+        let lit_at = |c: &Canvas, deg: f64| {
+            let (sin, cos) = deg.to_radians().sin_cos();
+            c.get((50.5 + 40.0 * cos).floor() as i32, (50.5 - 40.0 * sin).floor() as i32) != 0
+        };
+        let mut c = Canvas::new(100, 100);
+        c.arc((50.5, 50.5), 40.0, Some((0.0, 90.0)), 1.0, WHITE, Some(Dash::even(part, part)));
+        let mut back = Canvas::new(100, 100);
+        back.arc((50.5, 50.5), 40.0, Some((0.0, 90.0)), 1.0, WHITE, Some(Dash::even(part, part).backwards(true)));
+        for tenth in 0..10 {
+            // the middle of each tenth of the arc
+            let deg = 9.0 * tenth as f64 + 4.5;
+            assert_eq!(lit_at(&c, deg), tenth % 2 == 0, "{deg}");
+            assert_eq!(lit_at(&back, deg), tenth % 2 == 1, "{deg} from the end");
+        }
+    }
+
+    #[test]
+    fn round_the_start_of_an_arc_the_pattern_is_that_of_just_before_it() {
+        // A wide arc that starts at 0 degrees and goes up: its round end
+        // reaches 3 pixels below the start, at 70.5,50.5.
+        let below = |dash: Dash| {
+            let mut c = Canvas::new(100, 100);
+            c.arc((50.5, 50.5), 20.0, Some((0.0, 90.0)), 5.0, WHITE, Some(dash));
+            (c.get(70, 52), c.get(70, 48))
+        };
+        // begun at the beginning of a dash, the arc is cut square at its start
+        assert_eq!(below(Dash::even(10.0, 10.0)), (0, WHITE));
+        // begun half way along a dash, the dash is there before the start too
+        assert_eq!(below(Dash::even(10.0, 10.0).from(5.0)), (WHITE, WHITE));
+        // and begun in a gap, nothing is
+        assert_eq!(below(Dash::even(10.0, 10.0).from(13.0)), (0, 0));
     }
 
     #[test]
@@ -605,7 +777,7 @@ mod tests {
         let mut solid = Canvas::new(60, 60);
         solid.arc((30.5, 30.5), 20.0, None, 1.0, WHITE, None);
         let mut dashed = Canvas::new(60, 60);
-        dashed.arc((30.5, 30.5), 20.0, None, 1.0, WHITE, Some(Dash { on: 6.0, off: 4.0 }));
+        dashed.arc((30.5, 30.5), 20.0, None, 1.0, WHITE, Some(Dash::even(6.0, 4.0)));
         let sum = |c: &Canvas| c.px.iter().map(|p| (p & 0xff) as f64 / 255.0).sum::<f64>();
         let share = sum(&dashed) / sum(&solid);
         assert!((share - 0.6).abs() < 0.08, "{share}");

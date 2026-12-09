@@ -10,8 +10,15 @@ boundaries or carry them on to them, `offset` to copy an object a distance to
 one side of itself, `fillet` and `chamfer` to round a corner or cut it off,
 `break`, `join` and `explode` to cut an object in two, make one object of
 several that meet end to end and take a polyline apart into its sides,
-`array` to copy what is selected in rows and columns or round a centre, and
-`list` to read any of it back in numbers.
+`array` to copy what is selected in rows and columns or round a centre,
+layers with a name, a colour, a lineweight in millimetres and a line type (continuous,
+dashed for hidden edges, long and short dashes for centre lines) that can
+be turned off, frozen and locked, `ltscale` to set how long the dashes are
+in drawing units, `lwdisplay` to draw every line thin, `properties` to put what is selected on another layer or
+give it a colour, a lineweight, a line type or a line type scale of its own,
+with a panel that shows what the selection has, `match` to make objects
+like another one in all of that or some of it, and `list` to read any of
+it back in numbers.
 `DESIGN.md` says how it is put together, `FEATURES.md` what is done and what
 is planned, `CHANGELOG.md` what changed and when.
 
@@ -44,6 +51,11 @@ Type at the command line; nothing needs to be clicked first.
 | `join` (`j`) | make one object of what is selected: lines in one line become one line, arcs of one circle one arc, anything else that meets end to end one polyline |
 | `explode` (`xp`) | take each selected polyline apart into its sides, lines and arcs between the same vertices |
 | `array` (`ar`) | copy what is selected in rows and columns (`r`: rows, columns, the distance between rows, the distance between columns) or round a centre (`p`: the centre, how many in all, the angle they fill, and whether the copies are turned) |
+| `properties` (`pr`) | what is selected: `layer` and a name to put it on another layer; `color`, `type` or `lineweight` and a value to give it one of its own in place of its layer's, or `bylayer` to give that back; `scale` and a number for a line type scale of its own; alone, what the selection has of each |
+| `match` (`ma`, `matchprop`) | make objects like another one: point at the one to copy from, then at each of the others, which take its layer, colour, line type, lineweight and line type scale; `only` and some of `layer color type lineweight scale` copies those alone, `all` everything again, `undo` puts the last one back |
+| `lwdisplay` (`lwt`) | `on` or `off`: lines are drawn as wide as their lineweights say, or all one pixel wide |
+| `ltscale` (`lts`) | the line type scale of the drawing: a number more than 0, by which the dashes and gaps of every line type are multiplied, in drawing units |
+| `layer` (`la`) | layers: `new` with a name, a colour, a lineweight and a line type, `set` the one new shapes land on (by name, or by an object on it), `color`, `lineweight`, `type`, `on`, `off`, `freeze`, `thaw`, `lock`, `unlock`, `rename`, `delete` (with the layer its objects go on, if it has any), `put` what is selected on one, `panel`, `list` |
 | `list` (`li`) | print the exact geometry of an object: click it, or type `last`, or a point on it |
 | `osnap` (`os`) | choose the object snaps that are always on: any of `end mid cen int per tan nea`, or `all`, `none`, `on`, `off` |
 | `snap` | grid snap: `on`, `off`, a spacing such as `5`, or `grid` for the grid as shown |
@@ -711,6 +723,516 @@ and a point to carry by that is the centre itself.
 `examples/array-refused.cmd` has them. There is no undo for an array yet:
 the report names the copies, and `select` and `delete` take them out.
 
+## Layers
+
+Every object is on a layer, and a layer says how its objects are drawn and
+what can be done with them: a name, a colour, a lineweight, a line type,
+and whether it is on, frozen or locked. A drawing starts with the one layer
+`0`, white, 0.25 mm and continuous, and as long as that is the only
+one nothing on the screen or in a listing mentions layers.
+
+![A plate on six layers: centre lines in long and short dashes, hidden edges dashed, the outline locked, the construction lines off and the hatching frozen](docs/layers.png)
+
+    layer new DIMS green 0.18     a layer: its name, its colour, its lineweight in millimetres
+    layer new HIDDEN yellow 0.25 hidden
+                                  and its line type, when it is not continuous
+    layer set HIDDEN              new shapes land on it from now on
+    layer set 150,60              the same for the layer of the object at that point; layer set alone takes a click on one
+    layer color HIDDEN #ff8000    a colour by name or as #rrggbb
+    layer lineweight OUTLINE 0.5  one of the list below (lw for short; width is read as the same word)
+    layer type CENTRE center      continuous, hidden or center
+    layer off CONSTR              hidden; layer on CONSTR shows it again
+    layer freeze HATCH            out of the drawing; layer thaw HATCH brings it back
+    layer lock OUTLINE            seen and snapped to, not selected or changed; layer unlock
+    layer off *                   every layer but the current one (also freeze, and on, thaw, lock, unlock)
+    layer put DIMS                what is selected goes on DIMS (the same as properties layer DIMS)
+    layer rename DIMS DIMENSIONS  its objects stay on it
+    layer delete HATCH            when nothing is on it
+    layer delete HATCH HIDDEN     what is on HATCH goes on HIDDEN, then HATCH is deleted
+    layer                         lists the layers, then asks what to do
+
+`layer` takes one of these at a time and then ends; typed alone it lists the
+layers and asks. `layer new` with only a name makes the layer white, 0.25
+mm and continuous and asks for the colour, the lineweight and the line
+type, where Enter keeps each. With the name, the colour and the lineweight
+on one line it asks nothing more. A name has up to 16 letters, digits, `-`,
+`_` and `.`, and is found whatever the case of its letters. The colours
+with names are white, red, yellow, green, cyan, blue, magenta, orange and
+gray.
+
+**A line that is refused changes nothing.** A line of `layer`,
+`properties` or `ltscale` is carried out only if every word of it is
+taken. A wrong word anywhere along it, or a word left over at its end that
+is not another command, and what the words before it did is put back: the
+layers, which of them is current, the layer and the properties of every
+object, the line type scale and the selection are as they were before the
+line, and the complaint ends by saying so.
+
+    Command: layer new OLD red 2
+    "2" is a width in pixels, which lines no longer have. A lineweight is in millimetres, one of: 0.13 0.15 0.18 0.20 0.25 0.30 0.35 0.40 0.50 0.53 0.60 0.70 0.80 0.90 1.00 1.06 1.20 1.40 1.58 2.00 2.11. For 2 mm, type 2.00 or 2mm. The line is refused as a whole: no layer OLD was made.
+    Command: layer rename DIMS DIMENSIONS now
+    "now" is one word too many: the command ends before it, and it is not the name of another. The line is refused as a whole: nothing was changed.
+
+Two commands on one line are one line: `layer set A layer off NOPE`
+leaves the current layer where it was. A layer made by a line of its own
+(`layer new OLD`, Enter) is made, and a wrong answer to the questions
+that follow is asked for again. This holds for these three commands. A
+command that draws or edits keeps what it did before a wrong word, on
+purpose: a point that is no point is said to be none and asked for again,
+and the sides drawn before it stay.
+
+    Command: line 0,0 10,0 10,10 nowhere
+    "nowhere" is not a point. Type 10,20 or @5,0 or @50<30, or click.
+    line - next point (or close, undo):
+
+**Renaming and deleting.** `layer rename` gives a layer another name, and
+everything on it stays on it. Layer `0` keeps its name, and a name another
+layer has is refused. `layer delete` takes a layer out of the list. Layer
+`0` and the current layer are refused. A layer with objects on it is
+refused too, unless the layer they are to go on is named after it:
+
+    Command: layer delete HATCH
+    Layer HATCH has 6 objects on it, and a layer is not deleted from under its objects. Say which layer they go on, as in layer delete HATCH 0, or delete them first.
+    Command: layer delete HATCH HIDDEN
+    Layer HATCH deleted: its 6 objects are on HIDDEN now, and drawn as HIDDEN is: yellow, 0.25 mm, hidden. HATCH was frozen, so they were not shown; now they are. 6 layers left.
+
+The objects take the colour, the lineweight and the line type of their
+new layer, except what they have of their own, which they keep. They
+cannot go on the layer that is being deleted or on a locked one, and a
+locked layer gives up none: it is unlocked first. If the new layer is off
+or frozen they are hidden with it, and the report says so.
+
+**The layer of an object as the current one.** `layer set` takes a point
+where it takes a name (no name can have a comma in it): the object
+nearest that point is found, and its layer becomes the current one.
+`layer set` alone asks, and a click on an object answers; the object
+under the mouse is marked while it asks. The object is only read, as
+`list` reads one, so it can be on a locked layer, and it is not selected.
+
+    Command: layer set 150,60
+    Object 10 (line) is on layer CENTRE.
+    Current layer: CENTRE. New shapes land on it.
+
+![The plate after housekeeping: CONSTR is called CONSTRUCTION, HATCH is gone and its six lines are yellow dashes on HIDDEN, which is the current layer](docs/layers-housekeeping.png)
+
+`examples/layers-housekeeping.cmd`, run after `layers.cmd`, renames
+CONSTR, deletes HATCH once its lines have HIDDEN to go on, makes the
+layers of two objects current by a point and by a click, and tries
+fourteen things that are refused (it ends with exit status 1 on purpose).
+
+**Lineweights.** A layer's lines have a weight in millimetres, as they
+would on paper, and it is one of these and nothing between them:
+
+    0.13 0.15 0.18 0.20 0.25 0.30 0.35 0.40 0.50 0.53 0.60 0.70 0.80 0.90 1.00 1.06 1.20 1.40 1.58 2.00 2.11
+
+It is typed as a number with or without `mm` after it: `0.5`, `0.50`,
+`.5mm`. On the screen a line is 4 pixels wide for each millimetre, at any
+zoom, and never under one pixel:
+
+| Lineweight | 0.13 to 0.25 | 0.30 | 0.35 | 0.40 | 0.50 | 0.70 | 1.00 | 1.40 | 2.00 | 2.11 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Pixels | 1 | 1.2 | 1.4 | 1.6 | 2 | 2.8 | 4 | 5.6 | 8 | 8.4 |
+
+So everything up to 0.25 mm looks the same, and the usual pair of 0.25
+and 0.5 is one pixel and two. A part of a pixel is drawn fainter, which is
+how 0.35 is told from 0.25. `lwdisplay off` (`lwt off`) draws every line
+one pixel wide whatever its weight, for a drawing too crowded to read
+with them, and `lwdisplay on` shows them again; the status bar says
+`lwdisplay off` meanwhile. Nothing in the drawing changes with it: the
+layer list and the samples in the layer panel show the weights either
+way.
+
+| ![The plate with its outline at 0.5 mm, two pixels wide](docs/layers.png) | ![The same with lwdisplay off: every line one pixel wide](docs/layers-thin.png) |
+|---|---|
+| `layers.cmd`: outline 0.5 mm, hidden and centre lines 0.25 | `lwdisplay.cmd`: the same, `lwdisplay off` |
+
+Widths used to be whole numbers of pixels, 1 to 8. Such a number is
+refused wherever a lineweight is wanted, even 1 and 2, which the list
+has: a script written for pixels would otherwise get lines of one and two
+millimetres without a word. One and two millimetres are typed `1.0` or
+`1mm`, `2.00` or `2mm`. A number that is not on the list is refused too.
+A layer there is keeps the weight it has, and a layer that the refused
+line would have made is not made:
+
+    Command: layer new OUTLINE white 2
+    "2" is a width in pixels, which lines no longer have. A lineweight is in millimetres, one of: 0.13 0.15 0.18 0.20 0.25 0.30 0.35 0.40 0.50 0.53 0.60 0.70 0.80 0.90 1.00 1.06 1.20 1.40 1.58 2.00 2.11. For 2 mm, type 2.00 or 2mm. The line is refused as a whole: no layer OUTLINE was made.
+    Command: layer lineweight CENTRE 0.45
+    "0.45" is not a lineweight. The lineweights are, in millimetres: 0.13 0.15 0.18 0.20 0.25 0.30 0.35 0.40 0.50 0.53 0.60 0.70 0.80 0.90 1.00 1.06 1.20 1.40 1.58 2.00 2.11.
+
+A script that fails this way ends with exit status 1 and names the line
+of each number it has to change (`examples/lineweight-refused.cmd` is one).
+
+**Line types.** A layer is `continuous`, `hidden` or `center`, and every
+line, arc, circle and polyline on it is drawn that way: `hidden` in dashes
+twice as long as the gaps between them, `center` in a long dash and a short
+one in turn. `solid`, `dashed` and `centre` are read as the same three. Any
+other name is refused and the layer keeps the type it has:
+
+    Command: layer type HIDDEN dotted
+    "dotted" is not a line type. Type one of continuous, hidden, center.
+    layer type - continuous, hidden (dashes) or center (long and short dashes in turn):
+
+The pattern is measured in drawing units, as the drawing is: a hidden
+line's dashes are 6 units and its gaps 3, a centre line's long dashes 15
+and its short dashes and gaps 3. All of them are multiplied by the **line
+type scale** of the drawing, which is 1 in a new one:
+
+    ltscale 2                     every pattern twice the size: hidden dashes of 12, gaps of 6
+    ltscale                       says what the scale is, then asks (lts for short)
+
+An object can have a scale of its own on top of that (`properties scale`,
+in the next section): its pattern is the drawing's scale times its own.
+The status bar shows the drawing's scale while it is not 1. A scale is more
+than 0, from 0.000001 to 1000000. Anything else is refused and the scale
+stays what it was:
+
+    Command: ltscale 0
+    "0" cannot be the line type scale: it has to be more than 0. Type a number such as 0.5 or 2.
+    ltscale - line type scale of the drawing, a number more than 0 such as 0.5 or 2:
+
+| ![The plate with a line type scale of 2, at the zoom of the picture above](docs/ltscale-2.png) | ![The same with the groove at half the scale, selected](docs/ltscale-own.png) |
+|---|---|
+| `ltscale.cmd`: scale 2, the zoom of the picture above | `ltscale-own.cmd`: the groove at a half of its own |
+
+Since the pattern is part of the drawing, an object has the same dashes at
+any zoom: as many of them, at the same places along it. Zooming in makes
+them longer on the screen, as it makes the object longer, until one dash
+fills the window. `list` says how they lie:
+
+    Command: list 26,52
+    object 21 of 37, on layer HIDDEN: polyline, open, 4 vertices
+      ...
+      line type hidden at scale 1: 15 dashes of 5.87, gaps of 2.93; drawn unbroken when zoomed out below 0.681 px/unit
+
+**From far off** an object is drawn unbroken, once its shortest dash or
+gap would be less than 2 pixels on the screen: closer together than that,
+dashes cannot be told from a whole line or from each other. (For a line
+drawn more than 4 pixels wide, which is one heavier than 1 mm, it is half
+its width, since a narrower gap is a nick in the line.) At a scale of 1 the gaps of a hidden or a centre line
+are 3 units, so that is below about 0.67 pixels a unit, and in proportion
+at another scale: about 0.33 at 2, 1.33 at a half. Each object goes by its
+own gaps, which the fitting described below makes a little more or less
+than 3, so the objects of a drawing do not all go at the same zoom. On the
+plate, 200 units wide, the two hidden edges go below 0.66 and 0.68 pixels
+a unit and the two long centre lines below 0.64 and 0.70, which is when
+the plate is about 135 pixels wide; the short crosses on the corner holes
+go first, below 1.3. The last line of `list` gives the zoom for the object.
+
+| ![The plate at 1.07 pixels a unit](docs/layers-far.png) | ![The round end of its groove at 19 pixels a unit](docs/layers-close.png) |
+|---|---|
+| `layers-far.cmd`: a third of the size, the same dashes; the crosses are unbroken | `layers-close.cmd`: 18 times closer, the same dashes larger |
+
+The pattern is laid along the whole of each object and made a little
+longer or shorter, by a fifth at most on anything longer than two rounds
+of it, so that the object takes a whole number of rounds:
+
+- **A line or an arc** begins and ends with a whole dash, a centre line
+  with a long one, so two centre lines that cross at their middles cross
+  in a dash.
+- **A polyline** has one pattern from its first vertex to its last. It
+  runs on through every corner and round every arc side where the side
+  before left off; it does not begin again on each side. A corner can
+  therefore fall in a gap.
+- **A circle or a closed polyline** takes whole rounds only, so the
+  pattern comes back to where it began without a short dash or a long gap
+  there, and a dash is centred on the first vertex.
+- **A short object** gets a smaller pattern, down to a third of the size,
+  to keep at least two dashes: at a scale of 1 a hidden line down to 5
+  units long. A centre line shorter than 13 units keeps its short dash and
+  gives up length at its two ends, down to 7 units: the cross on a small
+  hole stays long, short, long. Anything shorter than that is drawn whole,
+  since it is no longer than a dash, and `list` says so. At another scale
+  those lengths are that many times as much, so a larger scale leaves more
+  short objects whole; a scale of its own brings one back.
+
+The samples in the layer panel and the properties panel are not part of
+the drawing and are always the same size.
+
+Selected and marked objects keep their dashes, in the colour of the
+selection or the mark. A gap is part of the object: a click or a snap on it
+finds the object as it does on a dash.
+
+**The current layer** is the one new shapes land on: lines, polylines,
+rectangles, circles and arcs. What an edit makes goes with what it was made
+from, whatever the current layer is: a copy, an array's copies and an
+offset are on the layer of their original; the piece beyond a trim or a
+break and the sides of an exploded polyline stay on the layer of the
+object; a joined object is on the layer of the first of its pieces; the arc
+of a fillet or the line of a chamfer is on the layer of the two objects if
+they share one, and on the current layer if they do not. The current layer
+cannot be turned off or frozen, so what is drawn is always seen: make
+another one current first.
+
+**What each state means:**
+
+| The layer is | Drawn | Click, box, typed point | Snaps | `select all` | `zoom extents` | Can be changed |
+|---|---|---|---|---|---|---|
+| on | yes | yes | yes | yes | yes | yes |
+| off | no | no | no | yes, and says how many | yes | yes, if selected with `all` or before it was turned off |
+| frozen | no | no | no | no | no | no |
+| locked | yes | no, and says why | yes | no | yes | no |
+
+Off only hides: the layer is still part of the drawing, so moving
+everything with `select all` takes it along. Frozen takes it out until it
+is thawed. Locked keeps it in sight and in reach of every snap, for drawing
+onto, but nothing selects it and no command changes it:
+
+    Command: move 117.5,77.5
+    Object 5 (circle) is on layer OUTLINE, which is locked: it can be seen and snapped to, but not
+      selected or changed. To change it, type layer unlock OUTLINE first.
+    move - select objects: click, drag, or type w, c, all, last, r (Enter when done):
+
+The same is said by `select`, `copy`, `delete`, `trim`, `extend`, `offset`,
+`fillet`, `chamfer`, `break`, `join`, `explode` and `array`, for a click and
+for a typed point alike, and the drawing is left as it was. A window or a
+crossing box takes what it can and says how many objects on locked layers
+it left alone. The mouse over a locked object marks nothing, and where a
+locked and an unlocked object are both within reach of a click the
+unlocked one is taken. `list` reads a locked object like any other, and
+names its layer. Locking or freezing a layer lets go of whatever was
+selected on it. A locked layer can still be the current one: new shapes
+land on it and are locked once drawn.
+
+**The layer panel** is at the right of the drawing area whenever the
+drawing has a layer besides `0` (`layer panel on`, `off` or `auto` says
+otherwise), with the properties panel under it. Each row is one layer: an arrowhead before the current one, a
+line in its colour, lineweight and line type, its name, and three marks. The lamp is lit
+while the layer is on and a ring while it is off; the snowflake is lit
+while it is frozen; the padlock is shut and lit while it is locked. A
+click on the name makes the layer the current one, and a click on a mark
+switches it. Each click is the `layer` line it stands for, which the
+command line shows, so it ends a command that is running, as typing
+another command does. With more layers than rows the wheel over the panel
+scrolls it, and its heading says which are in view. The status bar names
+the current layer.
+
+At the foot of the panel are three buttons. Each types the start of a
+`layer` line and leaves it asking which layer, and a click anywhere in a
+row is the answer:
+
+- **Rename**, then a row: the new name is typed at the command line.
+- **Delete**, then a row: an empty layer goes at once. For one with
+  objects on it the panel asks where they go, and a click on a second row
+  says; Enter or Escape leaves the layer as it is. Layer `0` and the
+  current layer are refused, as when typed.
+- **Set by object**, then a click on an object in the drawing: its layer
+  becomes the current one. A click on a row still names that layer.
+
+The button is lit while its question stands, and a second click on it
+takes the question back. The rows answer any other option of `layer` that
+is waiting for a name in the same way (`layer off`, then a click on a
+row). While nothing is asked, a click on a row is what it was.
+
+`examples/layers.cmd` draws the plate above on six layers and prints how
+they stand; `examples/layers-locked.cmd`, run after it, tries to move,
+delete, trim, offset, fillet and break the locked outline (it ends with
+exit status 1 on purpose), then snaps a line onto it and lists it.
+`examples/layers-far.cmd` and `examples/layers-close.cmd`, each run after
+`layers.cmd`, show the plate from far off and from close to, for the
+pictures of the line types above. `examples/ltscale.cmd`, run after
+`layers.cmd`, doubles the line type scale and lists the hidden edges
+before and after; `examples/ltscale-own.cmd`, run after those two, gives
+the groove half the scale of its own; `examples/ltscale-refused.cmd`, run
+after `layers.cmd`, is what `ltscale` and `properties scale` refuse (it
+ends with exit status 1 on purpose).
+
+There are the three types only, and a layer has no scale of its own: the
+drawing has one and each object can.
+
+## Properties: changing what is selected
+
+An object takes its colour, its lineweight and its line type from its layer:
+each is `bylayer`. `properties` changes that for what is selected. It puts
+the selection on another layer, or gives it a colour, a lineweight or a line
+type of its own, which it then keeps whatever its layer has and whichever
+layer it is put on, until `bylayer` gives it back. It also gives the
+selection a line type scale of its own, on top of the drawing's.
+
+![The six lines of the hatching selected, three of them on another layer and one with a colour of its own: the properties panel says where they differ](docs/properties.png)
+
+    properties layer HIDDEN       what is selected goes on HIDDEN, and is drawn as HIDDEN is
+    properties color red          its own colour, by name or as #rrggbb
+    properties type center        its own line type: continuous, hidden or center
+    properties lineweight 0.7     its own lineweight, one of the list (lw for short)
+    properties color bylayer      the layer's again; the same for type and lineweight
+    properties scale 0.5          its own line type scale: dashes half the size the drawing's scale gives
+    properties scale 1            none of its own again
+    properties                    says what the selection has of each, then asks what to change
+
+`properties` (`pr`) acts on the selection, as `move` and `delete` do, and
+with nothing selected it asks for the objects first. It takes one thing to
+change and its value, then ends. Typed alone it lists the five:
+
+    Command: properties
+    Properties of the 6 objects selected:
+      layer: varies (HIDDEN on 3, HATCH on 3)
+      color: varies (bylayer on 5, red on 1)
+      type: bylayer
+      lineweight: bylayer (0.25 mm)
+      scale: 1
+    properties - layer, color, type, lineweight or scale to change (Enter ends):
+
+A value is the one all the selected objects have. `bylayer` means each
+takes its layer's, and is followed by what that is when their layers all
+give the same: here both layers are 0.25 mm, but one is dashed and the
+other is not. `varies` means the objects differ, and the listing says how
+many have which. `list` names what an object has of its own:
+
+    object 23 of 37, on layer HIDDEN, with its own color red: line from 12,52 to 28,68   length 22.627416998   angle 45°   delta 16,16
+
+**The scale** is the line type scale of the objects themselves. It is not
+a layer's to give, so it is never `bylayer`: it is a number, 1 unless an
+object has been given another, and the dashes of the object are the size
+the drawing's scale times this one makes them. With the drawing at 2, an
+object at 0.5 has the dashes it would have in a drawing at 1, and the
+listing says what the two come to:
+
+    Command: properties scale 0.5
+    1 object now has 0.5 as its own line type scale, on top of the drawing's 2.
+    Command: properties
+    Properties of the 1 object selected:
+      ...
+      scale: 0.5 (times the drawing's 2: 1)
+
+It changes nothing that can be seen in an object whose line type is
+continuous, and the answer says so.
+
+**The properties panel** is under the layer panel, and is there whenever
+that is. Its heading says how much is selected, and its five rows are the
+layer, the colour, the line type, the lineweight and the line type scale of the
+selection:
+
+- **The value** is `varies` in the dimmest text where the objects differ,
+  `bylayer` where each takes its layer's, and the value itself in the
+  brightest text where it is the objects' own. The layer is its name. A
+  scale is its number, brightest when it is not 1.
+- **A sample** follows the value when everything selected is drawn with
+  the same: a patch of the colour, a line of the line type, a line as
+  wide as the lineweight is drawn. It shows how the objects are drawn, so after `bylayer` it shows
+  what the layer gives, and it is missing where the objects are drawn
+  differently, as for the line type above.
+- **The arrowheads** before and after the value step through the choices:
+  for a colour `bylayer` and the nine that have names, for a line type
+  `bylayer` and the three, for a lineweight `bylayer` and the list from
+  lightest to heaviest, for the layer
+  the layers the objects can be put on and still be seen and selected
+  (not one that is off, frozen or locked). From `varies` a step on goes to
+  the first choice and a step back to the last. For the scale a step on
+  doubles it and a step back halves it, and from `varies` either gives 1.
+- **A click on the value** asks for it at the command line, for a colour
+  by number, a lineweight far down the list or a scale that is not a
+  power of two.
+
+Each click is the `properties` line it stands for, which the command line
+shows, as with the layer panel. With nothing selected the rows are empty
+and a click does nothing. A selected object is drawn in the colour of the
+selection, so a new colour shows in the panel's patch at once and in the
+drawing when the object is let go of; a new lineweight or line type shows in
+the drawing straight away.
+
+**What is refused**, with the selection and the drawing left as they were:
+
+    Command: properties layer OUTLINE
+    Layer OUTLINE is locked, so nothing can be put on it. Unlock it first: layer unlock OUTLINE.
+    Command: properties color puce
+    "puce" is not a color. Type bylayer, one of white, red, yellow, green, cyan, blue, magenta, orange, gray, or a number such as #ff8000.
+    Command: properties type dotted
+    "dotted" is not a line type. Type bylayer or one of continuous, hidden, center.
+    Command: properties lineweight 0.45
+    "0.45" is not a lineweight. The lineweights are, in millimetres: 0.13 0.15 0.18 0.20 0.25 0.30 0.35 0.40 0.50 0.53 0.60 0.70 0.80 0.90 1.00 1.06 1.20 1.40 1.58 2.00 2.11.
+    Command: properties lineweight 3
+    "3" is a width in pixels, which lines no longer have. A lineweight is in millimetres, one of: 0.13 0.15 0.18 0.20 0.25 0.30 0.35 0.40 0.50 0.53 0.60 0.70 0.80 0.90 1.00 1.06 1.20 1.40 1.58 2.00 2.11.
+    Command: properties scale 0
+    "0" cannot be the line type scale of an object: it has to be more than 0. Type a number such as 0.5 or 2.
+    Command: properties scale -0.5
+    "-0.5" cannot be the line type scale of an object: it has to be more than 0. Type a number such as 0.5 or 2.
+
+A locked layer takes nothing, by `properties layer` or by `layer put`,
+which is the same thing. What is on a locked layer cannot be selected, so
+it cannot be changed either: a point on it is refused as in every other
+command. A colour too dark to show on the background is refused, as for a
+layer. After a value that is refused the question is asked again.
+
+What is made from an object has what the object has of its own: a copy,
+the copies of an array, an offset, the piece beyond a trim or a break, the
+sides of an exploded polyline. The arc of a fillet or the line of a
+chamfer has what its two objects both have the same.
+
+`examples/properties.cmd`, run after `examples/layers.cmd`, puts three
+lines of the plate's hatching on HIDDEN, makes one of them red and ends
+with all six selected, as in the picture. Let go of, two of them are
+yellow dashes, one is red dashes and three are gray and whole.
+`examples/properties-refused.cmd`, also run after `layers.cmd`, is what
+`properties` refuses (it ends with exit status 1 on purpose).
+
+## Matching: making objects like another one
+
+`match` (`ma`; `matchprop` is read too) copies from one object to others
+what `properties` sets one thing at a time. The first object pointed at
+is the one to copy from; each one pointed at after it is put on that
+object's layer and given what that object has of its own: its colour,
+its line type, its lineweight and its line type scale. Enter ends.
+
+![The plate with the two centre lines through the bore in red dashes, like the red line of the hatching, and the dimension line along the bottom red](docs/match.png)
+
+    match                 click the object to copy from, then the others; Enter ends
+    match 16,56 150,60 100,110
+                          the same by points: the object at 16,56, then those at 150,60 and 100,110
+    match 16,56 only color type 100,-20
+                          only its colour and its line type, for the object at 100,-20
+    only layer            (while it asks) from now on only the layer; all gives everything back
+    undo                  (while it asks) the last object changed is as it was
+
+A click takes the object under the mouse, and a typed point the object
+nearest to it, however far, with how far said. While the command asks,
+the object copied from is marked, and so is the one a click would change.
+Nothing is selected by it, and what was selected stays selected.
+
+    Command: match 16,56 150,60 100,110
+    Object 23 (line) is the one to copy from: layer HIDDEN, color red, line type bylayer (hidden), lineweight bylayer (0.25 mm), line type scale 1.
+    Object 10 (line) is made like object 23: layer HIDDEN, color red, line type bylayer, lineweight bylayer, line type scale 1.
+    Object 11 (line) is made like object 23: layer HIDDEN, color red, line type bylayer, lineweight bylayer, line type scale 1.
+
+**What is copied is what the object has, not what it looks like.** An
+object that takes its colour from its layer has the colour `bylayer`, and
+that is what the others get. With the layer copied too they are on the
+same layer and so look the same. With `only color` they are `bylayer` on
+their own layers, and take the colour of those; the report says what
+that comes to:
+
+    Command: match 16,56 only color type 100,-20
+    Copying only: color, line type. The rest of each object stays as it is.
+    Object 30 (line) is made like object 23: color red, line type bylayer (continuous on DIMS).
+
+**Only some of it.** `only` is followed by one or more of `layer`,
+`color`, `type`, `lineweight` and `scale` (the short names `properties`
+reads are read here: `la`, `c`, `lt`, `lw`, `s`). On a line the list ends
+at the first word that is not one of them, which is read for what it is,
+usually the next point. `only` alone asks, on as many lines as it takes,
+until Enter. It can be said before the object to copy from, and it holds
+until `all` or the end of the command.
+
+**Locked layers.** The object copied from is only read, so it can be on a
+locked layer. An object on a locked layer cannot be made like another: it
+is refused in the sentence every command has for it, and the command goes
+on asking.
+
+    Command: match 16,56 50,0
+    Object 4 (polyline) is on layer OUTLINE, which is locked: it can be seen and snapped to, but not selected or changed. To change it, type layer unlock OUTLINE first.
+
+Copied from an object on a locked layer, the layer goes with the rest:
+the object changed is on the locked layer afterwards and locked with it,
+and the report says so. (`properties layer` and `layer put` still refuse
+a locked layer; `match` does not, because the object pointed at says
+which layer is meant, lock and all.) `undo` puts it back.
+
+A wrong word is refused and what was done before it stays, as in the
+other commands that edit. `examples/match.cmd`, run after `layers.cmd`
+and `properties.cmd`, makes the two centre lines like the red line of the
+hatching, gives a dimension line its colour and line type only, is
+refused the locked outline (it ends with exit status 1 on purpose), and
+copies from the locked bore and undoes it.
+
 ## Checking the numbers
 
 `list` asks for an object and prints what it is, in the command panel and on
@@ -787,7 +1309,33 @@ after (`break.cmd`, `join.cmd`, `explode.cmd`), all three with the mouse
 three for array: bolt circles, rows and columns and keys by typed numbers
 with every copy listed (`array.cmd`), with the mouse (`array-clicks.cmd`,
 [picture](docs/array.png)), and arrays that cannot be made
-(`array-refused.cmd`, exit status 1 on purpose).
+(`array-refused.cmd`, exit status 1 on purpose), and four for layers: a
+plate on six layers with dashed hidden edges and centre lines
+(`layers.cmd`, [picture](docs/layers.png)), what its locked outline
+refuses (`layers-locked.cmd`, exit status 1 on purpose), and the plate
+from far off and from close to (`layers-far.cmd`, `layers-close.cmd`,
+[pictures](docs/layers-far.png)), where each object has the dashes it had,
+one for layer housekeeping, run after `layers.cmd`: a layer renamed,
+another deleted into a third, the current layer taken from an object, and
+what is refused (`layers-housekeeping.cmd`,
+[picture](docs/layers-housekeeping.png), exit status 1 on purpose),
+three for the line type scale, each run after `layers.cmd`: the plate at a
+scale of 2 (`ltscale.cmd`, [picture](docs/ltscale-2.png)), its groove at
+half of that of its own (`ltscale-own.cmd`, run after `ltscale.cmd`,
+[picture](docs/ltscale-own.png)), and what is refused
+(`ltscale-refused.cmd`, exit status 1 on purpose),
+two for lineweights, each run after `layers.cmd`: the plate with every
+line drawn thin (`lwdisplay.cmd`, [picture](docs/layers-thin.png)), and
+widths in pixels and lineweights off the list refused
+(`lineweight-refused.cmd`, exit status 1 on purpose),
+two for properties, each run after `layers.cmd`: lines of the hatching
+put on another layer and one made red (`properties.cmd`,
+[picture](docs/properties.png)), and what is refused
+(`properties-refused.cmd`, exit status 1 on purpose),
+and one for matching, run after `layers.cmd` and `properties.cmd`: the
+centre lines made like the red line of the hatching, and the locked
+outline refused (`match.cmd`, [picture](docs/match.png), exit status 1 on
+purpose).
 
 A script that only types draws the same thing at any zoom and in any window
 size. Lines that stand in for the mouse (`!click`, `!move`, and for

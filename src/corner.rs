@@ -780,7 +780,7 @@ mod tests {
     }
 
     fn drawing(entities: Vec<Entity>) -> Drawing {
-        Drawing { entities }
+        Drawing::of(entities)
     }
 
     /// Fillet of objects 1 and 2, pointed at with these two points.

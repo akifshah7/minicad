@@ -39,25 +39,41 @@
 //! `array` asks, for the selection, either for rows and columns and how
 //! far apart they are, or for a centre, how many in all and the angle they
 //! fill (`array.rs`).
+//!
+//! Every object is on a layer. New shapes land on the current one; what an
+//! edit makes goes on the layer of what it was made from. An object on a
+//! layer that is off or frozen cannot be pointed at, and one on a locked
+//! layer can be snapped to and listed but is refused by everything that
+//! would select or change it (`commands/layers.rs`, which also has the
+//! `layer` command).
 
 use crate::array;
 use crate::coords::{number, parse_point};
 use crate::corner::{self, Cut};
-use crate::drawing::{Drawing, Entity, Vertex};
+use crate::drawing::{Drawing, Entity, Filing, Vertex};
 use crate::join;
 use crate::geom::{
     Bounds, Point, arc_by_radius, arc_through, circle_through, fmt_exact, fmt_num, fmt_point, fmt_point_exact, fmt_sig,
     heading_at_end,
     tangent_bulge, through_bulge, turns_left,
 };
+use crate::linetype::{self, LineType};
+use crate::lineweight::{self, Lineweight};
 use crate::listing::describe;
 use crate::offset::{self, Reach};
+use crate::props::Own;
 use crate::select;
 use crate::snap::{self, Mode, Modes, Snap};
 use crate::split;
 use crate::track::{self, Aim, By, Step};
 use crate::trim;
 use crate::view::View;
+
+mod layers;
+mod matching;
+mod props;
+pub use layers::{LayerButton, PanelClick};
+pub use props::PropClick;
 
 /// Something a command asks the program around it to do.
 #[derive(Debug, PartialEq)]
@@ -102,10 +118,16 @@ enum Cmd {
     Join,
     Explode,
     Array,
+    Layer,
+    Properties,
+    /// Makes objects like another one in layer and properties.
+    MatchProp,
     Osnap,
     Snap,
     Ortho,
     Polar,
+    LtScale,
+    LwDisplay,
     Zoom,
     Pan,
     Snapshot,
@@ -156,11 +178,23 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("xp", Cmd::Explode),
     ("array", Cmd::Array),
     ("ar", Cmd::Array),
+    ("layer", Cmd::Layer),
+    ("la", Cmd::Layer),
+    ("properties", Cmd::Properties),
+    ("props", Cmd::Properties),
+    ("pr", Cmd::Properties),
+    ("match", Cmd::MatchProp),
+    ("matchprop", Cmd::MatchProp),
+    ("ma", Cmd::MatchProp),
     ("osnap", Cmd::Osnap),
     ("os", Cmd::Osnap),
     ("snap", Cmd::Snap),
     ("ortho", Cmd::Ortho),
     ("polar", Cmd::Polar),
+    ("ltscale", Cmd::LtScale),
+    ("lts", Cmd::LtScale),
+    ("lwdisplay", Cmd::LwDisplay),
+    ("lwt", Cmd::LwDisplay),
     ("zoom", Cmd::Zoom),
     ("z", Cmd::Zoom),
     ("pan", Cmd::Pan),
@@ -194,6 +228,9 @@ enum Edit {
     Explode,
     /// Copies of the selection in rows and columns, or round a centre.
     Array,
+    /// The layer of the selection, or a colour, a width or a line type of
+    /// its own.
+    Properties,
 }
 
 /// What `array` has been told so far.
@@ -304,6 +341,13 @@ enum Active {
     Break { picked: Option<usize>, round: bool, first: Option<Point>, done: Vec<Fitted> },
     /// Array: copies of the selection, once enough has been said.
     Array(Arrayed),
+    /// Layer: one option, and what it needs.
+    Layer(layers::Ask),
+    /// Properties: which of them to change for the selection, and to what.
+    Props(props::Ask),
+    /// Match properties: the object to copy from, then the objects to make
+    /// like it.
+    Match(matching::Matching),
     /// Chooses the object snaps that are always on. The first kind named
     /// starts the choice afresh; `named` says that has happened.
     Osnap { named: bool },
@@ -312,6 +356,10 @@ enum Active {
     Ortho,
     /// Polar tracking: on, off, or the angle between guides.
     Polar,
+    /// The line type scale of the drawing.
+    LtScale,
+    /// Whether lines are drawn as wide as their lineweights say: on or off.
+    LwDisplay,
     Zoom,
     ZoomWindow { first: Option<Point> },
     Pan,
@@ -369,6 +417,9 @@ pub struct Commands {
     /// it. Guides leave at 0 degrees and every `polar_step` after.
     pub polar: bool,
     pub polar_step: Step,
+    /// Lines are drawn as wide as their lineweights say. Off, every line
+    /// is one pixel wide, whatever its lineweight is.
+    pub lineweights: bool,
     /// Where the mouse is, if it is over the drawing: the direction a
     /// typed length goes in. Kept up to date by whoever owns the mouse.
     pub pointer: Option<Point>,
@@ -379,8 +430,40 @@ pub struct Commands {
     /// More words of the typed line follow the one being handled. A
     /// setting says how it stands only when it is left asking.
     more_words: bool,
+    /// The word of the typed line after the one being handled, if there
+    /// is one.
+    next_word: Option<String>,
+    /// Whether the layer panel is shown, if `layer panel` has said. Left
+    /// to itself it is shown when the drawing has a layer besides `0`.
+    pub layer_panel: Option<bool>,
+    /// How things stood before the typed line being handled began to
+    /// change layers, properties or the line type scale. Only ever set
+    /// while such a line is handled: a mistake further along it puts all
+    /// of this back, so that a refused line changes nothing.
+    kept: Option<Kept>,
     pub log: Vec<LogLine>,
     effects: Vec<Effect>,
+}
+
+/// What a line of `layer`, `properties` or `ltscale` goes back to if it is
+/// refused part of the way along.
+struct Kept {
+    filing: Filing,
+    selection: Vec<usize>,
+    panel: Option<bool>,
+    /// What was being asked when the line began.
+    back: Back,
+    /// How many lines the history had.
+    log: usize,
+}
+
+/// What `layer` or `properties` was asking when a typed line began, if
+/// either was.
+#[derive(Clone, Copy)]
+enum Back {
+    Idle,
+    Layer(layers::Ask),
+    Props(props::Ask),
 }
 
 /// Splits a typed line into words, first closing up spaces inside a point so
@@ -504,10 +587,14 @@ impl Commands {
             grid_step: None,
             ortho: false,
             polar: false,
+            lineweights: true,
             polar_step: Step::whole(15),
             pointer: None,
             resume: None,
             more_words: false,
+            next_word: None,
+            layer_panel: None,
+            kept: None,
             log: Vec::new(),
             effects: Vec::new(),
         }
@@ -572,6 +659,8 @@ impl Commands {
                 (Some(Edit::Explode), true) => "explode - remove objects: click, drag, or type w, c, all, last, a (Enter explodes):",
                 (Some(Edit::Array), false) => "array - select objects: click, drag, or type w, c, all, last, r (Enter when done):",
                 (Some(Edit::Array), true) => "array - remove objects: click, drag, or type w, c, all, last, a (Enter when done):",
+                (Some(Edit::Properties), false) => "properties - select objects: click, drag, or type w, c, all, last, r (Enter when done):",
+                (Some(Edit::Properties), true) => "properties - remove objects: click, drag, or type w, c, all, last, a (Enter when done):",
             },
             Active::SelectBox { crossing: false, first: None, .. } => "select window - first corner:",
             Active::SelectBox { crossing: false, first: Some(_), .. } => "select window - other corner:",
@@ -630,10 +719,15 @@ impl Commands {
             Active::Array(Arrayed::Round { loose: true, .. }) => {
                 "array - point of the objects that is carried round (Enter for the middle of them):"
             }
+            Active::Layer(ask) => self.layer_prompt(*ask),
+            Active::Props(ask) => self.props_prompt(*ask),
+            Active::Match(matching) => matching.prompt(),
             Active::Osnap { .. } => "osnap - snaps to keep on (end mid cen int per tan nea), or all, none, on, off:",
             Active::GridSnap => "snap - on, off, grid for the grid as shown, or a spacing such as 5:",
             Active::Ortho => "ortho - on or off:",
             Active::Polar => "polar - on, off, or the angle between guides such as 15:",
+            Active::LtScale => "ltscale - line type scale of the drawing, a number more than 0 such as 0.5 or 2:",
+            Active::LwDisplay => "lwdisplay - on to draw lines as wide as their lineweights say, off to draw them all thin:",
             Active::Zoom => "zoom - extents, window, in, out or a factor:",
             Active::ZoomWindow { first: None } => "zoom window - first corner:",
             Active::ZoomWindow { first: Some(_) } => "zoom window - other corner:",
@@ -664,10 +758,15 @@ impl Commands {
             | Active::Corner { .. }
             | Active::Break { .. }
             | Active::Array(_)
+            | Active::Layer(_)
+            | Active::Props(_)
+            | Active::Match(_)
             | Active::Osnap { .. }
             | Active::GridSnap
             | Active::Ortho
             | Active::Polar
+            | Active::LtScale
+            | Active::LwDisplay
             | Active::Zoom
             | Active::Pan
             | Active::Snapshot => None,
@@ -836,9 +935,20 @@ impl Commands {
     /// would take; while `break` asks for an object, the one a click would
     /// take, and while it asks where to break it, the one taken.
     pub fn marked(&self, mouse: Option<Point>, drawing: &Drawing, view: &View) -> Vec<usize> {
-        let under = || mouse.and_then(|m| drawing.pick(m, self.pick_px / view.scale));
+        let seen = || mouse.and_then(|m| drawing.pick(m, self.pick_px / view.scale));
+        // A click on an object of a locked layer does nothing to it, so it
+        // is not marked, except for `list`, which only reads.
+        let under = || seen().filter(|&i| drawing.open(i));
         match &self.active {
-            Active::List { shown } => shown.iter().copied().chain(under()).filter(|&i| i < drawing.entities.len()).collect(),
+            Active::List { shown } => shown.iter().copied().chain(seen()).filter(|&i| i < drawing.entities.len()).collect(),
+            // `layer set` only reads the object too: its layer.
+            Active::Layer(_) if self.layer_by_object() => seen().into_iter().collect(),
+            // So does `match` with the object it copies from; after
+            // that one it marks that one, and the one a click would change.
+            Active::Match(matching) => match matching.source().filter(|&i| i < drawing.entities.len()) {
+                None => seen().into_iter().collect(),
+                Some(source) => std::iter::once(source).chain(under().filter(|&i| i != source)).collect(),
+            },
             Active::Idle | Active::Select { .. } | Active::Offset { how: Some(_), picked: None, .. } | Active::Break { picked: None, .. } => {
                 under().into_iter().collect()
             }
@@ -857,6 +967,13 @@ impl Commands {
     /// order.
     pub fn selection(&self) -> &[usize] {
         &self.selection
+    }
+
+    /// The selection as the next command will find it: without what has
+    /// since gone from the drawing or onto a locked or frozen layer.
+    pub fn chosen(&self, drawing: &Drawing) -> Vec<usize> {
+        let stays = |i: &usize| *i < drawing.entities.len() && !drawing.layer(*i).locked && !drawing.layer(*i).frozen;
+        self.selection.iter().copied().filter(stays).collect()
     }
 
     /// Whether the mouse picks objects now: a click selects the object
@@ -881,9 +998,11 @@ impl Commands {
         }
     }
 
-    /// Forgets places in the selection that the drawing no longer has.
+    /// Forgets places in the selection that the drawing no longer has,
+    /// and objects whose layer has been locked or frozen since they were
+    /// selected: nothing that acts on the selection may change those.
     fn tidy(&mut self, drawing: &Drawing) {
-        self.selection.retain(|&i| i < drawing.entities.len());
+        self.selection = self.chosen(drawing);
     }
 
     /// Adds the objects at `found` (ascending) to the selection, or takes
@@ -905,6 +1024,9 @@ impl Commands {
     /// and says so. `off` is the typed point it was found from and how far
     /// from that point it is.
     fn pick_one(&mut self, index: usize, off: Option<(Point, f64)>, remove: bool, drawing: &Drawing) {
+        if self.barred(index, drawing) {
+            return;
+        }
         let mut what = format!("Object {} ({})", index + 1, select::kind(&drawing.entities[index]));
         if let Some((p, apart)) = off.filter(|(_, apart)| *apart > 0.0) {
             what += &format!(", {} from {},", fmt_sig(apart, 6), fmt_point(p));
@@ -943,13 +1065,24 @@ impl Commands {
         let remove = remove || self.removing();
         let found = select::in_box(drawing, a, b, crossing);
         let span = format!("{} {} to {}", if crossing { "Crossing" } else { "Window" }, fmt_point(a), fmt_point(b));
+        // What the box would have taken but for the lock on its layer.
+        let locked = match select::locked_in_box(drawing, a, b, crossing).len() {
+            0 => String::new(),
+            n => format!(" {} on locked layers {} left alone.", objects(n), if n == 1 { "is" } else { "are" }),
+        };
         if found.is_empty() {
-            self.info(format!("{span}: {}.", if crossing { "nothing touches it" } else { "nothing is wholly inside it" }));
+            let nothing = match (crossing, locked.is_empty()) {
+                (true, true) => "nothing touches it",
+                (false, true) => "nothing is wholly inside it",
+                (true, false) => "nothing that can be selected touches it",
+                (false, false) => "nothing that can be selected is wholly inside it",
+            };
+            self.info(format!("{span}: {nothing}.{locked}"));
             return;
         }
         let changed = self.take(&found, remove);
         self.info(format!(
-            "{span}: {} {}, {changed} {}; {} in the selection.",
+            "{span}: {} {}, {changed} {}; {} in the selection.{locked}",
             objects(found.len()),
             if crossing { "touched" } else { "inside" },
             if remove { "dropped" } else { "added" },
@@ -999,6 +1132,7 @@ impl Commands {
                 self.info(format!("{} selected.", objects(self.selection.len())));
                 Active::Array(Arrayed::Kind)
             }
+            Edit::Properties => self.props_start(drawing),
         }
     }
 
@@ -1026,12 +1160,12 @@ impl Commands {
             return split::split(drawing.entities.get(index)?, first, Some(second)).ok()?.gone.map(|gone| (gone, false));
         }
         if let Active::Corner { size: Size::Known(cut), first: Some(first), .. } = self.active {
-            let index = drawing.pick(mouse, self.pick_px / view.scale)?;
+            let index = drawing.pick(mouse, self.pick_px / view.scale).filter(|&i| drawing.open(i))?;
             drawing.entities.get(first.0)?;
             return corner::fit(drawing, first, (index, mouse), cut).ok()?.piece.map(|piece| (piece, true));
         }
         let Active::Fit { extend, .. } = self.active else { return None };
-        let index = drawing.pick(mouse, self.pick_px / view.scale)?;
+        let index = drawing.pick(mouse, self.pick_px / view.scale).filter(|&i| drawing.open(i))?;
         Some((self.fitting(index, mouse, drawing)?.ok()?.piece, extend))
     }
 
@@ -1041,6 +1175,9 @@ impl Commands {
     /// other object keeps its place; it is a boundary if the object was.
     fn fit(&mut self, index: usize, pick: Point, drawing: &mut Drawing) -> bool {
         self.tidy(drawing);
+        if self.barred(index, drawing) {
+            return false;
+        }
         let Some(result) = self.fitting(index, pick, drawing) else { return false };
         let what = format!("Object {} ({})", index + 1, select::kind(&drawing.entities[index]));
         let change = match result {
@@ -1051,7 +1188,7 @@ impl Commands {
         let was = std::mem::replace(&mut drawing.entities[index], change.kept);
         let split = change.far.is_some();
         if let Some(far) = change.far {
-            drawing.entities.push(far);
+            drawing.add_like(far, index);
             if self.selection.contains(&index) {
                 self.selection.push(drawing.entities.len() - 1);
             }
@@ -1097,7 +1234,7 @@ impl Commands {
         // piece beyond is still the last object.
         let gone = last.split.then(|| drawing.entities.len());
         if last.split {
-            drawing.entities.pop();
+            drawing.pop();
         }
         let what = format!("Object {} ({})", last.index + 1, select::kind(&last.was));
         if let Some(place) = drawing.entities.get_mut(last.index) {
@@ -1114,6 +1251,9 @@ impl Commands {
     /// The object at place `index` is the one `break` is to break, unless
     /// it is one that cannot be broken.
     fn break_pick(&mut self, index: usize, drawing: &Drawing) -> bool {
+        if self.barred(index, drawing) {
+            return false;
+        }
         let Some(entity) = drawing.entities.get(index) else { return false };
         if matches!(entity, Entity::Polyline { .. }) {
             return self.refuse(split::Why::Outline.text(index + 1, select::kind(entity)));
@@ -1177,7 +1317,7 @@ impl Commands {
         let was = std::mem::replace(&mut drawing.entities[index], change.kept);
         let split = change.far.is_some();
         if let Some(far) = change.far {
-            drawing.entities.push(far);
+            drawing.add_like(far, index);
             if self.selection.contains(&index) {
                 self.selection.push(drawing.entities.len() - 1);
             }
@@ -1216,16 +1356,7 @@ impl Commands {
         let who = if places.len() <= 8 { format!("Objects {}", join::listed(&places)) } else { format!("{} objects", places.len()) };
         let first = places[0];
         drawing.entities[first] = joined.shape;
-        let mut gone = places[1..].iter().copied().peekable();
-        let mut place = 0;
-        drawing.entities.retain(|_| {
-            let hit = gone.peek() == Some(&place);
-            if hit {
-                gone.next();
-            }
-            place += 1;
-            !hit
-        });
+        drawing.remove_all(&places[1..]);
         self.selection = vec![first];
         self.info(format!("{who} joined into {what}: it is object {} of {}.", first + 1, drawing.entities.len()));
     }
@@ -1260,7 +1391,7 @@ impl Commands {
             let from = drawing.entities.len() + 1;
             for side in sides {
                 chosen.push(drawing.entities.len());
-                drawing.entities.push(side);
+                drawing.add_like(side, place);
             }
             let to = drawing.entities.len();
             let where_now = match count {
@@ -1311,7 +1442,9 @@ impl Commands {
             Err(why) => return self.refuse(why.text(&what)),
         };
         let kind = select::kind(&made.shape);
-        drawing.entities.push(made.shape);
+        // The copy is on the layer of the object it was made from, and has
+        // what that has of its own.
+        drawing.add_like(made.shape, index);
         if let Active::Offset { made, .. } = &mut self.active {
             *made += 1;
         }
@@ -1347,7 +1480,7 @@ impl Commands {
         // copy made last is still the last object.
         (*made, *picked) = (*made - 1, None);
         let place = drawing.entities.len();
-        drawing.entities.pop();
+        drawing.pop();
         self.tidy(drawing);
         self.info(format!("Object {place} is gone again."));
         true
@@ -1359,6 +1492,9 @@ impl Commands {
     /// either way the command goes back to asking for a first.
     fn corner_at(&mut self, index: usize, at: Point, drawing: &mut Drawing) -> bool {
         self.tidy(drawing);
+        if self.barred(index, drawing) {
+            return false;
+        }
         let Active::Corner { size: Size::Known(cut), first, .. } = &mut self.active else { return false };
         let cut = *cut;
         let Some(one) = first.take().filter(|one| one.0 < drawing.entities.len()) else {
@@ -1379,7 +1515,12 @@ impl Commands {
             change.kept.into_iter().map(|(place, shape)| (place, std::mem::replace(&mut drawing.entities[place], shape))).collect();
         let added = change.own && change.piece.is_some();
         if let (true, Some(piece)) = (change.own, change.piece) {
-            drawing.entities.push(piece);
+            // Between two objects of one layer the arc or the line is on
+            // that layer; between two layers it is on the current one. It
+            // has a colour, a width or a line type of its own only where
+            // the two objects have the same one.
+            let (a, b) = (drawing.filed(one.0), drawing.filed(two.0));
+            drawing.add_filed(piece, (if a.0 == b.0 { a.0 } else { drawing.current }, a.1.shared_with(b.1)));
         }
         if let Active::Corner { done, .. } = &mut self.active {
             done.push(Cornered { was, added });
@@ -1424,7 +1565,7 @@ impl Commands {
         // arc or the line in the corner is still the last object.
         let gone = last.added.then(|| drawing.entities.len());
         if last.added {
-            drawing.entities.pop();
+            drawing.pop();
         }
         let places: Vec<String> = last.was.iter().map(|(place, _)| (place + 1).to_string()).collect();
         for (place, was) in last.was {
@@ -1598,7 +1739,16 @@ impl Commands {
     fn array_done(&mut self, said: String, made: Vec<Entity>, drawing: &mut Drawing) -> bool {
         let first = drawing.entities.len() + 1;
         let count = made.len();
-        drawing.entities.extend(made);
+        // Each run of copies is the selection over again, in its order,
+        // and each copy is on the layer of its original, with what that
+        // has of its own.
+        let filed: Vec<(usize, Own)> = self.selection.iter().map(|&i| drawing.filed(i)).collect();
+        for (nth, copy) in made.into_iter().enumerate() {
+            match filed.is_empty() {
+                true => drawing.add(copy),
+                false => drawing.add_filed(copy, filed[nth % filed.len()]),
+            }
+        }
         let last = drawing.entities.len();
         self.info(if count == 1 {
             format!("{said}: the copy is object {last}.")
@@ -1641,16 +1791,7 @@ impl Commands {
     /// them move up, so nothing stays selected.
     fn delete_selected(&mut self, drawing: &mut Drawing) {
         self.tidy(drawing);
-        let mut gone = self.selection.iter().copied().peekable();
-        let mut place = 0;
-        drawing.entities.retain(|_| {
-            let hit = gone.peek() == Some(&place);
-            if hit {
-                gone.next();
-            }
-            place += 1;
-            !hit
-        });
+        drawing.remove_all(&self.selection);
         let count = std::mem::take(&mut self.selection).len();
         self.info(format!("Deleted {}; {} left.", objects(count), drawing.entities.len()));
     }
@@ -1673,7 +1814,7 @@ impl Commands {
             let first = drawing.entities.len() + 1;
             for &i in &self.selection {
                 let copied = select::moved(&drawing.entities[i], from, to);
-                drawing.entities.push(copied);
+                drawing.add_like(copied, i);
             }
             let last = drawing.entities.len();
             self.info(if first == last {
@@ -1809,16 +1950,93 @@ impl Commands {
         if words.is_empty() {
             self.enter(drawing);
         }
+        self.kept = match self.active {
+            Active::Layer(ask) => Some(self.keep(Back::Layer(ask), drawing)),
+            Active::Props(ask) => Some(self.keep(Back::Props(ask), drawing)),
+            _ => None,
+        };
         for (i, word) in words.iter().enumerate() {
             self.more_words = i + 1 < words.len();
+            self.next_word = words.get(i + 1).cloned();
+            let taken = self.word(word, drawing, view);
+            // A word left over when `layer`, `properties` or `ltscale` has
+            // had all it takes, and that is not another command, is a
+            // mistake in the line as much as a wrong word in the middle.
+            let over = taken
+                && self.kept.is_some()
+                && self.idle()
+                && self.resume.is_none()
+                && words.get(i + 1).is_some_and(|next| lookup(next).is_none());
+            if taken && !over {
+                continue;
+            }
+            // A line with a mistake in it changes nothing: what the words
+            // before the mistake did to layers and properties is put back.
+            let undone = self.kept.take().and_then(|kept| self.put_back(kept, drawing));
+            match (over, undone) {
+                // Nothing was changed, so the word is refused in its turn.
+                (true, None) => continue,
+                (true, Some(undone)) => {
+                    self.error(format!(
+                        "\"{}\" is one word too many: the command ends before it, and it is not the name of another. \
+                         The line is refused as a whole: {undone}.",
+                        words[i + 1]
+                    ));
+                }
+                (false, Some(undone)) => {
+                    let whole = format!(" The line is refused as a whole: {undone}.");
+                    match self.log.last_mut().filter(|line| line.kind == LogKind::Error) {
+                        Some(line) => line.text += &whole,
+                        None => self.error(whole.trim_start()),
+                    }
+                }
+                (false, None) => {}
+            }
             // After a mistake the rest of the line would be answering the
             // wrong question, so it is dropped.
-            if !self.word(word, drawing, view) {
-                break;
-            }
+            break;
         }
         self.more_words = false;
+        self.next_word = None;
+        self.kept = None;
         std::mem::take(&mut self.effects)
+    }
+
+    /// How things stand now, for a line of `layer` or `properties` that is
+    /// about to be handled to go back to.
+    fn keep(&self, back: Back, drawing: &Drawing) -> Kept {
+        Kept { filing: drawing.filing(), selection: self.selection.clone(), panel: self.layer_panel, back, log: self.log.len() }
+    }
+
+    /// Puts layers, properties, the line type scale and the selection back
+    /// as `kept` has them, takes back what was said of the changes, and
+    /// says in a few words what was undone, to end a complaint with. None
+    /// if nothing had been changed.
+    fn put_back(&mut self, kept: Kept, drawing: &mut Drawing) -> Option<String> {
+        if drawing.filing() == kept.filing && self.layer_panel == kept.panel {
+            return None;
+        }
+        let made: Vec<String> = kept.filing.made_since(drawing).into_iter().map(str::to_string).collect();
+        if !drawing.refile(kept.filing) {
+            return None;
+        }
+        self.selection = kept.selection;
+        self.layer_panel = kept.panel;
+        self.active = match kept.back {
+            Back::Idle => Active::Idle,
+            Back::Layer(ask) => Active::Layer(ask),
+            Back::Props(ask) => Active::Props(ask),
+        };
+        let mut nth = 0;
+        self.log.retain(|line| {
+            nth += 1;
+            nth <= kept.log || line.kind != LogKind::Info
+        });
+        Some(match made.as_slice() {
+            [] => "nothing was changed".to_string(),
+            [name] => format!("no layer {name} was made"),
+            names => format!("none of the layers {} was made", names.join(", ")),
+        })
     }
 
     /// A click in the drawing area with the mouse at world point `p`. The
@@ -1836,10 +2054,30 @@ impl Commands {
                 | Active::GridSnap
                 | Active::Ortho
                 | Active::Polar
+                | Active::LtScale
+                | Active::LwDisplay
+                | Active::Layer(_)
+                | Active::Props(_)
                 | Active::Select { .. }
                 | Active::Offset { how: None, .. }
                 | Active::Corner { size: Size::Asked { .. }, .. }
         ) && !matches!(self.active, Active::Array(asked) if !asked.wants_point());
+        // `match` is pointed at objects, one after another.
+        if matches!(self.active, Active::Match(_)) {
+            self.match_click(p, self.pick_px / view.scale, drawing);
+            return;
+        }
+        // `layer set` takes the layer of the object under the mouse.
+        if self.layer_by_object() {
+            self.echo(&fmt_point(p));
+            match drawing.pick(p, self.pick_px / view.scale) {
+                Some(index) => {
+                    self.layer_of_object(index, None, drawing);
+                }
+                None => self.info("Nothing there."),
+            }
+            return;
+        }
         if !wants_point {
             return;
         }
@@ -1875,6 +2113,7 @@ impl Commands {
                 (None, _) => {
                     self.echo(&fmt_point(p));
                     match drawing.pick(p, self.pick_px / view.scale) {
+                        Some(index) if self.barred(index, drawing) => {}
                         Some(index) => self.active = Active::Offset { how: Some(how), picked: Some(index), made: self.offsets() },
                         None => self.info("Nothing there."),
                     }
@@ -1976,7 +2215,10 @@ impl Commands {
                 }
                 self.settle();
             }
-            Active::GridSnap | Active::Ortho | Active::Polar => self.settle(),
+            Active::GridSnap | Active::Ortho | Active::Polar | Active::LtScale | Active::LwDisplay => self.settle(),
+            Active::Layer(ask) => self.layer_enter(ask, drawing),
+            Active::Props(_) => self.active = Active::Idle,
+            Active::Match(_) => self.match_enter(),
             // No second point: the break is at the first.
             Active::Break { picked: Some(index), first: Some(first), .. } => {
                 self.break_at(index, first, None, drawing);
@@ -2013,9 +2255,23 @@ impl Commands {
         // A setting typed while another command runs leaves that command
         // waiting, to carry on when the setting is done. Any other command
         // takes over for good.
-        let setting = matches!(cmd, Cmd::Osnap | Cmd::Snap | Cmd::Ortho | Cmd::Polar);
-        let in_setting =
-            matches!(self.active, Active::Osnap { .. } | Active::GridSnap | Active::Ortho | Active::Polar);
+        let setting = matches!(cmd, Cmd::Osnap | Cmd::Snap | Cmd::Ortho | Cmd::Polar | Cmd::LtScale | Cmd::LwDisplay);
+        let in_setting = matches!(
+            self.active,
+            Active::Osnap { .. } | Active::GridSnap | Active::Ortho | Active::Polar | Active::LtScale | Active::LwDisplay
+        );
+        // A line that changes layers, properties or the line type scale can
+        // be taken back as a whole, from where the first of these began.
+        let kept = match cmd {
+            Cmd::Layer | Cmd::Properties => true,
+            Cmd::LtScale => matches!(self.active, Active::Idle | Active::Layer(_) | Active::Props(_)),
+            _ => false,
+        };
+        if !kept {
+            self.kept = None;
+        } else if self.kept.is_none() {
+            self.kept = Some(self.keep(Back::Idle, drawing));
+        }
         if !setting {
             self.resume = None;
         } else if !in_setting && !matches!(self.active, Active::Idle) {
@@ -2028,6 +2284,10 @@ impl Commands {
             | Cmd::Snap
             | Cmd::Ortho
             | Cmd::Polar
+            | Cmd::LtScale
+            | Cmd::LwDisplay
+            | Cmd::Layer
+            | Cmd::Properties
             | Cmd::Snapshot
             | Cmd::Help
             | Cmd::Quit
@@ -2052,6 +2312,7 @@ impl Commands {
             Cmd::Join => self.edit(Edit::Join, drawing),
             Cmd::Explode => self.edit(Edit::Explode, drawing),
             Cmd::Array => self.edit(Edit::Array, drawing),
+            Cmd::Properties => self.edit(Edit::Properties, drawing),
             Cmd::Break => Active::Break { picked: None, round: false, first: None, done: Vec::new() },
             Cmd::Offset => Active::Offset { how: None, picked: None, made: 0 },
             Cmd::Fillet | Cmd::Chamfer => Active::Corner {
@@ -2086,14 +2347,28 @@ impl Commands {
                 }
                 Active::Polar
             }
+            Cmd::LtScale => {
+                if !self.more_words {
+                    self.ltscale_status(drawing, None);
+                }
+                Active::LtScale
+            }
+            Cmd::LwDisplay => {
+                if !self.more_words {
+                    self.lwdisplay_status();
+                }
+                Active::LwDisplay
+            }
+            Cmd::Layer => self.layer_start(drawing),
+            Cmd::MatchProp => Active::Match(matching::Matching::new()),
             Cmd::Zoom => Active::Zoom,
             Cmd::Pan => Active::Pan,
             Cmd::Snapshot => Active::Snapshot,
             Cmd::Help => {
                 // Each line fits the default window, and all of them the panel.
                 self.info("Draw: line (l)  polyline (pl)  rectangle (rect)  circle (c)  arc (a)   See: list (li)  zoom (z)  pan (p)");
-                self.info("Edit: move (m)  copy (co)  delete (del)  trim (tr)  extend (ex)  offset (o)  fillet (f)  chamfer (cha)");
-                self.info("    break (br)  join (j)  explode (xp)  array (ar)  Set: osnap (os) snap ortho polar  snapshot  quit (q)");
+                self.info("Edit: move (m) copy (co) delete (del) trim (tr) extend (ex) offset (o) fillet (f) chamfer (cha) break");
+                self.info("  join explode array layer (la) properties (pr) match (ma) ltscale lwt osnap snap ortho polar shot quit");
                 self.info("Points: 10,20   @5,0 from the last point   @50<30 length<angle   50 the way the mouse points   or click");
                 self.info("Before a point or click, end mid cen int per tan nea takes that exact point of an object; none, no snap.");
                 self.info("select (sel), click, drag right: inside, left: touched; Shift drops. Enter/right-click ends, Esc cancels");
@@ -2178,9 +2453,10 @@ impl Commands {
                 }
             }
             Active::List { .. } if lower == "last" => {
-                match drawing.entities.len().checked_sub(1) {
+                match drawing.last_seen() {
                     Some(last) => self.list(last, drawing),
-                    None => self.info("Nothing is drawn yet."),
+                    None if drawing.entities.is_empty() => self.info("Nothing is drawn yet."),
+                    None => self.info("Nothing that is drawn can be seen: every object is on a layer that is off or frozen."),
                 }
                 return true;
             }
@@ -2201,14 +2477,31 @@ impl Commands {
                         return true;
                     }
                     "all" => {
-                        let all: Vec<usize> = (0..drawing.entities.len()).collect();
-                        if all.is_empty() {
+                        // Everything but what is on a locked or frozen
+                        // layer; a layer that is only off still counts.
+                        let free = |i: &usize| !drawing.layer(*i).locked && !drawing.layer(*i).frozen;
+                        let all: Vec<usize> = (0..drawing.entities.len()).filter(free).collect();
+                        let kept_out = drawing.entities.len() - all.len();
+                        let hidden = all.iter().filter(|&&i| !drawing.layer(i).on).count();
+                        let mut more = String::new();
+                        if hidden > 0 {
+                            more += &format!(" {hidden} of them {} on layers that are off, and cannot be seen.", if hidden == 1 { "is" } else { "are" });
+                        }
+                        if kept_out > 0 {
+                            more += &format!(" {} on locked or frozen layers {} left out.", objects(kept_out), if kept_out == 1 { "is" } else { "are" });
+                        }
+                        if drawing.entities.is_empty() {
                             self.info("Nothing is drawn yet.");
+                        } else if all.is_empty() {
+                            self.info("Nothing can be selected: every object is on a locked or frozen layer.");
                         } else {
                             let changed = self.take(&all, removing);
+                            let which = match kept_out {
+                                0 => format!("All {}", objects(all.len())),
+                                _ => format!("{} of the {}", all.len(), objects(drawing.entities.len())),
+                            };
                             self.info(format!(
-                                "All {}: {changed} {}; {} in the selection.",
-                                objects(all.len()),
+                                "{which}: {changed} {}; {} in the selection.{more}",
                                 if removing { "dropped" } else { "added" },
                                 self.selection.len()
                             ));
@@ -2216,9 +2509,10 @@ impl Commands {
                         return true;
                     }
                     "last" => {
-                        match drawing.entities.len().checked_sub(1) {
+                        match drawing.last_seen() {
                             Some(last) => self.pick_one(last, None, removing, drawing),
-                            None => self.info("Nothing is drawn yet."),
+                            None if drawing.entities.is_empty() => self.info("Nothing is drawn yet."),
+                            None => self.info("Nothing that is drawn can be seen: every object is on a layer that is off or frozen."),
                         }
                         return true;
                     }
@@ -2291,10 +2585,21 @@ impl Commands {
                 let asked = *asked;
                 return self.array_word(asked, word, drawing);
             }
+            Active::Layer(ask) => {
+                let ask = *ask;
+                return self.layer_word(ask, word, drawing);
+            }
+            Active::Props(ask) => {
+                let ask = *ask;
+                return self.props_word(ask, word, drawing);
+            }
+            Active::Match(_) => return self.match_word(word, drawing),
             Active::Osnap { .. } => return self.osnap_word(word, drawing),
             Active::GridSnap => return self.grid_snap_word(word, drawing),
             Active::Ortho => return self.ortho_word(word, drawing),
             Active::Polar => return self.polar_word(word, drawing),
+            Active::LtScale => return self.ltscale_word(word, drawing),
+            Active::LwDisplay => return self.lwdisplay_word(word, drawing),
             Active::Zoom => return self.zoom_option(word, drawing, view),
             Active::Pan => {
                 return match parse_point(word) {
@@ -2418,7 +2723,7 @@ impl Commands {
                     if prev == p {
                         return self.refuse("That is the point the line starts from; nothing drawn.");
                     }
-                    drawing.entities.push(Entity::Line { a: prev, b: p });
+                    drawing.add(Entity::Line { a: prev, b: p });
                 }
                 pts.push(p);
                 true
@@ -2490,7 +2795,7 @@ impl Commands {
                             "A rectangle needs a width and a height; that corner is level with the first.",
                         );
                     }
-                    drawing.entities.push(rectangle(a, p));
+                    drawing.add(rectangle(a, p));
                     self.active = Active::Idle;
                     true
                 }
@@ -2518,7 +2823,7 @@ impl Commands {
                         arc_by_points(a, b, p).ok_or(format!("{IN_A_LINE}; no arc goes through them."))
                     };
                     match shape {
-                        Ok(shape) => drawing.entities.push(shape),
+                        Ok(shape) => drawing.add(shape),
                         Err(why) => return self.refuse(why),
                     }
                     self.active = Active::Idle;
@@ -2541,7 +2846,7 @@ impl Commands {
                 }
                 (Some(c), Some(s)) => match arc_about(c, s, p) {
                     Ok(arc) => {
-                        drawing.entities.push(arc);
+                        drawing.add(arc);
                         self.active = Active::Idle;
                         true
                     }
@@ -2610,9 +2915,10 @@ impl Commands {
             Active::Offset { how, picked, .. } => {
                 return match (*how, *picked) {
                     (Some(how), Some(index)) => self.offset_to(index, how, p, drawing),
-                    (Some(_), None) => {
+                    (Some(how), None) => {
                         match select::nearest(drawing, p) {
-                            Some((index, _)) => *picked = Some(index),
+                            Some((index, _)) if self.barred(index, drawing) => return false,
+                            Some((index, _)) => self.active = Active::Offset { how: Some(how), picked: Some(index), made: self.offsets() },
                             None => self.info("Nothing is drawn yet."),
                         }
                         true
@@ -2679,10 +2985,15 @@ impl Commands {
                 }
             },
             Active::Idle
+            | Active::Layer(_)
+            | Active::Props(_)
+            | Active::Match(_)
             | Active::Osnap { .. }
             | Active::GridSnap
             | Active::Ortho
             | Active::Polar
+            | Active::LtScale
+            | Active::LwDisplay
             | Active::Zoom
             | Active::Pan
             | Active::Snapshot => false,
@@ -2696,7 +3007,32 @@ impl Commands {
     /// Prints the geometry of the object at place `index` in the drawing
     /// and keeps it marked while `list` goes on asking.
     fn list(&mut self, index: usize, drawing: &Drawing) {
-        for line in describe(&drawing.entities[index], index + 1, drawing.entities.len()) {
+        let mut lines = describe(&drawing.entities[index], index + 1, drawing.entities.len());
+        // In a drawing with layers the heading names the object's own, and
+        // in any drawing what the object has in place of its layer's.
+        if let Some(head) = lines.first_mut() {
+            let mut more = String::new();
+            if drawing.layered() {
+                let layer = drawing.layer(index);
+                more = format!(", on layer {}{}", layer.name, if layer.locked { ", which is locked" } else { "" });
+            }
+            let own = drawing.own(index);
+            if own.any() {
+                more += &format!(", with its own {}", own.text());
+            }
+            *head = head.replacen(':', &format!("{more}:"), 1);
+        }
+        // Of a broken line, how its dashes lie: they are the same at any zoom.
+        let look = drawing.look(index);
+        if look.line_type != LineType::Continuous {
+            let entity = &drawing.entities[index];
+            let how = match look.line_type.laid(entity.length(), entity.comes_round(), look.scale, self.drawn_width(look.weight)) {
+                Some(laid) => laid.text(),
+                None => "too short for a round of it, so drawn unbroken".to_string(),
+            };
+            lines.push(format!("  line type {} at scale {}: {how}", look.line_type.name(), fmt_sig(look.scale, 6)));
+        }
+        for line in lines {
             self.info(line);
         }
         self.active = Active::List { shown: Some(index) };
@@ -2709,7 +3045,7 @@ impl Commands {
             let what = if matches!(self.active, Active::Circle { diameter: true, .. }) { "diameter" } else { "radius" };
             return self.refuse(format!("The {what} must be more than zero; no circle drawn."));
         }
-        drawing.entities.push(Entity::Circle { center, radius });
+        drawing.add(Entity::Circle { center, radius });
         self.active = Active::Idle;
         true
     }
@@ -2861,6 +3197,62 @@ impl Commands {
         true
     }
 
+    /// How wide, in pixels, a line of this lineweight is drawn now: what
+    /// the lineweight says, or thin while lineweights are not shown.
+    pub fn drawn_width(&self, weight: Lineweight) -> f64 {
+        if self.lineweights { weight.pixels() } else { lineweight::THIN }
+    }
+
+    fn lwdisplay_status(&mut self) {
+        self.info(if self.lineweights {
+            "Lineweights shown: a line is drawn 4 pixels wide for each millimetre of its lineweight, and never under 1."
+        } else {
+            "Lineweights not shown: every line is drawn 1 pixel wide, whatever its lineweight is."
+        });
+    }
+
+    /// The word typed for `lwdisplay`: on or off.
+    fn lwdisplay_word(&mut self, word: &str, drawing: &mut Drawing) -> bool {
+        match word.to_ascii_lowercase().as_str() {
+            "on" => self.lineweights = true,
+            "off" => self.lineweights = false,
+            _ => return self.other_command_or(word, "is not on or off.", drawing),
+        }
+        self.lwdisplay_status();
+        self.settle();
+        true
+    }
+
+    /// How the line type scale of the drawing stands, by what it makes of
+    /// a hidden line; `was` is what it has just been changed from.
+    fn ltscale_status(&mut self, drawing: &Drawing, was: Option<f64>) {
+        let scale = drawing.ltscale;
+        let [dash, gap] = [0, 1].map(|part| fmt_sig(LineType::Hidden.pattern()[part] * scale, 6));
+        let was = match was {
+            Some(was) if was != scale => format!(" (it was {})", fmt_exact(was)),
+            Some(_) => " as before".to_string(),
+            None => String::new(),
+        };
+        self.info(format!(
+            "Line type scale {}{was}: the dashes of a hidden line are about {dash} drawing units long and its gaps about {gap}.",
+            fmt_exact(scale)
+        ));
+    }
+
+    /// The word typed for `ltscale`: the new line type scale of the drawing.
+    fn ltscale_word(&mut self, word: &str, drawing: &mut Drawing) -> bool {
+        match number(word) {
+            Some(scale) if linetype::scale_allowed(scale) => {
+                let was = std::mem::replace(&mut drawing.ltscale, scale);
+                self.ltscale_status(drawing, Some(was));
+                self.settle();
+                true
+            }
+            Some(scale) => self.refuse(format!("\"{word}\" cannot be the line type scale: {}", linetype::scale_rule(scale))),
+            None => self.other_command_or(word, "is not a line type scale. Type a number more than 0, such as 0.5 or 2.", drawing),
+        }
+    }
+
     /// A length typed where a next point is wanted: the point that far from
     /// `from`, the last point, in the direction the mouse gives. With ortho
     /// on or the mouse on a polar guide that direction is the exact angle,
@@ -2917,7 +3309,7 @@ impl Commands {
     fn arc_radius(&mut self, start: Point, end: Point, radius: f64, drawing: &mut Drawing) -> bool {
         match arc_of_radius(start, end, radius) {
             Ok(arc) => {
-                drawing.entities.push(arc);
+                drawing.add(arc);
                 self.active = Active::Idle;
                 true
             }
@@ -2932,11 +3324,11 @@ impl Commands {
     fn polyline_changed(&mut self, drawing: &mut Drawing, closed: bool) {
         let Active::Polyline { verts, drawn, .. } = &mut self.active else { return };
         if *drawn {
-            drawing.entities.pop();
+            drawing.pop();
         }
         *drawn = verts.len() >= 2;
         if *drawn {
-            drawing.entities.push(Entity::Polyline { verts: verts.clone(), closed });
+            drawing.add(Entity::Polyline { verts: verts.clone(), closed });
         }
     }
 
@@ -3006,7 +3398,7 @@ impl Commands {
         if let Some(&back_to) = pts.last() {
             // Every point after the first added one line, and nothing else
             // can add to the drawing while this command runs.
-            drawing.entities.pop();
+            drawing.pop();
             self.last_point = back_to;
         }
         true
@@ -3023,7 +3415,7 @@ impl Commands {
         }
         let (Some(first), Some(last)) = (first, last) else { return false };
         if !back_at_start {
-            drawing.entities.push(Entity::Line { a: last, b: first });
+            drawing.add(Entity::Line { a: last, b: first });
         }
         self.last_point = first;
         self.active = Active::Idle;
@@ -3206,6 +3598,20 @@ mod tests {
         assert_eq!(b.errors().len(), 2);
         b.run(&["5,5"]);
         assert_eq!(b.lines(), [(0.0, 0.0, 5.0, 5.0)]);
+
+        // a point that is none after sides that were drawn: it is said to be none and
+        // asked for again, on the line and at the prompt, and the sides stay
+        let mut b = Bench::new();
+        b.run(&["line 0,0 10,0 10,10 nowhere 0,10"]);
+        assert_eq!(b.errors(), ["\"nowhere\" is not a point. Type 10,20 or @5,0 or @50<30, or click."]);
+        assert_eq!(b.lines(), [(0.0, 0.0, 10.0, 0.0), (10.0, 0.0, 10.0, 10.0)]);
+        assert_eq!(b.c.prompt(), "line - next point (or close, undo):");
+        b.run(&["0,1O"]);
+        assert_eq!(b.errors()[1], "\"0,1O\" is not a point. Type 10,20 or @5,0 or @50<30, or click.");
+        assert_eq!((b.lines().len(), b.c.prompt()), (2, "line - next point (or close, undo):"));
+        b.run(&["0,10", ""]);
+        assert_eq!(b.lines()[2], (10.0, 10.0, 0.0, 10.0));
+        assert_eq!((b.errors().len(), b.c.prompt()), (2, "Command:"));
     }
 
     #[test]
@@ -3319,7 +3725,7 @@ mod tests {
         assert!(b.c.log.iter().any(|l| l.kind == LogKind::Info && l.text.contains("line (l)")));
         for name in [
             "line", "polyline", "rectangle", "circle", "arc", "list", "select", "move", "copy", "delete", "trim", "extend", "offset", "fillet",
-            "chamfer", "break", "join", "explode", "array", "osnap", "snap", "ortho", "polar", "zoom", "pan", "snapshot", "help", "quit",
+            "chamfer", "break", "join", "explode", "array", "layer", "properties", "match", "ltscale", "lwt", "osnap", "snap", "ortho", "polar", "zoom", "pan", "shot", "help", "quit",
         ] {
             assert!(lookup(name).is_some());
             assert!(b.c.log.iter().any(|l| l.text.contains(name)), "help does not mention {name}");

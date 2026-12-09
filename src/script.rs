@@ -81,6 +81,7 @@ pub fn parse_line(line: &str) -> Result<Vec<Event>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lineweight::lw;
     use crate::app::App;
     use crate::drawing::{Entity, Vertex};
     use crate::geom::Point;
@@ -116,6 +117,484 @@ mod tests {
         for bad in ["!move", "!move 1", "!click 1 2 3", "!wheel 1 2", "!drag 1 2 3", "!enter 1", "!pageup 2", "!jump 1 2", "!move a b", "!"] {
             assert!(parse_line(bad).is_err(), "{bad}");
         }
+    }
+
+    /// Every script in `examples/`, played line by line: each object has
+    /// its layer written down after every line, and a script that makes no
+    /// layers leaves a window with no layer panel and everything on `0`.
+    #[test]
+    fn every_example_keeps_each_object_on_a_layer() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/examples");
+        let mut played = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let mut app = App::new(1280, 800, 2);
+            for (number, line) in text.lines().enumerate() {
+                for event in parse_line(line).unwrap() {
+                    app.handle(event);
+                }
+                assert!(app.drawing.in_step_now(), "{name}:{}", number + 1);
+            }
+            // Only this one makes layers; the scripts that follow it have none when played
+            // alone, and the layers they try to make are refused.
+            let layered = name == "layers.cmd";
+            assert_eq!(app.drawing.layered(), layered, "{name}");
+            assert_eq!(app.layout.layers.w() > 0, layered, "{name}");
+            if !layered {
+                assert_eq!(app.layout, crate::app::Layout::new(1280, 800, 2), "{name}");
+                assert!((0..app.drawing.entities.len()).all(|i| app.drawing.layer_of(i) == 0), "{name}");
+            }
+            // And none gives an object anything of its own: the two that do are played after
+            // the plate, not alone.
+            assert!((0..app.drawing.entities.len()).all(|i| !app.drawing.own(i).any()), "{name}");
+            played += 1;
+        }
+        assert!(played >= 30, "{played} scripts in {dir}");
+    }
+
+    /// `examples/layers.cmd`: which layer each object is on, how the layers
+    /// stand at the end, and what `examples/layers-locked.cmd` then cannot
+    /// do to the outline.
+    #[test]
+    fn the_housekeeping_example_renames_one_layer_and_deletes_another_into_a_third() {
+        use crate::commands::LogKind;
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, include_str!("../examples/layers.cmd"));
+        let shapes = app.drawing.entities.clone();
+        let hatching: Vec<usize> = (0..shapes.len()).filter(|&i| app.drawing.layer(i).name == "HATCH").collect();
+        assert_eq!(hatching, [21, 22, 23, 24, 25, 26]);
+        play(&mut app, include_str!("../examples/layers-housekeeping.cmd"));
+        let d = &app.drawing;
+        let stand: Vec<String> = d
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(place, l)| {
+                let color = crate::layer::color_name(l.color);
+                format!("{} {color} {} {} {} {}", l.name, l.weight.word(), l.line_type.name(), l.state(), d.count_on(place))
+            })
+            .collect();
+        assert_eq!(
+            stand,
+            [
+                "0 white 0.25 continuous on 0",
+                "CONSTRUCTION blue 0.18 continuous off 3",
+                "OUTLINE white 0.50 continuous on, locked 6",
+                "CENTRE red 0.25 center on 10",
+                "HIDDEN yellow 0.25 hidden on 8",
+                "DIMS green 0.18 continuous on 10",
+            ]
+        );
+        // no shape is touched, and every object but the hatching is on the layer it was on,
+        // CONSTRUCTION being CONSTR; the hatching is on HIDDEN, shown, with nothing of its own
+        assert_eq!(d.entities, shapes);
+        let names: Vec<&str> = (0..d.entities.len()).map(|i| d.layer(i).name.as_str()).collect();
+        let runs = [("CONSTRUCTION", 3), ("OUTLINE", 6), ("CENTRE", 10), ("HIDDEN", 8), ("DIMS", 10)];
+        let want: Vec<&str> = runs.iter().flat_map(|(name, count)| std::iter::repeat_n(*name, *count)).collect();
+        assert_eq!(names, want);
+        for &i in &hatching {
+            let look = d.look(i);
+            assert_eq!((d.seen(i), look.color, look.line_type, d.own(i).any()), (true, 0xffe04a, crate::linetype::LineType::Hidden, false));
+        }
+        // the layer of the counterbore, which the click was on, is the current one
+        assert_eq!(d.layers[d.current].name, "HIDDEN");
+        let said: Vec<&str> = app.commands.log.iter().filter(|l| l.kind == LogKind::Info).map(|l| l.text.as_str()).collect();
+        for line in [
+            "Layer CONSTR is now called CONSTRUCTION; its 3 objects stay on it.",
+            "Layer HATCH deleted: its 6 objects are on HIDDEN now, and drawn as HIDDEN is: yellow, 0.25 mm, hidden. \
+             HATCH was frozen, so they were not shown; now they are. 6 layers left.",
+            "Object 10 (line) is on layer CENTRE.",
+            "Current layer: CENTRE. New shapes land on it.",
+            "Object 20 (circle) is on layer HIDDEN.",
+            "Current layer: HIDDEN. New shapes land on it.",
+        ] {
+            assert!(said.contains(&line), "{line} is not in {said:#?}");
+        }
+        // fourteen refusals, each of which left things as they were
+        let refused: Vec<&str> = app.commands.log.iter().filter(|l| l.kind == LogKind::Error).map(|l| l.text.as_str()).collect();
+        let starts = [
+            "Layer HATCH has 6 objects on it, and a layer is not deleted from under its objects.",
+            "Layer 0 is the one every drawing starts with, and cannot be deleted.",
+            "Layer 0 is the one every drawing starts with, and keeps its name.",
+            "DIMS is the current layer, the one new shapes land on, so it cannot be deleted.",
+            "DIMS is the current layer, the one new shapes land on, so it cannot be deleted.",
+            "\"HATCH\" is not the name of a layer. The layers are: 0, CONSTRUCTION, OUTLINE, CENTRE, HIDDEN, DIMS.",
+            "\"HATCH\" is not the name of a layer for the objects to go on.",
+            "CENTRE is the layer being deleted, so its objects cannot stay on it.",
+            "Layer OUTLINE is locked, so nothing can be put on it.",
+            "Layer OUTLINE is locked, so its 6 objects cannot be put on another layer",
+            "There is a layer HIDDEN already.",
+            "A layer name is made of letters, digits, - _ and . only; \"centre+axes\" has \"+\" in it.",
+            "\"2\" is a width in pixels",
+            "\"now\" is one word too many",
+        ];
+        assert_eq!(refused.len(), starts.len(), "{refused:#?}");
+        for (text, start) in refused.iter().zip(starts) {
+            assert!(text.starts_with(start), "{text}");
+        }
+        assert!(refused[12].ends_with("The line is refused as a whole: no layer OLD was made."));
+        assert!(refused[13].ends_with("The line is refused as a whole: nothing was changed."));
+        // the panel has a row for each of the six, and the mouse is off the drawing
+        assert_eq!(app.layer_rows().len(), 6);
+        assert_eq!((app.commands.prompt(), app.mouse_in_drawing()), ("Command:", None));
+        assert!(app.commands.selection().is_empty());
+    }
+
+    #[test]
+    fn the_layers_example_puts_each_object_on_its_layer() {
+        use crate::commands::LogKind;
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, include_str!("../examples/layers.cmd"));
+        let d = &app.drawing;
+        let errors = |app: &App| app.commands.log.iter().filter(|l| l.kind == LogKind::Error).map(|l| l.text.clone()).collect::<Vec<_>>();
+        assert_eq!(errors(&app), [] as [String; 0]);
+        let stand: Vec<String> = d
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(place, l)| {
+                let color = crate::layer::color_name(l.color);
+                format!("{} {color} {} {} {} {}", l.name, l.weight.word(), l.line_type.name(), l.state(), d.count_on(place))
+            })
+            .collect();
+        assert_eq!(
+            stand,
+            [
+                "0 white 0.25 continuous on 0",
+                "CONSTR blue 0.18 continuous off 3",
+                "OUTLINE white 0.50 continuous on, locked 6",
+                "CENTRE red 0.25 center on 10",
+                "HIDDEN yellow 0.25 hidden on 2",
+                "HATCH gray 0.25 continuous on, frozen 6",
+                "DIMS green 0.18 continuous on 10",
+            ]
+        );
+        assert_eq!(d.layers[d.current].name, "DIMS");
+        let names: Vec<&str> = (0..d.entities.len()).map(|i| d.layer(i).name.as_str()).collect();
+        let runs = [("CONSTR", 3), ("OUTLINE", 6), ("CENTRE", 10), ("HIDDEN", 2), ("HATCH", 6), ("DIMS", 10)];
+        let want: Vec<&str> = runs.iter().flat_map(|(name, count)| std::iter::repeat_n(*name, *count)).collect();
+        assert_eq!(names, want);
+        // the holes sit on the corners of the construction rectangle, snapped there
+        let p = Point::new;
+        for (place, center) in [(4, p(100.0, 60.0)), (5, p(20.0, 20.0)), (6, p(180.0, 20.0)), (7, p(180.0, 100.0)), (8, p(20.0, 100.0))] {
+            let radius = if place == 4 { 25.0 } else { 6.0 };
+            assert_eq!(d.entities[place], Entity::Circle { center, radius });
+        }
+        // the cross of the lower left hole was arrayed without the hole: three more crosses, on CENTRE
+        assert_eq!(d.entities[13], Entity::Line { a: p(170.0, 20.0), b: p(190.0, 20.0) });
+        assert_eq!(d.entities[18], Entity::Line { a: p(180.0, 90.0), b: p(180.0, 110.0) });
+        // the groove is one polyline with a round end, so that its dashes run on round it
+        let Entity::Polyline { verts, closed: false } = &d.entities[20] else { panic!("{:?}", d.entities[20]) };
+        assert_eq!(verts.iter().map(|v| (v.p, v.bulge)).collect::<Vec<_>>(), [
+            (p(0.0, 52.0), 0.0),
+            (p(52.0, 52.0), 1.0),
+            (p(52.0, 68.0), 0.0),
+            (p(0.0, 68.0), 0.0)
+        ]);
+        // and the last line of the hatching ends on that round end, 8 from 52,60
+        let Entity::Line { b, .. } = d.entities[26] else { panic!("{:?}", d.entities[26]) };
+        assert!((b.dist(p(52.0, 60.0)) - 8.0).abs() < 1e-3);
+        assert!(app.commands.selection().is_empty());
+        // the panel is on the screen, and the view shows the plate without the frozen hatching
+        assert_eq!(app.layout.layers.w(), crate::app::Layout::layers_w(2));
+        assert_eq!(app.layer_rows().len(), 7);
+        assert_eq!(app.view.center, p(107.5, 52.5));
+
+        let before = app.drawing.entities.clone();
+        play(&mut app, include_str!("../examples/layers-locked.cmd"));
+        assert_eq!(app.drawing.entities, before, "the locked outline, and everything else, is as it was");
+        let refused = errors(&app);
+        assert_eq!(refused.len(), 6, "{refused:#?}");
+        let numbers = [5, 4, 5, 6, 4, 8];
+        for (text, number) in refused.iter().zip(numbers) {
+            assert!(text.starts_with(&format!("Object {number} (")), "{text}");
+            assert!(
+                text.ends_with(
+                    "is on layer OUTLINE, which is locked: it can be seen and snapped to, but not selected or changed. \
+                     To change it, type layer unlock OUTLINE first."
+                ),
+                "{text}"
+            );
+        }
+        let said = |text: &str| app.commands.log.iter().any(|l| l.text == text);
+        assert!(said("Window -1,-1 to 201,121: 10 objects inside, 10 added; 10 in the selection. 6 objects on locked layers are left alone."));
+        assert!(said(
+            "25 of the 37 objects: 15 added; 25 in the selection. 3 of them are on layers that are off, and cannot be seen. \
+             12 objects on locked or frozen layers are left out."
+        ));
+        assert!(said("  end at 0,0") && said("  mid at 100,0"), "snaps still reach the locked outline");
+        assert!(said(
+            "object 6 of 37, on layer OUTLINE, which is locked: circle   center 20,20   radius 6   diameter 12   \
+             circumference 37.699111843   area 113.097335529"
+        ));
+    }
+
+    /// `examples/match.cmd` after `examples/layers.cmd` and
+    /// `examples/properties.cmd`: the two centre lines made like the red
+    /// line of the hatching, a dimension line red, and one refusal.
+    #[test]
+    fn the_match_example_makes_the_centre_lines_like_the_red_line_of_the_hatching() {
+        use crate::commands::LogKind;
+        use crate::linetype::LineType;
+        use crate::props::{Look, Own, Prop, Summary};
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, include_str!("../examples/layers.cmd"));
+        play(&mut app, include_str!("../examples/properties.cmd"));
+        let (shapes, before) = (app.drawing.entities.clone(), app.drawing.filing());
+        let filed: Vec<(usize, Own)> = (0..shapes.len()).map(|i| app.drawing.filed(i)).collect();
+        play(&mut app, include_str!("../examples/match.cmd"));
+        let d = &app.drawing;
+        assert_eq!(d.entities, shapes, "no object is moved, added or taken away");
+        assert!(d.filing() != before);
+        // the red line of the hatching is object 23; the two centre lines through the bore
+        // are 10 and 11, and they are filed as it is: on HIDDEN, red of their own
+        let red = Own { color: Some(0xff5050), ..Own::default() };
+        let hidden = d.find_layer("HIDDEN").unwrap();
+        assert_eq!(d.filed(22), (hidden, red));
+        assert_eq!((d.filed(9), d.filed(10)), (d.filed(22), d.filed(22)));
+        // so they are drawn as it is, in red dashes; they were in the long and short ones of CENTRE
+        let dashed = Look { color: 0xff5050, weight: lw(0.25), line_type: LineType::Hidden, scale: 1.0 };
+        assert_eq!([d.look(22), d.look(9), d.look(10)], [dashed; 3]);
+        assert_eq!(d.layers[filed[9].0].line_type, LineType::Center);
+        // the dimension line along the bottom, object 30, took the colour and the line
+        // type only: red, and still on DIMS, continuous and 0.18 mm
+        assert_eq!(d.filed(29), (filed[29].0, red));
+        assert_eq!(d.look(29), Look { color: 0xff5050, weight: lw(0.18), line_type: LineType::Continuous, scale: 1.0 });
+        // everything else is filed as it was: the locked outline, which was refused, and
+        // the counterbore, which was made like the bore and put back
+        for i in (0..shapes.len()).filter(|i| ![9, 10, 29].contains(i)) {
+            assert_eq!(d.filed(i), filed[i], "object {}", i + 1);
+        }
+        let held: Vec<(&str, usize)> = d.layers.iter().enumerate().map(|(place, l)| (l.name.as_str(), d.count_on(place))).collect();
+        assert_eq!(held, [("0", 0), ("CONSTR", 3), ("OUTLINE", 6), ("CENTRE", 8), ("HIDDEN", 7), ("HATCH", 3), ("DIMS", 10)]);
+        // one refusal, for the outline
+        let refused: Vec<&str> = app.commands.log.iter().filter(|l| l.kind == LogKind::Error).map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            refused,
+            ["Object 4 (polyline) is on layer OUTLINE, which is locked: it can be seen and snapped to, but not selected or changed. \
+              To change it, type layer unlock OUTLINE first."]
+        );
+        let said = |text: &str| app.commands.log.iter().any(|l| l.text == text);
+        for line in [
+            "Object 23 (line) is the one to copy from: layer HIDDEN, color red, line type bylayer (hidden), lineweight bylayer (0.25 mm), line type scale 1.",
+            "Object 10 (line) is made like object 23: layer HIDDEN, color red, line type bylayer, lineweight bylayer, line type scale 1.",
+            "Object 11 (line) is made like object 23: layer HIDDEN, color red, line type bylayer, lineweight bylayer, line type scale 1.",
+            "Copying only: color, line type. The rest of each object stays as it is.",
+            "Object 30 (line) is made like object 23: color red, line type bylayer (continuous on DIMS).",
+            "Object 5 (circle) is the one to copy from: layer OUTLINE, color bylayer (white), line type bylayer (continuous), lineweight bylayer (0.50 mm), \
+             line type scale 1. Layer OUTLINE is locked: what is put on it cannot be selected or changed until layer unlock OUTLINE.",
+            "Object 20 (circle) is made like object 5: layer OUTLINE, color bylayer, line type bylayer, lineweight bylayer, line type scale 1. \
+             It is on a locked layer now, and cannot be selected or changed until layer unlock OUTLINE.",
+            "Object 20 (circle) is as it was.",
+        ] {
+            assert!(said(line), "{line}");
+        }
+        // nothing is selected at the end, so the properties panel is empty; with the two
+        // centre lines selected it has what they share
+        assert!(app.commands.selection().is_empty());
+        assert_eq!((app.commands.prompt(), app.prop_heading().as_str()), ("Command:", "Properties: no selection"));
+        play(&mut app, "select 150,60 100,110\n!enter\n");
+        assert_eq!(app.commands.selection(), [9, 10]);
+        let summary = Summary::of(&app.drawing, app.commands.selection());
+        assert_eq!(Prop::ALL.map(|prop| summary.value(prop, &app.drawing)), ["HIDDEN", "red", "bylayer", "bylayer", "1"]);
+        assert_eq!(
+            Prop::ALL.map(|prop| summary.from_layer(prop)),
+            [None, None, Some("hidden".to_string()), Some("0.25 mm".to_string()), None]
+        );
+    }
+
+    /// `examples/properties.cmd` after `examples/layers.cmd`: three lines
+    /// of the hatching on HIDDEN, one of them red, and all six selected at
+    /// the end. And `examples/properties-refused.cmd` after the plate
+    /// alone: ten refusals, and nothing changed.
+    #[test]
+    fn the_properties_example_moves_hatching_onto_hidden_and_makes_one_line_red() {
+        use crate::commands::LogKind;
+        use crate::linetype::LineType;
+        use crate::props::{Look, Own, Prop, Summary};
+        let errors = |app: &App| app.commands.log.iter().filter(|l| l.kind == LogKind::Error).map(|l| l.text.clone()).collect::<Vec<_>>();
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, include_str!("../examples/layers.cmd"));
+        let plate = app.drawing.entities.clone();
+        play(&mut app, include_str!("../examples/properties.cmd"));
+        assert_eq!(errors(&app), [] as [String; 0]);
+        let d = &app.drawing;
+        assert_eq!(d.entities, plate, "no object is moved, added or taken away");
+        // the six lines of the hatching are objects 22 to 27
+        let hatching: Vec<(&str, Own)> = (21..27).map(|i| (d.layer(i).name.as_str(), d.own(i))).collect();
+        let red = Own { color: Some(0xff5050), ..Own::default() };
+        let none = Own::default();
+        assert_eq!(hatching, [("HIDDEN", none), ("HIDDEN", red), ("HIDDEN", none), ("HATCH", none), ("HATCH", none), ("HATCH", none)]);
+        // how each is drawn: yellow dashes; red dashes; gray and whole
+        assert_eq!(d.look(21), Look { color: 0xffe04a, weight: lw(0.25), line_type: LineType::Hidden, scale: 1.0 });
+        assert_eq!(d.look(22), Look { color: 0xff5050, weight: lw(0.25), line_type: LineType::Hidden, scale: 1.0 });
+        assert_eq!(d.look(24), Look { color: 0x8c96a0, weight: lw(0.25), line_type: LineType::Continuous, scale: 1.0 });
+        // nothing else has anything of its own, and the layers hold what they held, but for the three lines
+        assert_eq!((0..d.entities.len()).filter(|&i| d.own(i).any()).collect::<Vec<_>>(), [22]);
+        let held: Vec<(&str, usize)> = d.layers.iter().enumerate().map(|(place, l)| (l.name.as_str(), d.count_on(place))).collect();
+        assert_eq!(held, [("0", 0), ("CONSTR", 3), ("OUTLINE", 6), ("CENTRE", 10), ("HIDDEN", 5), ("HATCH", 3), ("DIMS", 10)]);
+        assert!(!d.layers[5].frozen, "the hatching is thawed");
+        // at the end the six are selected, and the panel has what they share
+        assert_eq!(app.commands.selection(), [21, 22, 23, 24, 25, 26]);
+        assert_eq!(app.commands.prompt(), "Command:");
+        assert_eq!(app.prop_heading(), "Properties: 6 objects");
+        let summary = Summary::of(d, app.commands.selection());
+        assert_eq!(Prop::ALL.map(|prop| summary.value(prop, d)), ["varies", "varies", "bylayer", "bylayer", "1"]);
+        assert_eq!(Prop::ALL.map(|prop| summary.from_layer(prop)), [None, None, None, Some("0.25 mm".to_string()), None]);
+        let said = |text: &str| app.commands.log.iter().any(|l| l.text == text);
+        assert!(said("3 objects put on layer HIDDEN."));
+        assert!(said("1 object now has red as its own color, whatever its layer has."));
+        assert!(said(
+            "object 23 of 37, on layer HIDDEN, with its own color red: line from 12,52 to 28,68   length 22.627416998   angle 45\u{b0}   delta 16,16"
+        ));
+        let texts: Vec<&str> = app.commands.log.iter().map(|l| l.text.as_str()).collect();
+        let at = texts.iter().position(|text| *text == "Properties of the 6 objects selected:").expect("the six listed");
+        assert_eq!(
+            texts[at + 1..at + 6],
+            ["  layer: varies (HIDDEN on 3, HATCH on 3)", "  color: varies (bylayer on 5, red on 1)", "  type: bylayer", "  lineweight: bylayer (0.25 mm)", "  scale: 1"]
+        );
+
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, include_str!("../examples/layers.cmd"));
+        let filed = |app: &App| (0..app.drawing.entities.len()).map(|i| app.drawing.filed(i)).collect::<Vec<_>>();
+        let before = (app.drawing.entities.clone(), filed(&app));
+        play(&mut app, include_str!("../examples/properties-refused.cmd"));
+        assert_eq!((app.drawing.entities.clone(), filed(&app)), before, "nothing is changed by what is refused, or by what is given and taken back");
+        let refused = errors(&app);
+        assert_eq!(
+            refused,
+            [
+                "Layer OUTLINE is locked, so nothing can be put on it. Unlock it first: layer unlock OUTLINE.",
+                "\"SECTION\" is not the name of a layer. The layers are: 0, CONSTR, OUTLINE, CENTRE, HIDDEN, HATCH, DIMS.",
+                "\"puce\" is not a color. Type bylayer, one of white, red, yellow, green, cyan, blue, magenta, orange, gray, or a number such as #ff8000.",
+                "#101010 would not show against the dark background of the drawing: one of its red, green and blue has to be 55 or more.",
+                "\"dotted\" is not a line type. Type bylayer or one of continuous, hidden, center.",
+                "\"0.45\" is not a lineweight. The lineweights are, in millimetres: 0.13 0.15 0.18 0.20 0.25 0.30 0.35 0.40 0.50 0.53 0.60 0.70 0.80 0.90 1.00 1.06 1.20 1.40 1.58 2.00 2.11.",
+                "\"3\" is a width in pixels, which lines no longer have. A lineweight is in millimetres, one of: 0.13 0.15 0.18 0.20 0.25 0.30 0.35 0.40 0.50 0.53 0.60 0.70 0.80 0.90 1.00 1.06 1.20 1.40 1.58 2.00 2.11.",
+                "\"wide\" is not a lineweight. Type bylayer or one of these, in millimetres: 0.13 0.15 0.18 0.20 0.25 0.30 0.35 0.40 0.50 0.53 0.60 0.70 0.80 0.90 1.00 1.06 1.20 1.40 1.58 2.00 2.11.",
+                "\"length\" is not something properties changes. Type one of layer, color, type, lineweight, scale.",
+                "Object 5 (circle) is on layer OUTLINE, which is locked: it can be seen and snapped to, but not selected or changed. \
+                 To change it, type layer unlock OUTLINE first.",
+            ]
+        );
+        assert!(app.commands.selection().is_empty());
+    }
+
+    #[test]
+    fn the_ltscale_examples_double_the_dashes_of_the_plate_and_halve_those_of_the_groove() {
+        use crate::commands::LogKind;
+        use crate::linetype::{Laid, LineType};
+        use crate::props::Own;
+        let errors = |app: &App| app.commands.log.iter().filter(|l| l.kind == LogKind::Error).count();
+        // How the dashes of each object with a broken line type lie, by its place.
+        let laid = |app: &App| -> Vec<(usize, Laid)> {
+            let d = &app.drawing;
+            (0..d.entities.len())
+                .filter(|&i| d.seen(i) && d.look(i).line_type != LineType::Continuous)
+                .map(|i| {
+                    let (look, entity) = (d.look(i), &d.entities[i]);
+                    (i, look.line_type.laid(entity.length(), entity.comes_round(), look.scale, look.weight.pixels()).expect("dashes"))
+                })
+                .collect()
+        };
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, include_str!("../examples/layers.cmd"));
+        let plate = app.drawing.entities.clone();
+        // At 1: the two long centre lines, the eight strokes of the crosses, the counterbore
+        // and the groove. The crosses have the smallest gaps, and are the first to be drawn
+        // unbroken as the view goes out: below 1.3 pixels a unit. The rest go between 0.64
+        // and 0.70.
+        let at_one = laid(&app);
+        assert_eq!(at_one.iter().map(|(i, laid)| (*i, laid.dashes)).collect::<Vec<_>>(), [
+            (9, 19), (10, 11), (11, 3), (12, 3), (13, 3), (14, 3), (15, 3), (16, 3), (17, 3), (18, 3), (19, 24), (20, 15)
+        ]);
+        for (i, laid) in &at_one {
+            let want = if (11..19).contains(i) { 1.29..1.31 } else { 0.64..0.701 };
+            assert!(want.contains(&laid.solid_below), "object {}: {}", i + 1, laid.solid_below);
+        }
+        // far off, as examples/layers-far.cmd has it, only the crosses are below theirs
+        play(&mut app, include_str!("../examples/layers-far.cmd"));
+        let zoom = app.view.scale;
+        assert!((zoom - 1.066).abs() < 0.001, "{zoom}");
+        assert_eq!(at_one.iter().filter(|(_, laid)| laid.solid_below > zoom).map(|(i, _)| *i).collect::<Vec<_>>(), (11..19).collect::<Vec<_>>());
+
+        // at 2: about half as many dashes on the long ones, about twice as long; the crosses
+        // keep their three, on a smaller pattern
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, include_str!("../examples/layers.cmd"));
+        let zoom = app.view.scale;
+        play(&mut app, include_str!("../examples/ltscale.cmd"));
+        assert_eq!((app.drawing.ltscale, app.view.scale, errors(&app)), (2.0, zoom, 0));
+        assert_eq!(app.drawing.entities, plate);
+        let at_two = laid(&app);
+        assert_eq!(at_two.iter().map(|(i, laid)| (*i, laid.dashes)).collect::<Vec<_>>(), [
+            (9, 9), (10, 5), (11, 3), (12, 3), (13, 3), (14, 3), (15, 3), (16, 3), (17, 3), (18, 3), (19, 12), (20, 8)
+        ]);
+        let (bore_one, bore_two) = (&at_one[10].1, &at_two[10].1);
+        assert!((bore_two.round[0] / bore_one.round[0] - 2.0).abs() < 1e-9 && (bore_one.solid_below / bore_two.solid_below - 2.0).abs() < 1e-9);
+        assert!((0..app.drawing.entities.len()).all(|i| !app.drawing.own(i).any()));
+
+        // the groove at a half of its own: as it was at 1, and nothing else changed
+        play(&mut app, include_str!("../examples/ltscale-own.cmd"));
+        assert_eq!((app.drawing.ltscale, errors(&app)), (2.0, 0));
+        assert_eq!(app.drawing.own(20), Own::default().scaled(0.5));
+        assert_eq!((0..app.drawing.entities.len()).filter(|&i| app.drawing.own(i).any()).collect::<Vec<_>>(), [20]);
+        let own = laid(&app);
+        assert_eq!(own[11], at_one[11]);
+        assert_eq!(own[..11], at_two[..11]);
+        assert_eq!(app.commands.selection(), [20]);
+        assert_eq!(crate::props::Summary::of(&app.drawing, app.commands.selection()).value(crate::props::Prop::Scale, &app.drawing), "0.5");
+
+        // what is refused leaves both scales as they were
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, include_str!("../examples/layers.cmd"));
+        play(&mut app, include_str!("../examples/ltscale-refused.cmd"));
+        assert_eq!((app.drawing.ltscale, errors(&app)), (1.0, 9));
+        assert!((0..app.drawing.entities.len()).all(|i| !app.drawing.own(i).any()));
+        assert_eq!(laid(&app), at_one);
+    }
+
+    #[test]
+    fn the_lineweight_examples_keep_the_lineweights_of_the_plate() {
+        use crate::commands::LogKind;
+        let errors = |app: &App| app.commands.log.iter().filter(|l| l.kind == LogKind::Error).count();
+        let weights = |app: &App| app.drawing.layers.iter().map(|l| l.weight.word()).collect::<Vec<_>>().join(" ");
+        // How wide each object that is seen is drawn, in pixels, by its layer.
+        let drawn = |app: &App, layer: &str| -> Vec<f64> {
+            let d = &app.drawing;
+            let mut widths: Vec<f64> = (0..d.entities.len())
+                .filter(|&i| d.seen(i) && d.layer(i).name == layer)
+                .map(|i| app.commands.drawn_width(d.look(i).weight))
+                .collect();
+            widths.dedup();
+            widths
+        };
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, include_str!("../examples/layers.cmd"));
+        assert_eq!(weights(&app), "0.25 0.18 0.50 0.25 0.25 0.25 0.18");
+        // shown: the outline two pixels, the rest one
+        assert!(app.commands.lineweights);
+        assert_eq!([drawn(&app, "OUTLINE"), drawn(&app, "CENTRE"), drawn(&app, "HIDDEN"), drawn(&app, "DIMS")], [[2.0], [1.0], [1.0], [1.0]]);
+        // not shown: all one, and the layers have what they had
+        play(&mut app, include_str!("../examples/lwdisplay.cmd"));
+        assert_eq!((app.commands.lineweights, errors(&app)), (false, 0));
+        assert_eq!([drawn(&app, "OUTLINE"), drawn(&app, "CENTRE"), drawn(&app, "HIDDEN"), drawn(&app, "DIMS")], [[1.0]; 4]);
+        assert_eq!(weights(&app), "0.25 0.18 0.50 0.25 0.25 0.25 0.18");
+
+        // what is refused changes nothing: nine refusals, the same layers with the same
+        // lineweights, and no layer OLD
+        let mut app = App::new(1280, 800, 2);
+        play(&mut app, include_str!("../examples/layers.cmd"));
+        let before = app.drawing.filing();
+        play(&mut app, include_str!("../examples/lineweight-refused.cmd"));
+        assert_eq!(errors(&app), 9);
+        assert_eq!(weights(&app), "0.25 0.18 0.50 0.25 0.25 0.25 0.18");
+        assert_eq!(app.drawing.find_layer("OLD"), None);
+        assert!(app.drawing.filing() == before);
+        assert!((0..app.drawing.entities.len()).all(|i| !app.drawing.own(i).any()));
+        assert!(app.commands.lineweights);
     }
 
     #[test]

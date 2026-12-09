@@ -255,6 +255,64 @@ fn pixels_of(picture: &std::path::Path, part: &str, colour: &str) -> u32 {
         .unwrap_or(0)
 }
 
+/// How many pixels of a part of a picture are gray, yellow, red and
+/// orange, in that order, by the proportions of their red, green and
+/// blue: for lines on a slope, which are smoothed against the dark
+/// background and have few pixels of exactly their colour. The grid and
+/// the background are too dark to count as any.
+fn tints(picture: &std::path::Path, part: &str) -> [u32; 4] {
+    let pixels = Command::new("convert")
+        .arg(picture)
+        .args(["-crop", part, "+repage", "-depth", "8", "txt:-"])
+        .output()
+        .expect("this test needs ImageMagick's convert");
+    let mut found = [0; 4];
+    // one line for each pixel after a heading: `12,0: (255,80,80)  #FF5050  srgb(255,80,80)`
+    for line in text(&pixels.stdout).lines().skip(1) {
+        let Some(rgb) = line.split('(').nth(1).and_then(|rest| rest.split(')').next()) else { continue };
+        let channel: Vec<f64> = rgb.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+        let [r, g, b] = channel[..] else { continue };
+        if r < 90.0 {
+            continue;
+        }
+        let which = if (r - g).abs() < 30.0 && b >= g - 10.0 {
+            0
+        } else if g > 0.78 * r {
+            1
+        } else if g < 0.5 * r {
+            2
+        } else {
+            3
+        };
+        found[which] += 1;
+    }
+    found
+}
+
+/// The lengths, in pixels, of the stretches of exactly `colour` along a
+/// part of a picture one pixel high or wide, in order.
+fn runs_of(picture: &std::path::Path, part: &str, colour: &str) -> Vec<u32> {
+    let pixels = Command::new("convert")
+        .arg(picture)
+        .args(["-crop", part, "+repage", "txt:-"])
+        .output()
+        .expect("this test needs ImageMagick's convert");
+    let mut runs = Vec::new();
+    let mut run = 0;
+    // one line for each pixel, in order, after a heading: `12,0: (255,80,80)  #FF5050  srgb(255,80,80)`
+    for line in text(&pixels.stdout).lines().skip(1) {
+        if line.contains(colour) {
+            run += 1;
+        } else if run > 0 {
+            runs.push(std::mem::take(&mut run));
+        }
+    }
+    if run > 0 {
+        runs.push(run);
+    }
+    runs
+}
+
 /// The nine objects `examples/snaps.cmd` draws, as `list` prints them.
 const SNAPS_LISTED: [&str; 9] = [
     "object 1 of 9: line from 0,60 to 0,0   length 60   angle 270\u{b0}   delta 0,-60",
@@ -1956,3 +2014,1068 @@ fn the_mouse_arrays_in_the_window() {
     let each = ["36x28+511+170", "36x28+439+218", "36x28+487+290"].map(|part| pixels_of(&copies, part, "#F2C14E"));
     assert_eq!(each, [dashed / 3; 3], "{dashed} dashed pixels in all");
 }
+
+#[test]
+fn the_layers_script_draws_each_layer_in_its_colour_and_shows_the_panel() {
+    let dir = out_dir("layers");
+    let shot = dir.join("layers.png");
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/layers.cmd", "--shot", shot.to_str().unwrap()]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    let lines: Vec<&str> = history.lines().collect();
+    // the six layers as they were made, and what each change at the end said
+    let made: Vec<&str> = lines.iter().copied().filter(|l| l.starts_with("Layer ")).collect();
+    assert_eq!(
+        made,
+        [
+            "Layer CONSTR made: blue, 0.18 mm, continuous.",
+            "Layer OUTLINE made: white, 0.50 mm, continuous.",
+            "Layer CENTRE made: red, 0.25 mm, center.",
+            "Layer HIDDEN made: yellow, 0.25 mm, hidden.",
+            "Layer HATCH made: gray, 0.25 mm, continuous.",
+            "Layer DIMS made: green, 0.18 mm, continuous.",
+            "Layer OUTLINE is locked: its 6 objects can be seen and snapped to, but not selected or changed. \
+             It is the current layer: new shapes still land on it, and are locked once drawn.",
+            "Layer CONSTR is off: its 3 objects are hidden.",
+            "Layer HATCH is frozen: its 6 objects are out of the drawing until it is thawed.",
+        ]
+    );
+    // the window round the cross on a hole leaves the locked hole alone, and the copies are counted from the cross
+    assert!(lines.contains(&"Window 9,9 to 31,31: 2 objects inside, 2 added; 2 in the selection. 1 object on locked layers is left alone."), "{history}");
+    assert!(lines.contains(&"Arrayed 2 objects in 2 rows upwards, 80 apart, and 2 columns to the right, 160 apart: the 6 copies are objects 14 to 19."));
+    // how the layers stand, as layer list printed it
+    let at = lines.iter().position(|l| *l == "Command: layer list").expect("layer list");
+    assert_eq!(
+        lines[at + 1..at + 9],
+        [
+            "7 layers; new shapes land on DIMS.",
+            "  0: white, 0.25 mm, continuous, on, 0 objects",
+            "  CONSTR: blue, 0.18 mm, continuous, off, 3 objects",
+            "  OUTLINE: white, 0.50 mm, continuous, on, locked, 6 objects",
+            "  CENTRE: red, 0.25 mm, center, on, 10 objects",
+            "  HIDDEN: yellow, 0.25 mm, hidden, on, 2 objects",
+            "  HATCH: gray, 0.25 mm, continuous, on, frozen, 6 objects",
+            "  DIMS: green, 0.18 mm, continuous, on, 10 objects, current",
+        ]
+    );
+
+    // The picture. The drawing area is the left 931 by 612 pixels, at 3.554 pixels a unit; the
+    // layer panel is the 349 to its right.
+    assert_eq!(png_size(&shot), (1280, 800));
+    let drawing = "931x612+0+0";
+    // Level and upright lines are whole pixels of their colour; a circle or a slanted line one
+    // pixel wide is smoothed and has next to none, one two pixels wide about one for each pixel
+    // of its length.
+    // Red centre lines: two long ones (782 and 498 pixels) and four crosses of 71 pixels a
+    // stroke, 1848 pixels in all, of which long and short dashes in turn cover three quarters;
+    // the pixel a dash ends in is fainter and is not counted.
+    let red = pixels_of(&shot, drawing, "#FF5050");
+    assert!((1385..=1420).contains(&red), "{red} red pixels");
+    // The level one through the bore, 220 units in row 279: 9 rounds of a long dash, a gap, a
+    // short dash and a gap, and a long dash to end with. Upright in column 438, 140 units, 5
+    // rounds.
+    let level = pixels_of(&shot, "931x1+0+279", "#FF5050");
+    assert!((560..=590).contains(&level), "{level} red pixels in the row of the level centre line");
+    let upright = pixels_of(&shot, "1x612+438+0", "#FF5050");
+    assert!((360..=385).contains(&upright), "{upright} red pixels in the column of the upright centre line");
+    // Yellow hidden edges: the two straight sides of the groove, 185 pixels each, of which
+    // dashes cover two thirds. They are the two ends of one polyline whose dashes run on
+    // round its end, so each has the same dashes as the other.
+    let yellow = pixels_of(&shot, drawing, "#FFE04A");
+    assert!((215..=245).contains(&yellow), "{yellow} yellow pixels");
+    let sides = ["931x1+0+250", "931x1+0+307"].map(|row| pixels_of(&shot, row, "#FFE04A"));
+    assert!(sides[0] == sides[1] && (105..=125).contains(&sides[0]), "{sides:?} yellow pixels along the groove");
+    // six dashes of 5.9 units along each side, 20 pixels and the fainter one each ends in
+    let side = runs_of(&shot, "931x1+0+250", "#FFE04A");
+    assert!(side.len() == 6 && side.iter().all(|run| (19..=21).contains(run)), "{side:?}");
+    // green dimensions: 711 and 426 pixels of dimension line and four extension lines of 71
+    let green = pixels_of(&shot, drawing, "#4CD964");
+    assert!((1400..=1440).contains(&green), "{green} green pixels");
+    // the white outline, two pixels wide: 2274 pixels round the plate, 559 round the bore and
+    // 536 round the four holes
+    let white = pixels_of(&shot, drawing, "#F0F0F0");
+    assert!((3200..=3450).contains(&white), "{white} white pixels");
+    // nothing of the construction lines, which are off, nor of the hatching, which is frozen
+    assert_eq!(pixels_of(&shot, drawing, "#5A8CFF"), 0, "blue in the drawing");
+    assert_eq!(pixels_of(&shot, drawing, "#8C96A0"), 0, "gray in the drawing");
+    // The panel: seven rows of 22 pixels from row 26. Six lamps lit and one out (CONSTR, row 2),
+    // one snowflake lit (HATCH, row 6), one padlock shut (OUTLINE, row 3), and a sample line
+    // of each layer's colour, 28 pixels long: long, short, long for CENTRE and two dashes for
+    // HIDDEN, 22 pixels of each.
+    let panel = "349x612+931+0";
+    assert_eq!(pixels_of(&shot, panel, "#FFD84A"), 6 * 117);
+    assert_eq!(pixels_of(&shot, "24x22+1202+48", "#FFD84A"), 0, "the lamp of CONSTR is out");
+    let frozen = pixels_of(&shot, panel, "#7FD4FF");
+    assert!(frozen > 30, "{frozen}");
+    assert_eq!(pixels_of(&shot, "24x22+1226+136", "#7FD4FF"), frozen, "the snowflake of HATCH, and no other");
+    let locked = pixels_of(&shot, panel, "#FFA040");
+    assert!(locked > 100, "{locked}");
+    assert_eq!(pixels_of(&shot, "24x22+1250+70", "#FFA040"), locked, "the padlock of OUTLINE, and no other");
+    for (row, colour, lit) in [(1, "#5A8CFF", 28), (3, "#FF5050", 22), (4, "#FFE04A", 22), (5, "#8C96A0", 28), (6, "#4CD964", 28)] {
+        let sample = format!("36x22+950+{}", 26 + 22 * row);
+        assert_eq!(pixels_of(&shot, &sample, colour), lit, "the sample of row {row}");
+    }
+    assert_eq!(pixels_of(&shot, "36x22+950+70", "#F0F0F0"), 30, "OUTLINE, two wide: one full row, a pixel longer at each end");
+    // the status bar names the current layer
+    assert!(pixels_of(&shot, "1280x28+0+772", "#8E99A6") > 400);
+}
+
+#[test]
+fn line_types_keep_their_dashes_at_any_zoom_and_grow_with_the_line_type_scale() {
+    let dir = out_dir("layers-zoom");
+    let shoot = |name: &str, scripts: &[&str]| {
+        let shot = dir.join(format!("{name}.png"));
+        let mut args = vec!["timeout", "60", MINICAD, "--script", "examples/layers.cmd"];
+        for script in scripts {
+            args.extend(["--script", script]);
+        }
+        args.extend(["--shot", shot.to_str().unwrap()]);
+        let run = in_xvfb(&args);
+        assert!(run.status.success(), "{}", text(&run.stdout));
+        (shot, text(&run.stdout))
+    };
+    let (red, yellow) = ("#FF5050", "#FFE04A");
+    // Whether the runs of one picture are those of another, `by` times as long; a pixel
+    // and a half either way for the fainter pixels that dashes end in.
+    let scaled = |runs: &[u32], from: &[u32], by: f64| {
+        runs.len() == from.len() && runs.iter().zip(from).all(|(run, from)| (*run as f64 - *from as f64 * by).abs() <= 1.5)
+    };
+
+    // The whole plate, 3.554 pixels a unit. A side of the groove in row 250: six dashes of 20
+    // pixels. The level centre line in row 279, to the right of the bore where nothing
+    // crosses it: short, long, short, long, short, long, of 10 and 50 pixels.
+    let (whole, _) = shoot("whole", &[]);
+    let side = runs_of(&whole, "931x1+0+250", yellow);
+    assert_eq!(side.len(), 6, "{side:?}");
+    let level = runs_of(&whole, "931x1+0+279", red);
+    let end = &level[level.len() - 6..];
+    assert!(end.iter().step_by(2).all(|run| (9..=11).contains(run)) && end.iter().skip(1).step_by(2).all(|run| (49..=51).contains(run)), "{level:?}");
+
+    // From far off, 1.066 pixels a unit, three tenths of that: the same dashes, three tenths
+    // as long. The groove is in rows 289 and 306 and the centre line in row 298.
+    let (far, _) = shoot("far", &["examples/layers-far.cmd"]);
+    for row in ["931x1+0+289", "931x1+0+306"] {
+        let far_side = runs_of(&far, row, yellow);
+        assert!(scaled(&far_side, &side, 0.3), "{row}: {far_side:?} for {side:?}");
+    }
+    let far_level = runs_of(&far, "931x1+0+298", red);
+    assert!(scaled(&far_level[far_level.len() - 6..], end, 0.3), "{far_level:?} for {level:?}");
+    // the cross on the lower left hole, 21 pixels a stroke, has gaps of a pixel and a half
+    // this far off, and is drawn unbroken
+    for stroke in ["36x1+356+340", "1x36+372+322"] {
+        assert_eq!(runs_of(&far, stroke, red), [21], "{stroke}");
+    }
+
+    // From close to, 19.12 pixels a unit: the same dashes larger, a long one of the centre
+    // line 273 pixels and a short one 55, a dash of the groove 112. What is in the window of
+    // the two sides of the groove, in rows 153 and 459, is the same.
+    let (close, _) = shoot("close", &["examples/layers-close.cmd"]);
+    let close_level = runs_of(&close, "931x1+0+306", red);
+    assert!((271..=275).contains(&close_level[0]) && (53..=56).contains(&close_level[1]), "{close_level:?}");
+    assert!((53..=56).contains(close_level.last().unwrap()), "{close_level:?}");
+    let sides = ["931x1+0+153", "931x1+0+459"].map(|row| runs_of(&close, row, yellow));
+    assert_eq!(sides[0], sides[1]);
+    assert!(sides[0].len() == 2 && (110..=114).contains(&sides[0][1]), "{:?}", sides[0]);
+
+    // The whole plate again with a line type scale of 2: dashes about twice as long and half
+    // as many. Three dashes of 39 pixels and the beginning of a fourth along each side of
+    // the groove; long dashes of 104 pixels and short ones of 20 on the centre line.
+    let (twice, history) = shoot("twice", &["examples/ltscale.cmd"]);
+    for row in ["931x1+0+250", "931x1+0+307"] {
+        let side = runs_of(&twice, row, yellow);
+        assert!(side.len() == 4 && side[..3].iter().all(|run| (38..=40).contains(run)), "{row}: {side:?}");
+    }
+    let level = runs_of(&twice, "931x1+0+279", red);
+    assert!((103..=106).contains(&level[0]) && level[1] == 20 && (103..=106).contains(level.last().unwrap()), "{level:?}");
+    // the status bar says so, in its dim text; the plate at 1 has no such word and fewer pixels of it
+    let status = |shot: &std::path::Path| pixels_of(shot, "1280x28+0+772", "#8E99A6");
+    assert!(status(&twice) > status(&whole) + 100, "{} and {}", status(&twice), status(&whole));
+    // what list said of the two hidden edges before and after, and of two centre lines after
+    let lines: Vec<&str> = history.lines().collect();
+    let said = |line: &str| assert!(lines.contains(&line), "{line} is not in:\n{history}");
+    said("Line type scale 1: the dashes of a hidden line are about 6 drawing units long and its gaps about 3.");
+    said("Line type scale 2 (it was 1): the dashes of a hidden line are about 12 drawing units long and its gaps about 6.");
+    said("  line type hidden at scale 1: 24 dashes of 6.11, gaps of 3.05; drawn unbroken when zoomed out below 0.655 px/unit");
+    said("  line type hidden at scale 1: 15 dashes of 5.87, gaps of 2.93; drawn unbroken when zoomed out below 0.681 px/unit");
+    said("  line type hidden at scale 2: 12 dashes of 12.2, gaps of 6.11; drawn unbroken when zoomed out below 0.327 px/unit");
+    said("  line type hidden at scale 2: 8 dashes of 11.2, gaps of 5.61; drawn unbroken when zoomed out below 0.356 px/unit");
+    said("  line type center at scale 2: 9 dashes, long 29.7 and short 5.95 in turn, gaps of 5.95; drawn unbroken when zoomed out below 0.336 px/unit");
+    said("  line type center at scale 2: 3 dashes, long 7 and short 2 in turn, gaps of 2; drawn unbroken when zoomed out below 1 px/unit");
+
+    // The groove with a scale of its own, a half, on top of the 2: its dashes are those it
+    // had at 1, six of 20 pixels along each side, now in the colour of the selection, and
+    // the properties panel shows the 0.5 in its brightest text.
+    let (own, history) = shoot("own", &["examples/ltscale.cmd", "examples/ltscale-own.cmd"]);
+    let own_side = runs_of(&own, "931x1+0+250", "#FF9838");
+    assert!(scaled(&own_side, &side, 1.0), "{own_side:?} for {side:?}");
+    let lines: Vec<&str> = history.lines().collect();
+    let said = |line: &str| assert!(lines.contains(&line), "{line} is not in:\n{history}");
+    said("1 object now has 0.5 as its own line type scale, on top of the drawing's 2.");
+    said("object 21 of 37, on layer HIDDEN, with its own line type scale 0.5: polyline, open, 4 vertices");
+    said("  line type hidden at scale 1: 15 dashes of 5.87, gaps of 2.93; drawn unbroken when zoomed out below 0.681 px/unit");
+    said("  scale: 0.5 (times the drawing's 2: 1)");
+    assert!(pixels_of(&own, "144x22+1034+588", "#FFFFFF") > 30, "the scale of the groove in the panel");
+}
+
+#[test]
+fn a_line_type_scale_of_nothing_or_less_is_refused() {
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/layers.cmd", "--script", "examples/ltscale-refused.cmd"]);
+    let history = text(&run.stdout);
+    assert_eq!(run.status.code(), Some(1), "{history}");
+    let refused: Vec<&str> = history.lines().filter(|l| l.starts_with("examples/")).collect();
+    assert_eq!(
+        refused,
+        [
+            "examples/ltscale-refused.cmd:10: \"0\" cannot be the line type scale: it has to be more than 0. Type a number such as 0.5 or 2.",
+            "examples/ltscale-refused.cmd:11: \"-2\" cannot be the line type scale: it has to be more than 0. Type a number such as 0.5 or 2.",
+            "examples/ltscale-refused.cmd:12: \"double\" is not a line type scale. Type a number more than 0, such as 0.5 or 2.",
+            "examples/ltscale-refused.cmd:13: \"1e9\" cannot be the line type scale: it has to be from 0.000001 to 1000000.",
+            "examples/ltscale-refused.cmd:21: \"0\" cannot be the line type scale of an object: it has to be more than 0. Type a number such as 0.5 or 2.",
+            "examples/ltscale-refused.cmd:22: \"-0.5\" cannot be the line type scale of an object: it has to be more than 0. Type a number such as 0.5 or 2.",
+            "examples/ltscale-refused.cmd:23: \"half\" is not a line type scale. Type a number more than 0, such as 0.5 or 2; 1 is the drawing's scale as it is.",
+            "examples/ltscale-refused.cmd:24: \"0.0000001\" cannot be the line type scale of an object: it has to be from 0.000001 to 1000000.",
+            "examples/ltscale-refused.cmd:25: \"bylayer\" is not a line type scale. Type a number more than 0, such as 0.5 or 2; 1 is the drawing's scale as it is.",
+        ]
+    );
+    // nothing was changed by what was refused, and what is allowed still is
+    let lines: Vec<&str> = history.lines().collect();
+    for line in [
+        "1 object now has 0.5 as its own line type scale, on top of the drawing's 1.",
+        "1 object now has no line type scale of its own: only the drawing's.",
+        "Line type scale 1: the dashes of a hidden line are about 6 drawing units long and its gaps about 3.",
+        "object 21 of 37, on layer HIDDEN: polyline, open, 4 vertices",
+        "  line type hidden at scale 1: 15 dashes of 5.87, gaps of 2.93; drawn unbroken when zoomed out below 0.681 px/unit",
+    ] {
+        assert!(lines.contains(&line), "{line} is not in:\n{history}");
+    }
+}
+
+#[test]
+fn the_plate_is_drawn_at_its_lineweights_or_thin_and_keeps_them_either_way() {
+    let dir = out_dir("lwdisplay");
+    let shoot = |name: &str, scripts: &[&str]| {
+        let shot = dir.join(format!("{name}.png"));
+        let mut args = vec!["timeout", "60", MINICAD, "--script", "examples/layers.cmd"];
+        for script in scripts {
+            args.extend(["--script", script]);
+        }
+        args.extend(["--shot", shot.to_str().unwrap()]);
+        let run = in_xvfb(&args);
+        assert!(run.status.success(), "{}", text(&run.stdout));
+        (shot, text(&run.stdout))
+    };
+    let drawing = "931x612+0+0";
+    let (white, half, background) = ("#F0F0F0", "#828486", "#15181C");
+    // Lineweights shown: the outline is 0.5 mm, two pixels. A level or upright line two
+    // wide is one full row of its colour between two half covered ones. Across the top edge
+    // of the plate in column 300 and across its left edge in row 300: background, half,
+    // white, half, background.
+    let (shown, history) = shoot("shown", &[]);
+    for across in ["1x7+300+63", "7x1+80+300"] {
+        assert_eq!(
+            [pixels_of(&shown, across, background), pixels_of(&shown, across, half), pixels_of(&shown, across, white)],
+            [4, 2, 1],
+            "{across}"
+        );
+    }
+    let heavy = pixels_of(&shown, drawing, white);
+    assert!((3200..=3450).contains(&heavy), "{heavy} white pixels");
+    assert!(pixels_of(&shown, drawing, half) > 4000);
+    assert!(history.contains("  OUTLINE: white, 0.50 mm, continuous, on, locked, 6 objects"), "{history}");
+
+    // Not shown: every line one pixel. The four sides of the plate are 2274 whole pixels of
+    // white with nothing beside them; the bore and the holes are smoothed and have none.
+    let (thin, history) = shoot("thin", &["examples/lwdisplay.cmd"]);
+    for across in ["1x7+300+63", "7x1+80+300"] {
+        assert_eq!(
+            [pixels_of(&thin, across, background), pixels_of(&thin, across, half), pixels_of(&thin, across, white)],
+            [6, 0, 1],
+            "{across}"
+        );
+    }
+    assert_eq!(pixels_of(&thin, drawing, white), 2274);
+    assert!(pixels_of(&thin, drawing, half) < 50, "next to nothing is half covered");
+    // the lines that were one pixel wide are as they were: the same red, yellow and green
+    for colour in ["#FF5050", "#FFE04A", "#4CD964"] {
+        assert_eq!(pixels_of(&thin, drawing, colour), pixels_of(&shown, drawing, colour), "{colour}");
+    }
+    // the sample of OUTLINE in the layer panel is still two wide, and the status bar says
+    // that lineweights are not shown
+    for shot in [&shown, &thin] {
+        assert_eq!(pixels_of(shot, "36x22+950+70", white), 30);
+    }
+    let status = |shot: &std::path::Path| pixels_of(shot, "1280x28+0+772", "#8E99A6");
+    assert!(status(&thin) > status(&shown) + 300, "{} and {}", status(&thin), status(&shown));
+    let lines: Vec<&str> = history.lines().collect();
+    for line in [
+        "Lineweights shown: a line is drawn 4 pixels wide for each millimetre of its lineweight, and never under 1.",
+        "Lineweights not shown: every line is drawn 1 pixel wide, whatever its lineweight is.",
+        "  OUTLINE: white, 0.50 mm, continuous, on, locked, 6 objects",
+        "  CENTRE: red, 0.25 mm, center, on, 10 objects",
+        "  HIDDEN: yellow, 0.25 mm, hidden, on, 2 objects",
+    ] {
+        assert!(lines.contains(&line), "{line} is not in:\n{history}");
+    }
+}
+
+#[test]
+fn a_width_in_pixels_or_a_lineweight_off_the_list_is_refused() {
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/layers.cmd", "--script", "examples/lineweight-refused.cmd"]);
+    let history = text(&run.stdout);
+    assert_eq!(run.status.code(), Some(1), "{history}");
+    let list = "0.13 0.15 0.18 0.20 0.25 0.30 0.35 0.40 0.50 0.53 0.60 0.70 0.80 0.90 1.00 1.06 1.20 1.40 1.58 2.00 2.11";
+    let pixels = |line: u32, word: &str, meant: &str| {
+        format!(
+            "examples/lineweight-refused.cmd:{line}: \"{word}\" is a width in pixels, which lines no longer have. A lineweight is in millimetres, one of: {list}.{meant}"
+        )
+    };
+    let refused: Vec<&str> = history.lines().filter(|l| l.starts_with("examples/")).collect();
+    assert_eq!(
+        refused,
+        [
+            pixels(12, "2", " For 2 mm, type 2.00 or 2mm. The line is refused as a whole: no layer OLD was made."),
+            pixels(16, "2", " For 2 mm, type 2.00 or 2mm."),
+            pixels(17, "3", ""),
+            format!("examples/lineweight-refused.cmd:18: \"0.45\" is not a lineweight. The lineweights are, in millimetres: {list}."),
+            format!("examples/lineweight-refused.cmd:19: \"heavy\" is not a lineweight. The lineweights are, in millimetres: {list}."),
+            pixels(22, "1", " For 1 mm, type 1.00 or 1mm."),
+            pixels(29, "2", " For 2 mm, type 2.00 or 2mm."),
+            format!("examples/lineweight-refused.cmd:30: \"0.3141\" is not a lineweight. The lineweights are, in millimetres: {list}."),
+            pixels(31, "4", ""),
+        ]
+    );
+    let lines: Vec<&str> = history.lines().collect();
+    // the layer of the old script was not made: nowhere is it said to be
+    assert!(!lines.iter().any(|line| line.contains("OLD made")), "{history}");
+    // what is allowed, and the layers at the end as they were at the start
+    for line in [
+        "Layer DIMS: lineweight 2.00 mm (it was 0.18 mm).",
+        "Layer DIMS is 2.00 mm already.",
+        "Layer DIMS: lineweight 0.18 mm (it was 2.00 mm).",
+        "1 object now has 0.50 mm as its own lineweight, whatever its layer has.",
+        "1 object now takes its lineweight from its layer again.",
+    ] {
+        assert!(lines.contains(&line), "{line} is not in:\n{history}");
+    }
+    let at = lines.iter().rposition(|l| *l == "Command: layer list").expect("layer list");
+    assert_eq!(
+        lines[at + 1..],
+        [
+            "7 layers; new shapes land on DIMS.",
+            "  0: white, 0.25 mm, continuous, on, 0 objects",
+            "  CONSTR: blue, 0.18 mm, continuous, off, 3 objects",
+            "  OUTLINE: white, 0.50 mm, continuous, on, locked, 6 objects",
+            "  CENTRE: red, 0.25 mm, center, on, 10 objects",
+            "  HIDDEN: yellow, 0.25 mm, hidden, on, 2 objects",
+            "  HATCH: gray, 0.25 mm, continuous, on, frozen, 6 objects",
+            "  DIMS: green, 0.18 mm, continuous, on, 10 objects, current",
+        ]
+    );
+}
+
+#[test]
+fn the_properties_script_moves_hatching_onto_hidden_and_shows_the_mixed_selection() {
+    let dir = out_dir("properties");
+    let shot = dir.join("properties.png");
+    let run =
+        in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/layers.cmd", "--script", "examples/properties.cmd", "--shot", shot.to_str().unwrap()]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    let lines: Vec<&str> = history.lines().collect();
+    // the three lines as they were, what was done to them, and the six at the end
+    let at = lines.iter().position(|l| *l == "Command: properties").expect("properties");
+    assert_eq!(
+        lines[at + 1..at + 7],
+        [
+            "Properties of the 3 objects selected:",
+            "  layer: HATCH",
+            "  color: bylayer (gray)",
+            "  type: bylayer (continuous)",
+            "  lineweight: bylayer (0.25 mm)",
+            "  scale: 1",
+        ]
+    );
+    assert_eq!(lines[at + 7], "properties - layer, color, type, lineweight or scale to change (Enter ends): layer HIDDEN");
+    assert_eq!(lines[at + 8], "3 objects put on layer HIDDEN.");
+    let at = lines.iter().position(|l| *l == "Command: properties color red").expect("color");
+    assert_eq!(lines[at + 1], "1 object now has red as its own color, whatever its layer has.");
+    assert!(lines.contains(
+        &"object 23 of 37, on layer HIDDEN, with its own color red: line from 12,52 to 28,68   length 22.627416998   angle 45\u{b0}   delta 16,16"
+    ));
+    let at = lines.iter().rposition(|l| *l == "Command: properties").expect("properties, at the end");
+    assert_eq!(
+        lines[at + 1..at + 7],
+        [
+            "Properties of the 6 objects selected:",
+            "  layer: varies (HIDDEN on 3, HATCH on 3)",
+            "  color: varies (bylayer on 5, red on 1)",
+            "  type: bylayer",
+            "  lineweight: bylayer (0.25 mm)",
+            "  scale: 1",
+        ]
+    );
+
+    // The picture: the layer panel is the top 474 rows of the right-hand 349 columns and the
+    // properties panel the 138 under it, with its five rows of 22 from row 500. In each row
+    // the value is 144 pixels from column 1034, the sample 72 from column 1178, and there is
+    // an arrowhead of 48 pixels either side of them.
+    assert_eq!(png_size(&shot), (1280, 800));
+    let panel = "349x138+931+474";
+    assert_eq!(pixels_of(&shot, panel, "#D0D7DE"), 10 * 48, "an arrowhead before and after each of the five values");
+    // layer and colour vary: the dimmest text, and no sample
+    let varies = pixels_of(&shot, "216x22+1034+500", "#8E99A6");
+    assert!(varies > 150, "{varies}");
+    assert_eq!(pixels_of(&shot, "216x22+1034+522", "#8E99A6"), varies, "the same word in the row of the colour");
+    // line type and lineweight are each object's layer's: brighter, and the same word in both rows
+    let bylayer = pixels_of(&shot, "144x22+1034+544", "#C3CCD6");
+    assert!(bylayer > 200, "{bylayer}");
+    assert_eq!(pixels_of(&shot, "144x22+1034+566", "#C3CCD6"), bylayer);
+    for row in [500, 522] {
+        assert_eq!(pixels_of(&shot, &format!("216x22+1034+{row}"), "#C3CCD6") + pixels_of(&shot, &format!("216x22+1034+{row}"), "#FFFFFF"), 0);
+    }
+    // the line type scale of all six is 1: a figure as bright as bylayer
+    let one = pixels_of(&shot, "144x22+1034+588", "#C3CCD6");
+    assert!((20..bylayer).contains(&one), "{one}");
+    // the two layers are both 0.25 mm, so the lineweight has a sample, in the colour of the text
+    // since the colours differ; they are not of one line type, so that has none
+    assert_eq!(pixels_of(&shot, "72x22+1178+566", "#C3CCD6"), 64);
+    for row in [500, 522, 544, 588] {
+        assert_eq!(pixels_of(&shot, &format!("72x22+1178+{row}"), "#15181C"), 0, "no sample in the row from {row}");
+    }
+    // nothing in the panel is the brightest text: no value here is an object's own for all six
+    assert_eq!(pixels_of(&shot, panel, "#FFFFFF"), 0);
+    // the layer panel above: seven lamps but CONSTR's lit, no snowflake now, OUTLINE's padlock
+    assert_eq!(pixels_of(&shot, "349x474+931+0", "#FFD84A"), 6 * 117);
+    assert_eq!(pixels_of(&shot, "349x474+931+0", "#7FD4FF"), 0);
+    // the six lines of the hatching are selected: none of them in gray, yellow or red in the
+    // rows between the groove's sides and the centre line
+    // (the columns of the hatching short of the round end of the groove, which is yellow too)
+    let bands = ["168x24+97+253", "168x24+97+282"];
+    let hatching = |picture: &std::path::Path| -> [u32; 4] {
+        let (upper, lower) = (tints(picture, bands[0]), tints(picture, bands[1]));
+        [0, 1, 2, 3].map(|i| upper[i] + lower[i])
+    };
+    let [gray, yellow, red, orange] = hatching(&shot);
+    assert!(orange > 250, "{orange} orange");
+    // (where the edge of the orange is smoothed over a yellow dash underneath, the two mix)
+    assert!((gray, red) == (0, 0) && yellow < orange / 3, "{gray} gray, {yellow} yellow, {red} red");
+
+    // Let go of, they show as they now are: three gray and whole, two yellow and dashed,
+    // one red and dashed.
+    let more = dir.join("deselect.cmd");
+    std::fs::write(&more, "select none\n!enter\n").unwrap();
+    let plain = dir.join("plain.png");
+    let run = in_xvfb(&[
+        "timeout", "60", MINICAD, "--script", "examples/layers.cmd", "--script", "examples/properties.cmd", "--script",
+        more.to_str().unwrap(), "--shot", plain.to_str().unwrap(),
+    ]);
+    assert!(run.status.success(), "{}", text(&run.stdout));
+    assert_eq!(pixels_of(&plain, panel, "#D0D7DE"), 0, "nothing selected: no arrowheads");
+    let [gray, yellow, red, orange] = hatching(&plain);
+    assert_eq!(orange, 0);
+    // Each line crosses the 48 rows of the two bands at 45 degrees. A gray line, whole, has
+    // a pixel bright enough to count in each row; the last of the three runs out of the
+    // columns looked at. A dashed line has two thirds of its rows, and in yellow or red
+    // both pixels of a row count: about 64 for the red one and twice that for the two yellow.
+    assert!((100..=144).contains(&gray), "{gray} gray");
+    assert!((50..=80).contains(&red), "{red} red");
+    assert!((2 * red - 20..=2 * red + 20).contains(&yellow), "{yellow} yellow to {red} red");
+}
+
+#[test]
+fn properties_refuses_a_locked_layer_and_values_that_are_none() {
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/layers.cmd", "--script", "examples/properties-refused.cmd"]);
+    let output = text(&run.stdout);
+    assert_eq!(run.status.code(), Some(1), "{output}");
+    let reported: Vec<&str> = output.lines().filter(|l| l.starts_with("examples/properties")).collect();
+    assert_eq!(
+        reported,
+        [
+            "examples/properties-refused.cmd:15: Layer OUTLINE is locked, so nothing can be put on it. Unlock it first: layer unlock OUTLINE.",
+            "examples/properties-refused.cmd:17: \"SECTION\" is not the name of a layer. The layers are: 0, CONSTR, OUTLINE, CENTRE, HIDDEN, HATCH, DIMS.",
+            "examples/properties-refused.cmd:21: \"puce\" is not a color. Type bylayer, one of white, red, yellow, green, cyan, blue, magenta, orange, gray, or a number such as #ff8000.",
+            "examples/properties-refused.cmd:23: #101010 would not show against the dark background of the drawing: one of its red, green and blue has to be 55 or more.",
+            "examples/properties-refused.cmd:26: \"dotted\" is not a line type. Type bylayer or one of continuous, hidden, center.",
+            "examples/properties-refused.cmd:29: \"0.45\" is not a lineweight. The lineweights are, in millimetres: 0.13 0.15 0.18 0.20 0.25 0.30 0.35 0.40 0.50 0.53 0.60 0.70 0.80 0.90 1.00 1.06 1.20 1.40 1.58 2.00 2.11.",
+            "examples/properties-refused.cmd:30: \"3\" is a width in pixels, which lines no longer have. A lineweight is in millimetres, one of: 0.13 0.15 0.18 0.20 0.25 0.30 0.35 0.40 0.50 0.53 0.60 0.70 0.80 0.90 1.00 1.06 1.20 1.40 1.58 2.00 2.11.",
+            "examples/properties-refused.cmd:31: \"wide\" is not a lineweight. Type bylayer or one of these, in millimetres: 0.13 0.15 0.18 0.20 0.25 0.30 0.35 0.40 0.50 0.53 0.60 0.70 0.80 0.90 1.00 1.06 1.20 1.40 1.58 2.00 2.11.",
+            "examples/properties-refused.cmd:34: \"length\" is not something properties changes. Type one of layer, color, type, lineweight, scale.",
+            "examples/properties-refused.cmd:41: Object 5 (circle) is on layer OUTLINE, which is locked: it can be seen and snapped to, but not selected or changed. \
+             To change it, type layer unlock OUTLINE first.",
+        ]
+    );
+    // the line it had selected, as list printed it before anything was asked and at the end
+    let listed: Vec<&str> = output.lines().filter(|l| l.starts_with("object ")).collect();
+    assert_eq!(
+        listed,
+        ["object 25 of 37, on layer HATCH: line from 28,52 to 44,68   length 22.627416998   angle 45\u{b0}   delta 16,16"; 2]
+    );
+    // what is allowed in between is said
+    let lines: Vec<&str> = output.lines().collect();
+    assert!(lines.contains(&"1 object now has 0.70 mm as its own lineweight, whatever its layer has."));
+    assert!(lines.contains(&"1 object now takes its lineweight from its layer again."));
+}
+
+#[test]
+fn the_mouse_works_the_properties_panel_in_the_window() {
+    let dir = out_dir("drive-props");
+    let run = in_xvfb(&["sh", "tests/drive_props.sh", MINICAD, dir.to_str().unwrap()]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    let expected = [
+        "Command: layer new A red 0.5",
+        "Layer A made: red, 0.50 mm, continuous.",
+        "Command: layer new B green 0.25 hidden",
+        "Layer B made: green, 0.25 mm, hidden.",
+        "Command: zoom w 0,0 162.75,128",
+        "Command: layer set A",
+        "Current layer: A. New shapes land on it.",
+        "Command: circle 50.125,77.875 10",
+        "Command: line 100.125,27.875 140.125,27.875",
+        "line - next point (or undo):",
+        // a click on the line
+        "Object 2 (line) selected; 1 in the selection.",
+        // the arrowhead after its layer; after its colour, twice; before its lineweight
+        "Command: properties layer B",
+        "1 object put on layer B.",
+        "Command: properties color white",
+        "1 object now has white as its own color, whatever its layer has.",
+        "Command: properties color red",
+        "1 object now has red as its own color, whatever its layer has.",
+        "Command: properties lineweight 2.11",
+        "1 object now has 2.11 mm as its own lineweight, whatever its layer has.",
+        // the arrowhead after its line type scale
+        "Command: properties scale 2",
+        "1 object now has 2 as its own line type scale, on top of the drawing's 1.",
+        // a click on the value of its line type, and the answer typed
+        "Command: properties type",
+        "properties type - bylayer, continuous, hidden or center: continuous",
+        "1 object now has continuous as its own line type, whatever its layer has.",
+        "Command: select none",
+        "Selection cleared.",
+        "select - click, drag, or type w, c, all, last, none, r to remove (Enter ends):",
+        // a click on the line and one on the circle
+        "Object 2 (line) selected; 1 in the selection.",
+        "Object 1 (circle) selected; 2 in the selection.",
+        // the arrowhead before the colour, which varies
+        "Command: properties color gray",
+        "2 objects now have gray as their own color, whatever their layers have.",
+        "Command: properties list",
+        "Properties of the 2 objects selected:",
+        "  layer: varies (A on 1, B on 1)",
+        "  color: gray",
+        "  type: varies (bylayer on 1, continuous on 1)",
+        "  lineweight: varies (bylayer on 1, 2.11 mm on 1)",
+        "  scale: varies (1 on 1, 2 on 1)",
+        "Command: quit",
+    ];
+    assert_eq!(history.lines().collect::<Vec<_>>(), expected);
+
+    // What the screen showed. The drawing area is the left 651 by 512 pixels; the
+    // properties panel is the 138 rows from row 374 of the 349 columns to its right.
+    let drawing = "651x512+0+0";
+    let panel = "349x138+651+374";
+    let (values, samples) = ("144x110+754+400", "72x110+898+400");
+    // The line selected: on A, and for the rest as A has it. The name of the layer is in
+    // the brightest text and the word for the rest in the next brightest, as is the 1 of
+    // its line type scale; the samples are a patch of A's red, a whole line and a line two
+    // wide; ten arrowheads.
+    let one = dir.join("one.png");
+    assert_eq!(pixels_of(&one, panel, "#D0D7DE"), 10 * 48);
+    assert!(pixels_of(&one, "144x22+754+400", "#FFFFFF") > 40);
+    assert_eq!(pixels_of(&one, "144x88+754+422", "#FFFFFF"), 0);
+    let bylayer = pixels_of(&one, "144x22+754+422", "#C3CCD6");
+    assert!(bylayer > 200, "{bylayer}");
+    let scale = pixels_of(&one, "144x22+754+488", "#C3CCD6");
+    assert!((20..bylayer).contains(&scale), "{scale}");
+    assert_eq!(pixels_of(&one, values, "#C3CCD6"), 3 * bylayer + scale);
+    assert_eq!(pixels_of(&one, "72x22+898+422", "#FF5050"), 64 * 9);
+    assert_eq!(pixels_of(&one, "72x22+898+444", "#FF5050"), 64);
+    assert_eq!(pixels_of(&one, "72x22+898+466", "#FF5050"), 66, "two wide: one full row, a pixel longer at each end");
+    // in the drawing it is in the colour of the selection, three wide
+    assert!(pixels_of(&one, "200x9+380+396", "#FF9838") > 450);
+    // Changed and let go of: red, though its layer B is green; 2.11 mm, a little over eight
+    // pixels, though B is 0.25 mm and one (seven full rows of 161 and its round ends); whole,
+    // though B is dashed. The
+    // panel has nothing to show.
+    let changed = dir.join("changed.png");
+    let line = pixels_of(&changed, "200x14+380+393", "#FF5050");
+    assert!((7 * 161..=7 * 161 + 60).contains(&line), "{line} red pixels in the line");
+    assert_eq!(pixels_of(&changed, drawing, "#4CD964"), 0, "nothing is drawn in the green of B");
+    assert_eq!(pixels_of(&changed, panel, "#D0D7DE") + pixels_of(&changed, panel, "#FF5050") + pixels_of(&changed, panel, "#FFFFFF"), 0);
+    // The line and the circle together: every one of the five differs between them, in
+    // the dimmest text. Both are drawn red and whole, so colour and line type have their
+    // samples all the same; the lineweights differ, and that has none.
+    let mixed = dir.join("mixed.png");
+    assert_eq!(pixels_of(&mixed, panel, "#D0D7DE"), 10 * 48);
+    let varies = pixels_of(&mixed, "144x22+754+400", "#8E99A6");
+    assert!(varies > 150, "{varies}");
+    assert_eq!(pixels_of(&mixed, values, "#8E99A6"), 5 * varies);
+    assert_eq!(pixels_of(&mixed, values, "#FFFFFF") + pixels_of(&mixed, values, "#C3CCD6"), 0);
+    assert_eq!(pixels_of(&mixed, "72x22+898+422", "#FF5050"), 64 * 9);
+    assert_eq!(pixels_of(&mixed, "72x22+898+444", "#FF5050"), 64);
+    assert_eq!(pixels_of(&mixed, samples, "#FF5050"), 64 * 9 + 64);
+    assert!(pixels_of(&mixed, drawing, "#FF9838") > 1500);
+}
+
+#[test]
+fn a_locked_layer_refuses_every_change_and_still_takes_snaps() {
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/layers.cmd", "--script", "examples/layers-locked.cmd"]);
+    let output = text(&run.stdout);
+    assert_eq!(run.status.code(), Some(1), "{output}");
+    let locked = |number: usize, kind: &str| {
+        format!(
+            "Object {number} ({kind}) is on layer OUTLINE, which is locked: it can be seen and snapped to, but not selected or changed. \
+             To change it, type layer unlock OUTLINE first."
+        )
+    };
+    let reported: Vec<&str> = output.lines().filter(|l| l.starts_with("examples/layers")).collect();
+    assert_eq!(
+        reported,
+        [
+            format!("examples/layers-locked.cmd:14: {}", locked(5, "circle")),
+            format!("examples/layers-locked.cmd:26: {}", locked(4, "polyline")),
+            format!("examples/layers-locked.cmd:33: {}", locked(5, "circle")),
+            format!("examples/layers-locked.cmd:39: {}", locked(6, "circle")),
+            format!("examples/layers-locked.cmd:41: {}", locked(4, "polyline")),
+            format!("examples/layers-locked.cmd:43: {}", locked(8, "circle")),
+        ]
+    );
+    let lines: Vec<&str> = output.lines().collect();
+    // move, with nothing selected, was asking what to move, and goes on asking
+    let at = lines.iter().position(|l| *l == "Command: move 117.5,77.5").expect("move");
+    assert_eq!(lines[at + 1], locked(5, "circle"));
+    assert_eq!(lines[at + 3], "*Cancel*");
+    // the bore and a hole as list printed them before anything was asked, and again after
+    let listed: Vec<&str> = lines.iter().copied().filter(|l| l.starts_with("object ")).collect();
+    assert_eq!(listed.len(), 4, "{output}");
+    assert_eq!(listed[..2], listed[2..]);
+    assert_eq!(
+        listed[0],
+        "object 5 of 37, on layer OUTLINE, which is locked: circle   center 100,60   radius 25   diameter 50   circumference 157.079632679   area 1963.495408494"
+    );
+    // snaps onto the locked outline
+    let at = lines.iter().position(|l| *l == "Command: line end 0,0 mid 90,0").expect("line");
+    assert_eq!(lines[at + 1..at + 3], ["  end at 0,0", "  mid at 100,0"]);
+    assert!(lines.contains(&"Deleted 1 object; 37 left."));
+}
+
+#[test]
+fn a_layer_is_renamed_and_another_deleted_into_a_third_by_a_script() {
+    let dir = out_dir("layers-housekeeping");
+    let plain = dir.join("plain.png");
+    let run = in_xvfb(&["timeout", "60", MINICAD, "--script", "examples/layers.cmd", "--shot", plain.to_str().unwrap()]);
+    assert!(run.status.success(), "{}", text(&run.stdout));
+    let shot = dir.join("layers-housekeeping.png");
+    let run = in_xvfb(&[
+        "timeout", "60", MINICAD, "--script", "examples/layers.cmd", "--script", "examples/layers-housekeeping.cmd", "--shot",
+        shot.to_str().unwrap(),
+    ]);
+    let history = text(&run.stdout);
+    // the refusals are on purpose
+    assert_eq!(run.status.code(), Some(1), "{history}");
+    let refused: Vec<(u32, &str)> = history
+        .lines()
+        .filter_map(|l| l.strip_prefix("examples/layers-housekeeping.cmd:"))
+        .filter_map(|l| l.split_once(": "))
+        .map(|(number, what)| (number.parse().unwrap(), what))
+        .collect();
+    let starts = [
+        (14, "Layer HATCH has 6 objects on it, and a layer is not deleted from under its objects. Say which layer they go on, as in layer delete HATCH 0, or delete them first."),
+        (21, "Layer 0 is the one every drawing starts with, and cannot be deleted."),
+        (22, "Layer 0 is the one every drawing starts with, and keeps its name."),
+        (25, "DIMS is the current layer, the one new shapes land on, so it cannot be deleted."),
+        (26, "DIMS is the current layer, the one new shapes land on, so it cannot be deleted."),
+        (28, "\"HATCH\" is not the name of a layer. The layers are: 0, CONSTRUCTION, OUTLINE, CENTRE, HIDDEN, DIMS."),
+        (30, "\"HATCH\" is not the name of a layer for the objects to go on. The layers are: 0, CONSTRUCTION, OUTLINE, CENTRE, HIDDEN, DIMS."),
+        (33, "CENTRE is the layer being deleted, so its objects cannot stay on it. Name another layer."),
+        (36, "Layer OUTLINE is locked, so nothing can be put on it. Unlock it first: layer unlock OUTLINE."),
+        (38, "Layer OUTLINE is locked, so its 6 objects cannot be put on another layer, and it cannot be deleted while it has them. Unlock it first: layer unlock OUTLINE."),
+        (40, "There is a layer HIDDEN already."),
+        (42, "A layer name is made of letters, digits, - _ and . only; \"centre+axes\" has \"+\" in it."),
+        (47, "\"2\" is a width in pixels, which lines no longer have."),
+        (48, "\"now\" is one word too many: the command ends before it, and it is not the name of another. The line is refused as a whole: nothing was changed."),
+    ];
+    assert_eq!(refused.len(), starts.len(), "{history}");
+    for ((number, what), (line, start)) in refused.iter().zip(starts) {
+        assert_eq!(*number, line, "{what}");
+        assert!(what.starts_with(start), "{what}");
+    }
+    assert!(refused[12].1.ends_with("The line is refused as a whole: no layer OLD was made."), "{}", refused[12].1);
+    let lines: Vec<&str> = history.lines().collect();
+    for line in [
+        "Layer CONSTR is now called CONSTRUCTION; its 3 objects stay on it.",
+        "Layer HATCH deleted: its 6 objects are on HIDDEN now, and drawn as HIDDEN is: yellow, 0.25 mm, hidden. HATCH was frozen, so they were not shown; now they are. 6 layers left.",
+        "Object 10 (line) is on layer CENTRE.",
+        "Current layer: CENTRE. New shapes land on it.",
+        "Object 20 (circle) is on layer HIDDEN.",
+        "Current layer: HIDDEN. New shapes land on it.",
+    ] {
+        assert!(lines.contains(&line), "{line} is not in:\n{history}");
+    }
+    let at = lines.iter().rposition(|l| *l == "Command: layer list").expect("layer list");
+    assert_eq!(
+        lines[at + 1..at + 8],
+        [
+            "6 layers; new shapes land on HIDDEN.",
+            "  0: white, 0.25 mm, continuous, on, 0 objects",
+            "  CONSTRUCTION: blue, 0.18 mm, continuous, off, 3 objects",
+            "  OUTLINE: white, 0.50 mm, continuous, on, locked, 6 objects",
+            "  CENTRE: red, 0.25 mm, center, on, 10 objects",
+            "  HIDDEN: yellow, 0.25 mm, hidden, on, 8 objects, current",
+            "  DIMS: green, 0.18 mm, continuous, on, 10 objects",
+        ]
+    );
+
+    // The picture. Between the two sides of the groove, clear of its round end, there was
+    // only the red centre line while the hatching was frozen; now its six lines are there
+    // too, in the yellow of HIDDEN and none of them in the gray HATCH had.
+    let inside = "170x46+90+257";
+    let [gray, yellow, red, _] = tints(&plain, inside);
+    assert!(gray + yellow == 0 && red > 100, "{gray} gray, {yellow} yellow, {red} red");
+    let [gray, yellow, red, _] = tints(&shot, inside);
+    assert!(gray == 0 && yellow > 250 && red > 100, "{gray} gray, {yellow} yellow, {red} red");
+    // nothing else in the drawing moved: the outline and the dimensions are the same pixels
+    for colour in ["#F0F0F0", "#4CD964"] {
+        assert_eq!(pixels_of(&shot, "931x612+0+0", colour), pixels_of(&plain, "931x612+0+0", colour), "{colour}");
+    }
+    // The panel: six rows where there were seven, five lamps lit where there were six
+    // (CONSTRUCTION is off, as CONSTR was), the padlock of OUTLINE and no snowflake lit,
+    // and the row of HIDDEN, the fifth, marked as the current one where it was the seventh.
+    let panel = "349x474+931+0";
+    assert_eq!((pixels_of(&plain, panel, "#FFD84A"), pixels_of(&shot, panel, "#FFD84A")), (6 * 117, 5 * 117));
+    assert!(pixels_of(&plain, panel, "#7FD4FF") > 30);
+    assert_eq!(pixels_of(&shot, panel, "#7FD4FF"), 0);
+    assert!(pixels_of(&shot, "24x22+1250+70", "#FFA040") > 100);
+    let mark = |picture: &std::path::Path, row: u32| pixels_of(picture, &format!("12x22+938+{}", 26 + 22 * row), "#F2C14E");
+    assert_eq!((mark(&plain, 6), mark(&plain, 4)), (48, 0));
+    assert_eq!((mark(&shot, 4), mark(&shot, 5), mark(&shot, 6)), (48, 0, 0));
+    // under the rows the three buttons, each in its box and none of them lit
+    let buttons = "349x22+931+451";
+    assert_eq!(pixels_of(&shot, buttons, "#39414A"), pixels_of(&plain, buttons, "#39414A"));
+    assert!(pixels_of(&shot, buttons, "#C3CCD6") > 900, "the labels");
+    assert_eq!(pixels_of(&shot, buttons, "#F2C14E") + pixels_of(&shot, buttons, "#FFFFFF"), 0);
+}
+
+#[test]
+fn the_mouse_renames_and_deletes_layers_and_takes_the_current_one_from_an_object() {
+    let dir = out_dir("drive-layer-buttons");
+    let run = in_xvfb(&["sh", "tests/drive_layer_buttons.sh", MINICAD, dir.to_str().unwrap()]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    let expected = [
+        "Command: layer new A red 0.5",
+        "Layer A made: red, 0.50 mm, continuous.",
+        "Command: layer new B green 0.25",
+        "Layer B made: green, 0.25 mm, continuous.",
+        "Command: layer new C blue 0.25",
+        "Layer C made: blue, 0.25 mm, continuous.",
+        "Command: zoom w 0,0 162.75,128",
+        "Command: layer set A",
+        "Current layer: A. New shapes land on it.",
+        "Command: circle 50.125,77.875 10",
+        "Command: layer set B",
+        "Current layer: B. New shapes land on it.",
+        "Command: line 100.125,27.875 140.125,27.875",
+        "line - next point (or undo):",
+        "Command: layer set 0",
+        "Current layer: 0. New shapes land on it.",
+        // the Rename button, the lamp of A, and the name typed
+        "Command: layer rename",
+        "layer rename - name of the layer (or click it in the panel): A",
+        "layer rename - its new name: AXES",
+        "Layer A is now called AXES; its 1 object stays on it.",
+        // the Delete button and the row of C
+        "Command: layer delete",
+        "layer delete - name of the layer (or click it in the panel): C",
+        "Layer C deleted; 3 layers left.",
+        // the Delete button, the row of B and the row of AXES
+        "Command: layer delete",
+        "layer delete - name of the layer (or click it in the panel): B",
+        "Layer B has 1 object on it, and it has to go on another layer before it is deleted.",
+        "layer delete - name of the layer its objects go on (or click it in the panel; Enter leaves the layer as it is): AXES",
+        "Layer B deleted: its 1 object is on AXES now, and drawn as AXES is: red, 0.50 mm, continuous. 2 layers left.",
+        // the Delete button and the row of layer 0
+        "Command: layer delete",
+        "layer delete - name of the layer (or click it in the panel): 0",
+        "Layer 0 is the one every drawing starts with, and cannot be deleted.",
+        // the Set by object button and a click on the line
+        "Command: layer set",
+        "layer set - name of the layer new shapes are to land on (or click it in the panel, or an object on it): 120.125,27.625",
+        "Object 2 (line) is on layer AXES.",
+        "Current layer: AXES. New shapes land on it.",
+        "Command: layer list",
+        "2 layers; new shapes land on AXES.",
+        "  0: white, 0.25 mm, continuous, on, 0 objects",
+        "  AXES: red, 0.50 mm, continuous, on, 2 objects, current",
+        "Command: quit",
+    ];
+    assert_eq!(history.lines().collect::<Vec<_>>(), expected);
+
+    // What the screen showed. The drawing area is the left 651 by 512 pixels, the layer
+    // panel the top 374 rows to the right of it, and the three buttons are in its last 23.
+    let (drawing, panel) = ("651x512+0+0", "349x374+651+0");
+    let (rename, delete, by_object) = ("80x22+658+351", "80x22+742+351", "164x22+826+351");
+    let line = "200x6+380+397";
+    // Before: the line green, four lamps lit, each button in its box with a grey label.
+    let before = dir.join("before.png");
+    assert_eq!((pixels_of(&before, line, "#4CD964"), pixels_of(&before, line, "#FF5050")), (161, 0));
+    assert_eq!(pixels_of(&before, panel, "#FFD84A"), 4 * 117);
+    for button in [rename, delete, by_object] {
+        assert!(pixels_of(&before, button, "#39414A") > 190 && pixels_of(&before, button, "#C3CCD6") > 300, "{button}");
+        assert_eq!(pixels_of(&before, button, "#F2C14E") + pixels_of(&before, button, "#FFFFFF"), 0, "{button}");
+    }
+    // Asked where the line goes: C is gone, so three lamps; Delete is lit, its box in the
+    // yellow of the prompt and its label white, and the other two are as they were; the
+    // line has not moved yet.
+    let asking = dir.join("asking.png");
+    assert_eq!(pixels_of(&asking, panel, "#FFD84A"), 3 * 117);
+    assert_eq!((pixels_of(&asking, delete, "#F2C14E"), pixels_of(&asking, delete, "#39414A")), (pixels_of(&before, delete, "#39414A"), 0));
+    assert_eq!((pixels_of(&asking, delete, "#FFFFFF"), pixels_of(&asking, delete, "#C3CCD6")), (pixels_of(&before, delete, "#C3CCD6"), 0));
+    for button in [rename, by_object] {
+        assert_eq!(pixels_of(&asking, button, "#F2C14E") + pixels_of(&asking, button, "#FFFFFF"), 0, "{button}");
+    }
+    assert_eq!(pixels_of(&asking, line, "#4CD964"), 161);
+    // After: two lamps, no button lit, nothing green, and the line red and two pixels
+    // wide, one full row of it between two half covered ones.
+    let after = dir.join("after.png");
+    assert_eq!(pixels_of(&after, panel, "#FFD84A"), 2 * 117);
+    for button in [rename, delete, by_object] {
+        assert_eq!(pixels_of(&after, button, "#F2C14E") + pixels_of(&after, button, "#FFFFFF"), 0, "{button}");
+    }
+    assert_eq!(pixels_of(&after, drawing, "#4CD964"), 0);
+    assert_eq!(pixels_of(&after, line, "#FF5050"), 161);
+    assert!(pixels_of(&after, drawing, "#FF5050") > pixels_of(&before, drawing, "#FF5050") + 150);
+    // the row of AXES, the second, is the current one
+    assert_eq!(pixels_of(&after, "12x22+658+48", "#F2C14E"), 48);
+}
+
+#[test]
+fn the_centre_lines_are_made_like_the_red_line_of_the_hatching_by_a_script() {
+    let dir = out_dir("match");
+    let before = dir.join("properties.png");
+    // the plate as examples/properties.cmd leaves it, with nothing selected
+    let nothing = dir.join("none.cmd");
+    std::fs::write(&nothing, "select none\n!enter\n").unwrap();
+    let plate = ["--script", "examples/layers.cmd", "--script", "examples/properties.cmd"];
+    let mut args = vec!["timeout", "60", MINICAD];
+    args.extend(plate);
+    args.extend(["--script", nothing.to_str().unwrap(), "--shot", before.to_str().unwrap()]);
+    let run = in_xvfb(&args);
+    assert!(run.status.success(), "{}", text(&run.stdout));
+    let shot = dir.join("match.png");
+    let mut args = vec!["timeout", "60", MINICAD];
+    args.extend(plate);
+    args.extend(["--script", "examples/match.cmd", "--shot", shot.to_str().unwrap()]);
+    let run = in_xvfb(&args);
+    let history = text(&run.stdout);
+    // the refusal is on purpose
+    assert_eq!(run.status.code(), Some(1), "{history}");
+    let refused: Vec<&str> = history.lines().filter(|l| l.starts_with("examples/")).collect();
+    assert_eq!(
+        refused,
+        ["examples/match.cmd:28: Object 4 (polyline) is on layer OUTLINE, which is locked: it can be seen and snapped to, but not selected or changed. \
+          To change it, type layer unlock OUTLINE first."]
+    );
+    let lines: Vec<&str> = history.lines().collect();
+    for line in [
+        "Object 23 (line) is the one to copy from: layer HIDDEN, color red, line type bylayer (hidden), lineweight bylayer (0.25 mm), line type scale 1.",
+        "Object 10 (line) is made like object 23: layer HIDDEN, color red, line type bylayer, lineweight bylayer, line type scale 1.",
+        "Object 11 (line) is made like object 23: layer HIDDEN, color red, line type bylayer, lineweight bylayer, line type scale 1.",
+        "Copying only: color, line type. The rest of each object stays as it is.",
+        "Object 30 (line) is made like object 23: color red, line type bylayer (continuous on DIMS).",
+        "Object 20 (circle) is made like object 5: layer OUTLINE, color bylayer, line type bylayer, lineweight bylayer, line type scale 1. It is on a locked layer now, and cannot be selected or changed until layer unlock OUTLINE.",
+        "Object 20 (circle) is as it was.",
+    ] {
+        assert!(lines.contains(&line), "{line} is not in:\n{history}");
+    }
+    // what the two centre lines have, as properties says it, and the layers
+    let at = lines.iter().rposition(|l| *l == "Command: properties").expect("properties");
+    assert_eq!(
+        lines[at + 1..at + 7],
+        [
+            "Properties of the 2 objects selected:",
+            "  layer: HIDDEN",
+            "  color: red",
+            "  type: bylayer (hidden)",
+            "  lineweight: bylayer (0.25 mm)",
+            "  scale: 1",
+        ]
+    );
+    let at = lines.iter().rposition(|l| *l == "Command: layer list").expect("layer list");
+    assert_eq!(
+        lines[at + 1..at + 9],
+        [
+            "7 layers; new shapes land on DIMS.",
+            "  0: white, 0.25 mm, continuous, on, 0 objects",
+            "  CONSTR: blue, 0.18 mm, continuous, off, 3 objects",
+            "  OUTLINE: white, 0.50 mm, continuous, on, locked, 6 objects",
+            "  CENTRE: red, 0.25 mm, center, on, 8 objects",
+            "  HIDDEN: yellow, 0.25 mm, hidden, on, 7 objects",
+            "  HATCH: gray, 0.25 mm, continuous, on, 3 objects",
+            "  DIMS: green, 0.18 mm, continuous, on, 10 objects, current",
+        ]
+    );
+
+    // The picture. The dimension line along the bottom, between its arrowheads, was green
+    // and is red from end to end: one row of 600 pixels.
+    let dimension = "600x5+140+561";
+    assert_eq!((tints(&before, dimension)[2], pixels_of(&before, dimension, "#4CD964")), (0, 600));
+    assert_eq!((tints(&shot, dimension)[2], pixels_of(&shot, dimension, "#4CD964")), (600, 0));
+    // The two centre lines were red and are red, in other dashes: a long dash, a gap, a
+    // short dash and a gap draw three quarters of a line, a dash and a gap two thirds.
+    for (line, long) in [("9x498+434+31", 498.0), ("740x9+50+275", 740.0)] {
+        let (was, is) = (tints(&before, line)[2] as f64, tints(&shot, line)[2] as f64);
+        assert!(was > is + 30.0, "{line}: {was} red pixels before and {is} after");
+        assert!((0.62..=0.72).contains(&(is / long)), "{line}: {is} of {long}");
+    }
+    // nothing white and nothing yellow moved: the outline and the counterbore are as they
+    // were, but for the few pixels where a red dash now crosses them and a gap did before
+    let drawing = "931x612+0+0";
+    let near = |is: u32, was: u32| is.abs_diff(was) <= 20;
+    assert!(near(pixels_of(&shot, drawing, "#F0F0F0"), pixels_of(&before, drawing, "#F0F0F0")));
+    assert!(near(tints(&shot, drawing)[1], tints(&before, drawing)[1]));
+    // the layer panel is the same to the pixel: no layer was made, renamed or switched
+    for colour in ["#FFD84A", "#FFA040", "#F2C14E", "#C3CCD6", "#FFFFFF"] {
+        assert_eq!(pixels_of(&shot, "349x474+931+0", colour), pixels_of(&before, "349x474+931+0", colour), "{colour}");
+    }
+}
+
+#[test]
+fn the_mouse_makes_objects_like_another_one_in_the_window() {
+    let dir = out_dir("drive-match");
+    let run = in_xvfb(&["sh", "tests/drive_match.sh", MINICAD, dir.to_str().unwrap()]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    let lines: Vec<&str> = history.lines().collect();
+    let at = lines.iter().position(|l| *l == "Command: match").expect("match");
+    let next = "match - click an object to make like it (or type a point on it; only and what to copy, all, undo; Enter ends):";
+    assert_eq!(
+        lines[at + 1..],
+        [
+            // a click near the circle
+            "match - click the object to copy from (or type a point on it; only and what to copy): 60.875,77.375",
+            "Object 1 (circle) is the one to copy from: layer A, color orange, line type bylayer (continuous), lineweight bylayer (0.50 mm), line type scale 1.",
+            // a click on the green line
+            "match - click an object to make like it (or type a point on it; only and what to copy, all; Enter ends): 120.125,27.625",
+            "Object 2 (line) is made like object 1: layer A, color orange, line type bylayer, lineweight bylayer, line type scale 1.",
+            // only color typed, and a click on the white line
+            &format!("{next} only color"),
+            "Copying only: color. The rest of each object stays as it is.",
+            &format!("{next} 120.125,40.125"),
+            "Object 4 (line) is made like object 1: color orange.",
+            // a click on the blue line, which is locked, and the right button
+            &format!("{next} 120.125,52.625"),
+            "Object 3 (line) is on layer C, which is locked: it can be seen and snapped to, but not selected or changed. To change it, type layer unlock C first.",
+            next,
+            "Command: layer list",
+            "4 layers; new shapes land on 0.",
+            "  0: white, 0.25 mm, continuous, on, 1 object, current",
+            "  A: red, 0.50 mm, continuous, on, 2 objects",
+            "  B: green, 0.25 mm, continuous, on, 0 objects",
+            "  C: blue, 0.25 mm, continuous, on, locked, 1 object",
+            "Command: quit",
+        ]
+    );
+
+    // What the screen showed, in the drawing area: the left 651 by 512 pixels. The three
+    // lines are along rows 400, 350 and 300, from column 400 to 560.
+    let drawing = "651x512+0+0";
+    let (low, mid, high, circle) = ("200x6+380+397", "200x6+380+347", "200x6+380+297", "100x100+150+150");
+    let (orange, green, white, blue, marked) = ("#F07820", "#4CD964", "#F0F0F0", "#5A8CFF", "#39D0FF");
+    // Before: the circle orange, the lines green, white and blue, nothing marked.
+    let before = dir.join("before.png");
+    assert_eq!([pixels_of(&before, low, green), pixels_of(&before, mid, white), pixels_of(&before, high, blue)], [161; 3]);
+    assert!(pixels_of(&before, circle, orange) > 200);
+    assert_eq!(pixels_of(&before, drawing, marked), 0);
+    // The circle is the one to copy from and the mouse is over the green line: both are
+    // marked, and nothing else is.
+    let hover = dir.join("hover.png");
+    assert!(pixels_of(&hover, circle, marked) > 400, "the circle is marked");
+    assert!(pixels_of(&hover, low, marked) >= 160, "the line under the mouse is marked");
+    assert_eq!(pixels_of(&hover, drawing, marked), pixels_of(&hover, circle, marked) + pixels_of(&hover, low, marked));
+    assert_eq!([pixels_of(&hover, mid, white), pixels_of(&hover, high, blue)], [161; 2]);
+    // After: the green line is orange and two wide (one full row between two half covered
+    // ones), the white line is orange and one wide, the blue line is blue, and no mark is left.
+    let after = dir.join("after.png");
+    assert_eq!([pixels_of(&after, low, orange), pixels_of(&after, mid, orange), pixels_of(&after, high, blue)], [161; 3]);
+    assert_eq!(pixels_of(&after, drawing, green) + pixels_of(&after, drawing, white) + pixels_of(&after, drawing, marked), 0);
+    let half = |part: &str| tints(&after, part)[3];
+    assert!(half(low) > half(mid) + 300, "{} and {} orange pixels", half(low), half(mid));
+    assert_eq!(pixels_of(&after, circle, orange), pixels_of(&before, circle, orange));
+}
+
+#[test]
+fn the_mouse_works_the_layer_panel_in_the_window() {
+    let dir = out_dir("drive-layers");
+    let run = in_xvfb(&["sh", "tests/drive_layers.sh", MINICAD, dir.to_str().unwrap()]);
+    let history = text(&run.stdout);
+    assert!(run.status.success(), "{history}");
+    let expected = [
+        "Command: layer new A red 0.5",
+        "Layer A made: red, 0.50 mm, continuous.",
+        "Command: layer new B green 0.25",
+        "Layer B made: green, 0.25 mm, continuous.",
+        "Command: zoom w 0,0 162.75,128",
+        // a click on the name of A in the panel, then a circle
+        "Command: layer set A",
+        "Current layer: A. New shapes land on it.",
+        "Command: circle 50.125,77.875 10",
+        // a click on the name of B, then a line
+        "Command: layer set B",
+        "Current layer: B. New shapes land on it.",
+        "Command: line 100.125,27.875 140.125,27.875",
+        "line - next point (or undo):",
+        // the lamp of B, which is the current layer; the name of 0; the lamp of A
+        "Command: layer off B",
+        "B is the current layer, the one new shapes land on, so it cannot be turned off. Make another layer the current one first: layer set and its name.",
+        "Command: layer set 0",
+        "Current layer: 0. New shapes land on it.",
+        "Command: layer off A",
+        "Layer A is off: its 1 object is hidden.",
+        // the lamp of A again, and its padlock
+        "Command: layer on A",
+        "Layer A is on: its 1 object is shown.",
+        "Command: layer lock A",
+        "Layer A is locked: its 1 object can be seen and snapped to, but not selected or changed.",
+        // a click on the circle, a click on the line, the Delete key
+        "Object 1 (circle) is on layer A, which is locked: it can be seen and snapped to, but not selected or changed. To change it, type layer unlock A first.",
+        "Object 2 (line) selected; 1 in the selection.",
+        "Deleted 1 object; 1 left.",
+        // the snowflake of A
+        "Command: layer freeze A",
+        "Layer A is frozen: its 1 object is out of the drawing until it is thawed.",
+        "Command: layer list",
+        "3 layers; new shapes land on 0.",
+        "  0: white, 0.25 mm, continuous, on, 0 objects, current",
+        "  A: red, 0.50 mm, continuous, on, frozen, locked, 1 object",
+        "  B: green, 0.25 mm, continuous, on, 0 objects",
+        "Command: quit",
+    ];
+    assert_eq!(history.lines().collect::<Vec<_>>(), expected);
+
+    // What the screen showed. The drawing area is the left 651 by 512 pixels.
+    let drawing = "651x512+0+0";
+    let panel = "349x512+651+0";
+    // Both layers: the circle, 80 pixels across and two wide, in red, and the line, from column
+    // 400 to column 560, in green; three lamps lit.
+    let both = dir.join("both.png");
+    let red = pixels_of(&both, drawing, "#FF5050");
+    assert!((200..=520).contains(&red), "{red} red pixels on the screen");
+    assert_eq!(pixels_of(&both, "200x5+380+398", "#4CD964"), 161);
+    assert_eq!(pixels_of(&both, panel, "#FFD84A"), 3 * 117);
+    // A turned off: no red in the drawing, the line still there, and the lamp of A out
+    let off = dir.join("off.png");
+    assert_eq!(pixels_of(&off, drawing, "#FF5050"), 0);
+    assert_eq!(pixels_of(&off, "200x5+380+398", "#4CD964"), 161);
+    assert_eq!(pixels_of(&off, panel, "#FFD84A"), 2 * 117);
+    assert_eq!(pixels_of(&off, "24x22+922+48", "#FFD84A"), 0);
+    // A locked and frozen, and the line deleted: nothing in the drawing, the padlock and the
+    // snowflake of A lit
+    let frozen = dir.join("frozen.png");
+    assert_eq!(pixels_of(&frozen, drawing, "#FF5050") + pixels_of(&frozen, drawing, "#4CD964"), 0);
+    assert!(pixels_of(&frozen, "24x22+946+48", "#7FD4FF") > 30);
+    assert!(pixels_of(&frozen, "24x22+970+48", "#FFA040") > 100);
+    assert_eq!(pixels_of(&frozen, panel, "#FFD84A"), 3 * 117, "the lamp of A is lit again");
+}
+

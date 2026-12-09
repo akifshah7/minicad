@@ -138,9 +138,58 @@ The sections after the first are the plan, in the order intended.
 
 ## 5. Layers
 
-- [ ] Layers with name and colour; current layer
-- [ ] Layer on/off and lock
-- [ ] Line types (dashed, centre line) and line widths
+- [x] Layers with a name, a colour (nine by name, or `#rrggbb`), a lineweight in millimetres and a line type; layer `0` is always there, and a drawing with no other looks and lists as it did before there were layers
+- [x] `layer`: `new`, `color`, `lineweight`, `type`, `rename`, `delete` of an empty layer, and alone or with `list` every layer with its colour, lineweight, line type, state and number of objects
+- [x] `layer rename`: the objects stay on the layer; refused for layer `0`, for a name another layer has and for a name that is none
+- [x] `layer delete NAME OTHER`: what is on NAME goes on OTHER, drawn as OTHER draws it but for what it has of its own, and NAME is deleted; refused for layer `0`, for the current layer, for a layer with objects and no layer named for them, for the layer itself or a locked one as the layer they go on, and for a locked layer that has objects
+- [x] `layer set` with a point on an object, or alone and then a click on one: the layer of that object becomes the current one; the object can be on a locked layer and is not selected
+- [x] A line of `layer`, `properties` or `ltscale` that is refused anywhere along it, or has a word left over that is not another command, changes nothing: layers, the current layer, every object's layer and properties, the line type scale and the selection are put back, and no layer the line had made is left
+- [x] A current layer that new shapes land on (`layer set`); it cannot be turned off or frozen
+- [x] What an edit makes is on the layer of what it was made from: copies, arrays, offsets, the piece beyond a trim or a break, the sides of an exploded polyline, a joined object; the arc of a fillet on the layer its two objects share, else on the current one
+- [x] `layer put`: what is selected goes on a layer, unless the layer is locked
+- [x] On and off, frozen and thawed, locked and unlocked, for one layer or with `*` for all: off hides and nothing points at it, but `select all` and `zoom extents` still count it; frozen is out of the drawing for both
+- [x] A locked layer is drawn and takes every snap, typed or clicked, and `list` reads it
+- [x] Nothing on a locked layer is selected (click, box, typed point, `all`, `last`) or changed (`move`, `copy`, `delete`, `trim`, `extend`, `offset`, `fillet`, `chamfer`, `break`, `join`, `explode`, `array`): refused in one sentence that names the object, the layer and the way to unlock it, with the drawing as it was
+- [x] A locked object does not stand in the way of a click on an unlocked one beside it, and the mouse over it marks nothing; locking or freezing a layer lets go of what was selected on it
+- [x] Layer panel beside the drawing area: the current layer marked, a line in each layer's colour, lineweight and line type, its name, a lamp (on), a snowflake (frozen) and a padlock (locked); shown when there is a layer besides `0`, or by `layer panel on`, `off`, `auto`
+- [x] A click on a name in the panel makes that layer current, a click on a mark switches it, the wheel scrolls the rows when there are more layers than fit
+- [x] Buttons at the foot of the panel: Rename and Delete, each followed by a click on the row of the layer (and for a layer with objects a click on the row of the layer they go on), and Set by object, followed by a click on an object; the button is lit while it asks, and a second click on it takes the question back
+- [x] While `layer` asks for the name of a layer, a click anywhere in a row of the panel answers with that layer
+- [x] The current layer in the status bar and each object's layer in `list`, once there is a layer besides `0`
+- [x] Line types, one for each layer (`layer type`, or a fourth word after `layer new`): `continuous`, `hidden` (dashes) and `center` (a long dash and a short one in turn), on lines, arcs, circles and polylines; a name that is none of them is refused and the layer keeps its type
+- [x] The pattern is measured in drawing units (hidden: dashes of 6 and gaps of 3; center: long dashes of 15, short ones and gaps of 3), so an object has the same dashes at any zoom, as many and in the same places
+- [x] `ltscale` (`lts`): the line type scale of the drawing, by which every pattern is multiplied; 1 in a new drawing, shown in the status bar when it is not; nothing, less than nothing and words refused
+- [x] `properties scale`: a line type scale for the selected objects on top of the drawing's, in the properties panel too (arrowheads double and halve it); 1 gives it up; nothing and less than nothing refused
+- [x] Seen from so far off that a dash or a gap would be under 2 pixels (half the width of a line more than 4 wide), an object is drawn unbroken; `list` says how the dashes of an object lie and below which zoom that is
+- [x] The pattern is fitted to each object: a whole dash at both ends of a line or an arc, whole rounds on a circle or a closed polyline, and one pattern along a whole polyline that runs on through its corners and round its arc sides
+- [x] A short object gets a smaller pattern (at a scale of 1 a hidden line down to 5 units, a centre line down to 7) before it is drawn whole; selected and marked objects keep their dashes; the layer panel shows each layer's line type
+- [x] Lineweights in millimetres, for a layer (`layer lineweight`, or the third word after `layer new`) and for an object (`properties lineweight`, and the Weight row of the properties panel): one of 0.13 0.15 0.18 0.20 0.25 0.30 0.35 0.40 0.50 0.53 0.60 0.70 0.80 0.90 1.00 1.06 1.20 1.40 1.58 2.00 2.11, typed with or without `mm`; a layer starts at 0.25
+- [x] A line is drawn 4 pixels wide for each millimetre of its lineweight, at any zoom, and never under one pixel; `lwdisplay off` (`lwt`) draws every line one pixel wide and `on` shows the weights again, with the status bar saying when they are not shown
+- [x] Refused, with the layer or the object left as it was: a number that is not on the list, and a whole number from 1 to 8 with no decimal point and no `mm`, which is what a width in pixels used to be (1 and 2 mm are typed `1.0` or `1mm`, `2.0` or `2mm`)
+- [x] `properties` (`pr`) on what is selected: `layer` puts it on another layer; `color`, `type` and `lineweight` give it one of its own in place of its layer's, and `bylayer` gives that back; alone it says what the selection has of each, `varies` where the objects differ with how many have which
+- [x] Properties panel under the layer panel: layer, colour, line type, lineweight and line type scale of the selection, `bylayer`, the value or `varies`, a sample of how it is drawn, and arrowheads that step through the choices; a click on a value asks for it at the command line
+- [x] Refused, with nothing changed: a locked layer as the layer to put things on (by `properties layer` and by `layer put`), an object on a locked layer, a colour, a line type or a lineweight that is none, a colour too dark to show
+- [x] What an object has of its own goes with it to another layer, shows in `list`, and is given to what is made from it (copy, array, offset, the piece beyond a trim or a break, the sides of an exploded polyline; a fillet takes what its two objects share)
+- [x] `match` (`ma`, `matchprop`): the first object pointed at is copied from, and each one after it takes its layer, colour, line type, lineweight and line type scale, by a click or a typed point, until Enter; `undo` puts the last one back
+- [x] `only` and one or more of `layer`, `color`, `type`, `lineweight`, `scale` copies those alone and leaves the rest of each object as it is; `all` copies everything again
+- [x] What is copied is what the object has (`bylayer` stays `bylayer`), and the report says what that comes to on another layer
+- [x] An object on a locked layer can be copied from; one on a locked layer cannot be changed and is refused, with the command still asking; copied from a locked layer, an object lands on it and is locked, and is told so
+- [x] A point that is no point, typed in the middle of `line` or any command that draws or edits, is said to be none and asked for again, and what was drawn before it stays
+- [ ] The properties panel while the layer panel is not shown (a drawing with only layer `0`): there the typed command is the only way, or `layer panel on`
+- [ ] A selected object shown in its own colour, so that a change of colour is seen in the drawing before it is let go of
+- [ ] Objects selected by what they have (all that are red, all on a layer)
+- [ ] `match` with a window or a crossing box for the objects to change, or acting on what is selected; a button for it; what is copied remembered from one `match` to the next
+- [ ] `match` from an object on a locked layer, with the layer among what is copied: the object changed lands on the locked layer and is locked from then on, where `properties layer` and `layer put` refuse a locked layer. To be settled: leave it so, refuse it, or copy the rest and leave the layer out
+- [ ] More line types (dotted, phantom), a line type scale for a layer, and a pattern in millimetres for printing
+- [ ] A setting for how heavy lineweights look on the screen; a button for `lwdisplay`; lineweights that follow the zoom or a paper size
+- [ ] A corner of a dashed polyline always in a dash (the pattern would have to be fitted to each side, which is what running it on round the corners rules out)
+- [ ] A locked object as a boundary for `trim` and `extend` (the boundaries are the selection, which never holds a locked object)
+- [ ] The current layer changed in the middle of a command, without ending it; undo for a change to a layer
+- [ ] Widths in millimetres, for printing
+- [ ] Layers made, recoloured and reordered in the panel, and a new name typed in the row itself; a panel that can be made narrower; several layers named in one `layer` line
+- [ ] The objects of a deleted layer shared out over several layers, or deleted with it; several layers deleted in one line; layers with nothing on them cleared out in one go
+- [ ] Locked layers drawn fainter, so that what cannot be picked shows in the drawing and not only in the panel
+- [ ] The layer panel on the screen from the start, with only layer `0` (it would shift the drawing area of every picture and click script made so far)
 
 ## 6. Dimensions and text
 

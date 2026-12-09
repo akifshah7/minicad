@@ -496,7 +496,7 @@ mod tests {
     /// All of these, joined.
     fn joined(entities: &[Entity]) -> Result<Joined, Why> {
         let places: Vec<usize> = (0..entities.len()).collect();
-        join(&Drawing { entities: entities.to_vec() }, &places)
+        join(&Drawing::of(entities.to_vec()), &places)
     }
 
     fn shape(entities: &[Entity]) -> Entity {
@@ -505,7 +505,7 @@ mod tests {
 
     /// What is said when these are not joined.
     fn said(entities: &[Entity]) -> String {
-        explain(&joined(entities).unwrap_err(), &Drawing { entities: entities.to_vec() })
+        explain(&joined(entities).unwrap_err(), &Drawing::of(entities.to_vec()))
     }
 
     /// The bulge of a quarter circle.

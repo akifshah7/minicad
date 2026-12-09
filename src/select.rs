@@ -81,24 +81,37 @@ pub fn touches(entity: &Entity, area: Bounds) -> bool {
 
 /// The objects a selection box with opposite corners `a` and `b` takes, by
 /// their places in the drawing: a window takes those wholly inside it, a
-/// crossing box those any part of which is in it.
+/// crossing box those any part of which is in it. Only what is seen and
+/// not on a locked layer is taken.
 pub fn in_box(drawing: &Drawing, a: Point, b: Point, crossing: bool) -> Vec<usize> {
     let area = Bounds::of(a, b);
     let takes = |e: &Entity| if crossing { touches(e, area) } else { inside(e, area) };
-    drawing.entities.iter().enumerate().filter(|(_, e)| takes(e)).map(|(i, _)| i).collect()
+    drawing.entities.iter().enumerate().filter(|(i, e)| drawing.open(*i) && takes(e)).map(|(i, _)| i).collect()
 }
 
-/// The object nearest to `p`, however far, and how far that is. Of two
-/// equally near, the one drawn later, as for a click.
+/// The objects the same box would take but for the lock on their layers.
+pub fn locked_in_box(drawing: &Drawing, a: Point, b: Point, crossing: bool) -> Vec<usize> {
+    let area = Bounds::of(a, b);
+    let takes = |e: &Entity| if crossing { touches(e, area) } else { inside(e, area) };
+    let locked = |i: usize| drawing.seen(i) && !drawing.open(i);
+    drawing.entities.iter().enumerate().filter(|(i, e)| locked(*i) && takes(e)).map(|(i, _)| i).collect()
+}
+
+/// The object nearest to `p` among those that are seen, however far, and
+/// how far that is. Of two equally near, one that is not locked before one
+/// that is, and then the one drawn later, as for a click.
 pub fn nearest(drawing: &Drawing, p: Point) -> Option<(usize, f64)> {
-    let mut best: Option<(usize, f64)> = None;
+    let mut best: Option<(usize, f64, bool)> = None;
     for (i, entity) in drawing.entities.iter().enumerate() {
-        let d = entity.distance_to(p);
-        if d.is_finite() && best.is_none_or(|(_, least)| d <= least) {
-            best = Some((i, d));
+        if !drawing.seen(i) {
+            continue;
+        }
+        let (d, open) = (entity.distance_to(p), drawing.open(i));
+        if d.is_finite() && best.is_none_or(|(_, least, was_open)| d < least || (d == least && (open || !was_open))) {
+            best = Some((i, d, open));
         }
     }
-    best
+    best.map(|(i, d, _)| (i, d))
 }
 
 /// Where `p` goes when what it belongs to is moved so that `from` comes to
@@ -251,6 +264,39 @@ mod tests {
         // of two equally near, the one drawn later
         assert_eq!(nearest(&d, p(-40.0, 30.0)), Some((2, 50.0)));
         assert_eq!(nearest(&d, p(f64::NAN, 0.0)), None);
+    }
+
+    #[test]
+    fn boxes_and_typed_points_leave_out_what_is_hidden_and_what_is_locked() {
+        use crate::layer::Layer;
+        // lines level at y = 0, 10, 20 and 30, on layers 0, OFF, FROZEN and LOCKED
+        let mut d = Drawing::default();
+        for (nth, name) in ["OFF", "FROZEN", "LOCKED"].iter().enumerate() {
+            d.layers.push(Layer::new(name));
+            d.add_on(line(0.0, 10.0 * nth as f64, 50.0, 10.0 * nth as f64), nth);
+        }
+        d.add_on(line(0.0, 30.0, 50.0, 30.0), 3);
+        d.layers[1].on = false;
+        d.layers[2].frozen = true;
+        d.layers[3].locked = true;
+        for crossing in [false, true] {
+            assert_eq!(in_box(&d, p(-1.0, -1.0), p(51.0, 31.0), crossing), [0]);
+            assert_eq!(locked_in_box(&d, p(-1.0, -1.0), p(51.0, 31.0), crossing), [3]);
+        }
+        assert!(locked_in_box(&d, p(-1.0, -1.0), p(51.0, 25.0), false).is_empty());
+        // a typed point passes over the hidden lines to the nearest that is seen, locked or not
+        assert_eq!(nearest(&d, p(25.0, 12.0)), Some((0, 12.0)));
+        assert_eq!(nearest(&d, p(25.0, 22.0)), Some((3, 8.0)));
+        // half way between the two, the one that is not locked, whichever was drawn first
+        assert_eq!(nearest(&d, p(25.0, 15.0)), Some((0, 15.0)));
+        d.layers[0].locked = true;
+        d.layers[3].locked = false;
+        assert_eq!(nearest(&d, p(25.0, 15.0)), Some((3, 15.0)));
+        d.layers[0].locked = false;
+        assert_eq!(nearest(&d, p(25.0, 15.0)), Some((3, 15.0)), "neither locked: the one drawn later");
+        d.layers[0].frozen = true;
+        d.layers[3].on = false;
+        assert_eq!(nearest(&d, p(25.0, 15.0)), None);
     }
 
     #[test]

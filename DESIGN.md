@@ -24,7 +24,11 @@ script file        --script.rs-->  Event  --+-->  App  --render.rs-->  Canvas --
 |---|---|
 | `geom.rs` | points, bounding boxes, exact sine and cosine, circle and arc through three points, distance to a segment, number formatting |
 | `coords.rs` | reading a typed point: `10,20`, `@5,0`, `@50<30`, `50<30` |
-| `drawing.rs` | the drawing: a list of entities in world units (line, circle, arc, polyline), their length, area and distance from a point, picking |
+| `drawing.rs` | the drawing: a list of entities in world units (line, circle, arc, polyline), their length, area and distance from a point, the layers and which one each entity is on, picking |
+| `layer.rs` | a layer: its name, colour, lineweight, line type and whether it is on, frozen and locked; the colours that have names; what a layer name may be |
+| `props.rs` | what an object has of its own in place of its layer's colour, lineweight and line type; how it is drawn with the two put together; what a selection has of each in common; the choices a step goes round |
+| `lineweight.rs` | the lineweights there are, in millimetres; how a word is read as one, and why a whole number of pixels is not; how many pixels wide each is drawn |
+| `linetype.rs` | the line types and their patterns in drawing units; the dashes fitted to an object of a given length at a given line type scale, how they lie for `list`, and the zoom below which they are not drawn |
 | `intersect.rs` | where lines, arcs and circles meet, and where one carried on past its ends would meet another; whether an outline crosses itself |
 | `snap.rs` | object snaps: the exact end, middle, centre, intersection, perpendicular, tangent or nearest point for a mouse position, or the nearest of a kind to a typed point |
 | `track.rs` | grid snap, ortho and polar tracking: the point on the grid, level or upright from the last point, or on the guide the mouse is near |
@@ -39,9 +43,12 @@ script file        --script.rs-->  Event  --+-->  App  --render.rs-->  Canvas --
 | `listing.rs` | the text `list` prints for an entity |
 | `view.rs` | world to pixel mapping, zoom about a pixel, pan, fit, grid spacing |
 | `commands.rs` | the command line: what a typed word or a click means right now; the selection |
-| `app.rs` | everything but the window: drawing, view, commands, typed text, mouse, the selection box being dragged, layout, history scrolling |
+| `commands/props.rs` | the `properties` command and the clicks of the properties panel |
+| `commands/layers.rs` | the `layer` command, the clicks of the layer panel, and the refusal every command gives for an object on a locked layer |
+| `commands/matching.rs` | the `match` command: the layer and the properties of one object given to others, all of them or those named after `only` |
+| `app.rs` | everything but the window: drawing, view, commands, typed text, mouse, the selection box being dragged, layout, the rows of the layer panel and of the properties panel, history scrolling |
 | `history.rs` | wraps history lines to the width of the panel |
-| `canvas.rs` | a picture in memory: rectangles, smooth lines, circles and arcs, text |
+| `canvas.rs` | a picture in memory: rectangles, smooth lines, circles and arcs, solid or in a pattern of dashes, text |
 | `font.rs` | the 5x9 screen font |
 | `render.rs` | draws the whole window into a canvas |
 | `png.rs` | saves a canvas as PNG |
@@ -788,9 +795,433 @@ through the centre turned half way. That last check compares the copy
 with the original as stored (a line also end for end), which is exact for
 those two; it ends the command, since only another selection helps.
 
-**Picking.** A click picks the entity whose outline is nearest, if that is
+**Layers.** A layer is a name, a colour, a lineweight, a line type and three
+switches (`layer.rs`). The drawing keeps the layers in the order they were made,
+with `0` first and always there, the place of the current one, and for
+each entity the place of its layer.
+
+*Where the layer of an entity is kept.* In a list of its own beside
+`entities` (`Drawing::places`), not inside `Entity`. An entity stays plain
+geometry, which is what the geometry modules take and return and what
+every test builds; a layer is where it is filed. The two lists are kept in
+step by the only calls that add or take away (`Drawing::add`, `add_on`,
+`pop`, `remove_all`), which the commands use for every change of length;
+changing an entity in place, as trim and move do, leaves its layer alone
+without being told. An entity that has no number yet is on layer `0`, so a
+test that pushes straight onto `entities` still means what it meant, and
+the next `add` brings the lists into step. A test plays every script in
+`examples/` and checks after each line that every entity has its number.
+
+*What each switch does* comes down to two questions, asked of an entity by
+its place: `Drawing::seen` (its layer is on and not frozen) and
+`Drawing::open` (seen, and not locked).
+
+- Only what is seen is drawn, pointed at or snapped to. `Drawing::pick` (a
+  click), `select::nearest` (a typed point), `select::in_box`, `snap::find`
+  and `snap::nearest_of` pass over the rest, so every command that points
+  gets this from the one place it already asked. Typed points and typed
+  snap words obey it as clicks do: what is hidden is not meant.
+- Only what is open is selected or changed. A box takes open objects and
+  the report counts the locked ones it left. A click or a typed point may
+  land on a locked object, and then the command says so in one sentence
+  that names the object, its layer and the way out (`Commands::barred`)
+  and changes nothing: that tells more than `Nothing there.` about an
+  object in plain sight. `barred` is asked in the five places an object
+  comes in by pointing: the selection (`pick_one`), `fit` for trim and
+  extend, the object of `offset`, `corner_at` for fillet and chamfer, and
+  `break_pick`. Everything else acts on the selection, which cannot hold a
+  locked object: besides `pick_one`, `tidy` drops what is on a locked or
+  frozen layer, and it runs before every typed line and every act on the
+  selection, so a layer locked after its objects were selected is safe too.
+- A locked object does not stand in the way. Within reach of a click an
+  open object is taken before a locked one however much nearer the locked
+  one is; for a typed point, which has no reach, the nearest that is seen
+  is meant, and of two equally near the open one.
+- `list` only reads, so it takes a locked object and marks it.
+- Off and frozen differ in what still counts them. A layer that is off is
+  hidden and nothing more: `select all` takes its objects (and says how
+  many cannot be seen), they stay selected when it is turned off, and
+  `zoom extents` shows room for them. A frozen layer is out of the drawing
+  until thawed: nothing selects it and `Drawing::bounds` leaves it out.
+  These are the rules AutoCAD has; the point of having both is that
+  moving everything can take a hidden layer along or leave a frozen one
+  behind.
+
+*The current layer* is never off or frozen (`layer off`, `freeze` and `set`
+refuse what would make it so; a star leaves it out), so that what is drawn
+is seen. It may be locked: new shapes are added to it and are locked from
+then on, and `layer lock` says so. Refusing that would get in the way of
+the usual order, where the layer just finished is the one to lock.
+
+*Where new objects go.* What a drawing command makes is on the current
+layer. What an edit makes is on the layer of what it was made from: a
+copy, each copy of an array (the copies come back from `array.rs` as the
+selection over and over, so the k-th is on the layer of the k-th of the
+selection, counted round), an offset, the piece beyond a trim or a break,
+the sides of an exploded polyline. A joined object is in the place of the
+first of its pieces and on its layer. The arc of a fillet or the line of a
+chamfer is on the layer of its two objects if that is one layer, otherwise
+on the current one.
+
+*The command.* `layer` takes one option, what the option needs, and ends,
+so that each line of a script begins with `layer` and the options `list`
+and `delete`, which are also commands, are only ever read straight after
+it. It is not one of the settings that give the running command back: a
+layer locked or deleted under a half-finished `trim` would leave that
+command holding objects it may no longer change. `layer new` makes the
+layer as soon as it has the name and then asks for the colour, the lineweight
+and the line type as changes to it, so a name alone on a line is a whole
+command and the next line's command takes over from the questions. However
+the words are split over lines, the making is reported once, and only when
+the line it is on has been taken to its end (see below). The line type
+is asked for when the lineweight was asked for, and read from the line when it
+is there; a line that stops at the lineweight ends the command, as it did
+before there were line types, so that `layer new DIMS green 0.18` in a script
+or from habit does not leave a question behind it.
+
+*A refused line changes nothing.* The words of a line are handled one at
+a time, and each does its work as it is read, so `layer new OLD red 2`
+had made OLD, red, before the 2 was refused, and a script that went on
+used a layer its author never got. Now `Commands::submit` takes a copy of
+how the objects are filed (`Drawing::filing`: the layers, the current one,
+each object's layer and what it has of its own, the line type scale)
+when a line begins in `layer` or `properties`, or when the first of
+`layer`, `properties` and `ltscale` starts on it, and puts it back
+(`Commands::put_back`) if a later word of the line is refused, or if a
+word is left over when the command has ended that is not another command.
+The selection and `layer panel` go back with it, what was said of the
+changes is taken out of the history, the prompt is the one the line began
+at, and the complaint ends with what was undone. Checking each line before
+doing anything would have needed every option to be written twice, once to
+check and once to do; putting back needs nothing of the options, so one
+added later cannot forget it. The copy is the lists of places and of
+properties, not the shapes: these commands change no shape, and a command
+that does ends the keeping (`Commands::start`), so a line that goes on to
+draw keeps what `layer` did before it. Two filings are equal only if
+nothing differs, which is what tells a line that changed nothing (its
+complaint is left as it was, and the question is asked again) from one
+that has to be taken back. It stops at these three commands on purpose.
+A line of points is not one change but several, each valid when it was
+given, and a command that draws or edits keeps what it did before a wrong
+word: the word is said to be no point, the same question is asked again,
+and the sides already drawn stay. That was asked about and settled so: it
+is what a drafter used to AutoCAD expects of a typing mistake half way
+round an outline, and taking the outline back would make every mistake
+cost the whole line.
+
+*Renaming and deleting.* A layer is deleted only when nothing is on it,
+and `layer delete NAME OTHER` makes that so first: the objects of NAME go
+on OTHER and then NAME goes. Deleting the objects with the layer was not
+considered: a layer is a way of drawing things, and taking a way of
+drawing out of the list should not take the things. Typed without OTHER
+it is refused, and says what to type, since a script that deletes a layer
+it thinks is empty has to be told when it is not; clicked in the panel it
+asks instead, because there the next click can answer. The word after the
+name is the other layer unless another command starts there, which is
+known by looking one word ahead (`Commands::next_word`), so `layer delete
+A NOPE` complains of NOPE as a layer and not as a command. A locked layer
+neither takes objects nor gives them up, by the rule `layer put` already
+had: what is on a locked layer is not changed, and the layer it is on is
+part of it. A frozen or hidden one does both, and the report says what
+came into view or went out of it. The objects keep what they have of
+their own.
+
+*The layer of an object.* `layer set` reads a point where it reads a
+name, and takes the layer of the nearest object that is seen, as `select`
+takes the nearest for a typed point; a click takes the object under the
+mouse, as `list` does, locked or not, since nothing is changed in it. A
+name cannot hold a comma, `<` or `@`, so a point is never mistaken for
+one. It was put in `layer set` and not made a command of its own because
+it answers the same question, which layer, and so the panel's rows, a
+typed name, a typed point and a click are four answers to one prompt.
+
+*The panel.* A column at the right of the drawing area, drawn by
+`render.rs` from `App::layer_rows`, which is also what a click is tested
+against, so a row is clicked where it is drawn. A click becomes the typed
+line it stands for (`Commands::layer_click` submits `layer off HIDDEN`):
+one path for the mouse, the keyboard and a script, and the history shows
+what the click did. It is shown when the drawing has a layer besides `0`
+(or as `layer panel` says), and then the status bar names the current
+layer and `list` names each object's. A drawing with no layers of its own
+therefore looks, lists and scripts exactly as it did before there were
+layers: no existing script, picture or pixel in a test moved. When the
+panel comes or goes the view's centre is shifted by half the change in
+width, so the drawing stays where it is on the screen and the panel
+covers or uncovers its right-hand part. A window narrower than twice the
+panel keeps all its width for the drawing.
+
+*Its buttons.* Rename, Delete and Set by object are one row at the foot of
+the panel (`App::layer_buttons`), which costs the rows one layer and moves
+none of them: a mark more in every row would have made the panel 48
+pixels wider and moved the drawing area of every picture and every click
+script. A button types `layer rename`, `layer delete` or `layer set` and
+leaves the command asking for a name, and while `layer` asks for a name a
+click anywhere in a row is that name (`Commands::layer_click`), the lamp
+and the padlock included: with a question standing, the row is being
+pointed at, not switched. So there is no state in the panel itself, no
+row that is "selected"; what is lit is whatever the command line is
+asking, and Escape, Enter and typing behave as they do for the typed
+command. A second click on the lit button is Escape.
+
+*Lineweight* is in millimetres, one of the 21 values drafting uses from
+0.13 to 2.11 (`lineweight.rs`), kept in hundredths so that two of them are
+equal or not without rounding. It replaced a width in pixels, 1 to 8,
+which said nothing about the drawing: a weight is what a plotter and
+another program read, and a pixel is neither. Only listed values are
+taken. A free number would be easier to type and would let 0.26 and 0.25
+sit side by side in one drawing as two weights nobody meant.
+
+*A whole number is refused,* from 1 to 8 with no decimal point and no
+`mm`, though 1 and 2 are on the list. That is how a width in pixels was
+typed, in every script written before, and `layer new OUTLINE white 2`
+must not turn into an outline of two millimetres without a word. So one
+and two millimetres are written `1.0` or `1mm`, the refusal says so, and
+it names the list. The line is refused as a whole, so an old line makes no
+layer: the script ends with exit status 1 and the line to change, and
+every later line that names the layer says there is none, which is the
+truth. The word `width` is still read where `lineweight` is, since it
+is the number that was wrong and not the word.
+
+*On the screen* a line is 4 pixels wide for each millimetre at any zoom
+(`Lineweight::pixels`), and not under 1: 0.25 mm is one pixel and 0.5 two,
+which is what the plate's thin and thick lines were in pixels, so its
+pictures did not change. The width is not rounded to whole pixels: the
+renderer smooths a part of a pixel, and 0.35 at 1.4 pixels is a little
+heavier than 0.25, where rounding would make the two the same and 0.4
+suddenly twice 0.35. Everything lighter than 0.25 is one pixel, since
+under that a line breaks up. A weight is not scaled with the zoom: there
+is no paper yet, and a line that grew with the view would hide what is
+beside it when zoomed in.
+
+*`lwdisplay`* turns that off: every line one pixel, whatever its weight
+(`Commands::drawn_width`, which is all the renderer asks). It is a
+setting of the view, kept with ortho and the snaps and not in the
+drawing, and typed while a command runs it leaves the command going. The
+samples in the layer panel and the properties panel keep their weights
+while it is off: with the drawing thin, they are where the weights can
+still be told apart. A selected or marked object is drawn one pixel wider
+than it is drawn otherwise, so it shows on a heavy line as it does on a
+light one. A colour too dark to show on the background is refused.
+
+**Line types.** A layer is continuous, hidden (dashes) or center (a long
+dash and a short one in turn), and its lines, arcs, circles and polylines
+are drawn so (`linetype.rs`). The type belongs to the layer, like colour
+and width: one place to change how every hidden edge looks.
+
+*The pattern is in drawing units, times a scale.* A hidden line's dashes
+are 6 units and its gaps 3, a centre line's long dashes 15 and its short
+ones and gaps 3, multiplied by the line type scale of the drawing
+(`Drawing::ltscale`, set by `ltscale`) and by the object's own
+(`Own::scale`, set by `properties scale`). The first version measured the
+pattern in pixels, so that it never closed up or stretched, and its dashes
+slid along the object and changed in number with every step of the wheel.
+That is wrong for a drawing: a dash is part of it, like the line it
+breaks, and a hidden edge has to show the same dashes whatever it is seen
+through. So the dashes of an object depend on its length, its line type
+and the two scales, and on nothing of the view (`LineType::fit`, in units
+of the pattern; `LineType::on_screen` multiplies by the zoom at the end).
+Panning does not move them either: the pattern is measured from the
+object's own start, and `Canvas::line` clips a long line to the picture
+first and keeps how much it left off. The proportions are those the pixel
+patterns had: a hidden dash twice its gap, a centre line's long dash five
+times its short one. The sizes suit a drawing a few hundred units across,
+like the 200 unit plate of the examples, where a hidden edge a hundred
+units long has about a dozen dashes; one in metres or in thousands of
+units wants another scale.
+
+*Two scales, and they multiply.* The drawing's is for the size of the
+drawing; an object's is for the one centre line that is too short for the
+pattern everything else has. An object's scale is kept with what else is
+its own, so a copy has it, and 1 is stored as none: it is not a layer's to
+give, so there is no `bylayer` for it, and a layer has no scale. A scale
+is more than 0, and between a millionth and a million so that the product
+with a zoom stays a number; nothing, less than nothing and words are
+refused, by `ltscale` and by `properties scale` in the same sentence.
+`ltscale` is a setting, like `snap`: typed while a command runs, the
+command carries on.
+
+*From too far off, unbroken.* What the pixel pattern bought was that a
+dashed line never closed up. In units it does, so an object is drawn whole
+once its shortest dash or gap would be under 2 pixels (`least_on_screen`):
+that is the least that shows as a gap once the ends of the dashes are
+smoothed, and under it a row of dashes is a gray smear that reads as
+neither. Each object is judged by its own fitted pattern, so objects do
+not all change at one zoom, and the change is a jump, not a fade. `list`
+gives the zoom for the object it lists, since it cannot be read off the
+drawing. From close to nothing is done: one dash across the window is the
+drawing as it is.
+
+*It is fitted to each object* (`LineType::fit`, from the object's length
+in units of the pattern): scaled a little so that the length takes a whole
+number of rounds, and for an open object one dash more, so it begins and
+ends with a whole dash. Leftovers at the ends are what make dashed
+drawings look careless: a line that stops in a gap looks shorter than it
+is, and two centre lines must cross in a dash, which they do when each is
+whole dashes and gaps either side of its middle. The number of rounds is
+the one that changes the size by the smaller factor, not the nearer whole
+number, which would stretch more readily than shrink; from two rounds up
+the size stays within a fifth of what the pattern says. A circle or a
+closed polyline takes whole rounds and begins half way along a dash, so it
+closes without a seam and the first vertex is drawn from both sides. So
+the dashes of an object are about what the scale says and not exactly:
+doubling the scale gives about half as many, about twice as long.
+
+*Short objects.* Below one round and a dash the pattern is shrunk, down to
+a third. Under that a centre line still keeps its short dash and its gaps
+at a third and takes the length out of its two end dashes, down to twice a
+gap each: the crosses on small holes are the centre lines that matter
+most, and at a scale that suits the rest of a drawing they would
+otherwise be the first to be drawn whole. Shorter than that the object is
+unbroken at any zoom. This is where the pattern does not follow the scale:
+a short object at a large scale has smaller dashes than the scale says,
+and that was kept because the other choice, an edge that is hidden but
+drawn whole, says something false about the part. Their smaller gaps do
+close up sooner as the view goes out.
+
+*A polyline has one pattern*, laid along all of it: each side is drawn
+with the pattern begun where the side before left off (`Dash::phase`). A
+side that is an arc is drawn counterclockwise whichever way the outline
+goes round it, so for one that turns right the pattern is laid from its
+far end (`Dash::back`). Round the start of an arc the pattern is that of
+just before the start, so a dash that reaches a corner from the side
+before is met there. The other choice, a pattern of its own on each side,
+puts a dash on every corner but breaks the rhythm at each one and leaves
+short sides solid; running on was asked for, and it is what makes a slot
+or a rounded outline read as one line. A corner may fall in a gap.
+
+*A heavy line* has the pattern any other has: its width is pixels on the
+screen and the pattern is the drawing's. Its gaps have to be half the
+width it is drawn with before it is drawn in dashes, or they would be
+nicks in it; with lineweights not shown it is one pixel wide and goes as
+a light line does. The
+samples in the two panels are not objects of the drawing: they are drawn
+at two pixels a unit of the pattern whatever the zoom and the scales
+(`LineType::sample`), a quarter longer for each pixel of width. Selected
+and marked objects are
+drawn over the same dashes, so the selection does not hide the line type.
+Picking and snapping know nothing of dashes: a gap is part of the object.
+The rubber band keeps its own even dashes, begun again on each side.
+
+**Properties.** An object takes its colour, its lineweight and its line type
+from its layer unless it has one of its own (`props::Own`, three options,
+`None` for the layer's, and a fourth for its line type scale, `None` for
+1). `Drawing::look` puts the two together, with the drawing's line type
+scale times the object's, and it is the only thing `render.rs` asks, so
+nothing drawn can forget one of them.
+
+*Where it is kept.* In a third list beside `entities` and the layers'
+places (`Drawing::owns`), for the reason the layer is: an entity stays
+plain geometry. The same four calls keep it in step, and an entity with no
+entry has nothing of its own. What is made from an object is filed as the
+object is, layer and own together (`Drawing::add_like`, or `filed` and
+`add_filed` where the copies are made after the originals may have moved):
+a red line copied or arrayed gives red lines. The piece of a fillet or a
+chamfer takes what its two objects both have the same
+(`Own::shared_with`), by the rule that already chose its layer.
+
+*`bylayer` is a value, not the absence of one.* A selection where every
+object takes its layer's colour has one value for colour, `bylayer`, even
+if the layers are of different colours; it varies only when some objects
+have a colour of their own and some do not, or have different ones. That
+is what can be set, so that is what is compared. What the objects look
+like is a second question (`Summary::look_color` and the others), and the
+panel answers it with the sample: a patch of red beside `varies` says the
+objects are all drawn red though they come by it differently, and no
+sample beside `bylayer` says their layers differ.
+
+*The command* acts on the selection, as `move` does, through the same
+choosing when there is none (`Edit::Properties`), so a locked object is
+refused there in the sentence every command uses. One thing to change, its
+value, and it ends: each line of a script is whole, as with `layer`. A
+value that is none is refused and asked for again; it is an error, so a
+script stops there with exit status 1.
+
+*A locked layer takes nothing.* `properties layer` and `layer put` are one
+function (`Commands::put_selection`), and it refuses a locked layer. Until
+now `layer put` allowed it and dropped the objects from the selection:
+that changed what was on a layer that is locked so that it is not changed.
+New shapes still land on a current layer that is locked; that was left as
+it is, since it is how an outline is finished and then locked. A layer
+that is off or frozen still takes what is put on it, with the report
+saying that it is now hidden.
+
+*The panel* is the foot of the layer panel's column, shown with it, and
+its rows are worked out once (`App::prop_rows`) for drawing and for
+clicks alike. A click is the typed line it stands for
+(`Commands::prop_click`), as in the layer panel: one path, and the history
+says what happened. There are no fields to type in, so a value is changed
+by stepping: the arrowheads go round the choices (`props::choices`), and a
+click on the value itself asks at the command line for what stepping
+cannot reach. A line type scale has no list to go round, so its
+arrowheads double and halve it (`props::step_scale`), which reaches the
+scales that are wanted in a few clicks from 1. Stepping the layer passes over layers that are off, frozen
+or locked: a step onto one would be refused or would hide the selection,
+and the next click would then have nothing to act on. The panel is not
+shown on its own when the layer panel is not: appearing with a selection
+would move the drawing area under the mouse in the middle of selecting,
+and would change every picture and click script made before it.
+
+*What is not there.* A selected object is drawn in the colour of the
+selection, so a change of colour shows in the patch and not in the
+drawing until the object is let go of. Drawing the selection as a rim
+round the object's own colour would show it; that changes how every
+selection looks, and was left for its own piece of work.
+
+**Matching.** `match` gives objects the layer of another one and what
+that one has of its own (`commands/matching.rs`). It is `properties` done
+five times with the values read from an object, and the name `matchprop`
+is read for those who type it from habit; `match` is the name because the
+third line of `help` had room for no more.
+
+*Source first, then targets, one at a time.* The command points at
+objects the way `trim` and `offset` do, by a click or a typed point, and
+keeps asking until Enter, with `undo` for the last one. It does not act
+on the selection, as `properties` does: the selection would have to be
+made before the source is known, and the source is the thing most likely
+to be in it by mistake. A typed point takes the nearest object however
+far, as `select` does, and a click the one under the mouse.
+
+*What is copied is the setting, not the look.* A target gets the source's
+`Own`, field by field, and its layer; `bylayer` is copied as `bylayer`.
+With all five copied the target is filed exactly as the source is, so it
+is drawn exactly as the source is, whatever the layers do later. With
+some of them copied and not the layer, `bylayer` can come to something
+else on the target's layer. Copying the look instead (the colour the
+source is drawn in, as the target's own) would make `only color` do what
+the word suggests, but it would also turn every `bylayer` into a fixed
+value that no longer follows its layer, quietly, and would differ from
+the program this is modelled on. So the setting is copied, and the report
+says what `bylayer` comes to where the layers differ (`line type bylayer
+(continuous on DIMS)`).
+
+*Only some.* `only` and a list of names, ended by the first word that is
+not a name, so that one line can say what to copy and go straight on to
+the points (`match 16,56 only color type 100,-20`). Typed alone it asks
+and takes names until Enter. It is a setting of the command and not of
+the program: the next `match` copies everything again, so a script does
+not depend on what was typed before it.
+
+*Locks.* The source is read, and reading is what a locked layer allows,
+so a locked source is taken and the mouse marks it. A target is changed,
+so a locked target is refused by `Commands::barred`, like every other
+change. That leaves a target sent onto a locked layer by a locked
+source. `properties layer` and `layer put` refuse a locked layer, on the
+rule that a locked layer takes nothing. Here the layer is copied and the
+target ends up locked, because the request was that the targets take the
+source's layer and that a locked source is fine, and because a match
+that silently left the layer out would not look like its source. The two
+differ, then, and it is said at both ends: when the source is picked,
+and when a target lands on the locked layer. `undo` does not ask about
+the lock, since it only takes back what this run of the command did.
+
+*It is an edit, not a setting.* A wrong word in the middle of a line is
+refused and what the line did before it stays, as with `trim`; the
+keeping that `layer` and `properties` have ends when `match` starts.
+
+**Picking.** A click picks the entity whose outline is nearest among those
+that are seen, if that is
 within 4 pixels times the text scale (8 pixels by default); of two equally
-near, the one drawn later. The inside of a circle or closed polyline is empty
+near, the one drawn later; one on a locked layer only if no other is in reach. The inside of a circle or closed polyline is empty
 space. The distance is measured exactly: to the segment, to the circle, to
 the swept part of an arc or its nearer end.
 
@@ -853,7 +1284,10 @@ a typed length goes the way a `!move` left the mouse pointing, since they
 are the same `Event`s; both depend on the view, so a script that uses them
 sets the view first. The same goes for selecting: `select` with typed
 corners or points takes the same objects at any zoom, a `!click` or a box
-from `!press` to `!release` takes what is under those pixels.
+from `!press` to `!release` takes what is under those pixels. A `!click`
+on a row of the layer panel is a click on that row, whose place depends on
+the size of the window and of the text; `layer` typed does the same at any
+size.
 
 Script mode opens the real window, ignores real keys and mouse while the
 script runs, saves the picture named by `--shot` and exits: status 0, or 1 if
@@ -987,7 +1421,96 @@ copies of a key, and a circle carried by its centre against a turned one;
 each refusal; 2000 random closed runs of lines, every copy of which has
 to be closed bit for bit; the command through its prompts, defaults,
 snaps, clicks and refusals; and the three example scripts, the typed one
-at three zooms. Thirty-two tests in `tests/window.rs` open the real window under
+at three zooms. For layers: the bookkeeping (an entity added, popped, taken
+out, put on another layer, a layer deleted from the middle of the list,
+entities pushed past it); what is seen and what is open; `pick`, a box and
+a typed point against layers that are off, frozen and locked; every option
+of `layer` with its report and its refusals, word by word and all on one
+line; fifteen lines of `layer`, `properties` and `ltscale` that each end
+in a word too many, two commands on one line among them, and lines
+refused in the middle, each with the filing of the drawing, the selection
+and the prompt compared before and after, beside the lines that change
+nothing and keep their old complaint and the line that is right to its
+end; a layer deleted into another with objects that have something of
+their own, from a frozen layer, onto one that is off and one that is
+frozen, and every refusal of it; the rows of the panel answering the
+questions of rename, delete and off, with the lamp and the padlock
+clicked and not switched; the layer of an object by a typed point on it
+and off it, by a click, on a locked layer and on a hidden one; the
+buttons' places under the rows in a tall window and a low one, their
+clicks, and their boxes and labels in the drawn picture, lit and not;
+all twelve commands that select or change, pointed at a locked
+object by a typed point and by a click, each refused in the same sentence
+with the drawing compared before and after; the layer of what each edit
+makes; snaps onto locked layers and past hidden ones, typed and clicked;
+`zoom extents` with layers off and frozen; the panel's rows, its clicks,
+its scrolling and its coming and going with the drawing held still; the
+colours, lineweights and marks in the drawn picture; and every script in
+`examples/` played with the two lists checked to be in step after each
+line. For line types: the dashes fitted to lengths from nothing to a
+million million rounds, with the size of the pattern and the whole number
+of rounds checked at each; the same dashes, to a tenth of a unit, for an
+object at zooms from 0.75 to a million pixels a unit; fewer and longer
+ones at a larger scale, and none on an object too short for the scale; the
+zoom below which each is drawn whole, for a short object and a wide line
+too, and nothing odd at the ends of what a scale and a zoom can be; a
+pattern taken up part way and laid from the far end, on a line and on an
+arc; in the drawn picture, the dashes and gaps of a hidden and of a centre
+line counted pixel by pixel; a line of 200 units with its 23 dashes
+counted at five zooms that show all of it, and looked at in the middle of
+a dash and of a gap up to the closest view there is; the same line whole
+just below 0.68 pixels a unit and in dashes just above, sooner when it is
+6 pixels wide and later at a scale of 4; two lines at the drawing's scale
+and at one of their own; polylines with sharp corners, with an arc side
+that turns left and one that turns right, open and closed, at four zooms
+each, walked a quarter of a pixel at a time against the one pattern
+fitted to their whole length (each of these fails if the pattern is begun
+again on a side, or laid along an arc from the wrong end); a polyline and
+the same drawn from its other end, compared pixel for pixel; whole dashes
+round a circle and at both ends of an arc; a pan, which moves the dashes
+with the line; selected and marked objects over the same dashes; the
+samples in the panel; `layer type` with every refusal; and `ltscale`
+through its prompt, as a setting in the middle of another command, with
+what `list` then says of a broken line and every refusal. For
+properties: what an object has of its own through adding, popping, taking
+out and moving to another layer; what a selection has in common, with
+layers that give the same and layers that do not; each choice of each
+property stepped forwards and back, from `varies` and from a lineweight
+in the middle of the list; the command through its prompts, with every report word by
+word and every refusal (a locked layer by `properties layer` and by `layer
+put`, a locked object, colours, line types, lineweights and line type
+scales that are none, a width in pixels), each leaving the drawing as it was; a line type scale of
+its own given, multiplied with the drawing's, stepped by the arrowheads to
+the most it can be, taken along by a copy and given back with 1; what a copy, an array, an offset, a
+break and a fillet give what they make; in the drawn picture, an object
+in its own colour, lineweight and line type against its layer's and back, and
+the panel with nothing, one object and two that differ selected: the
+brightness of each value, the arrowheads and which way they point, and
+each sample or its absence; clicks on every part of every row; and the
+two example scripts played after the plate. For lineweights: the list,
+each of its values read with and without `mm` and with more or fewer
+decimals, numbers beside the list, and every whole number from 1 to 8
+refused with what it says; the pixels each is drawn with, none under one
+and no two alike from 0.25 up; `layer new` and `layer lineweight` with a
+weight, a width in pixels and a number off the list, each leaving the
+layer as it was; `lwdisplay` through its prompt and in the middle of
+another command; in the drawn picture, a line of 1 mm four pixels wide,
+one pixel with lineweights not shown and eight at 2 mm when they are
+shown again, with the sample in the panel the same throughout; and the
+zoom below which a heavy dashed line is drawn whole, shown and not. For
+matching: a target filed exactly as its source after a full match, and
+drawn the same; each of the five copied alone and in groups, with the
+rest of the target compared before and after; `only` on the line, alone
+over several lines, before the source, ended by a point, by a wrong word,
+by Enter with nothing named and by a click; `bylayer` copied as `bylayer`
+onto another layer, with the colour that then comes out; a locked target
+refused by a typed point and by a click with the filing unchanged, a
+locked source read, and a target that follows it onto the locked layer
+and out of the selection; `undo` back through three changes in order;
+what the mouse marks at each step; a wrong word that leaves the earlier
+targets changed; and a point that is none after two sides of a line,
+which leaves both sides and asks again. Forty-six
+tests are in `tests/window.rs`, and forty-one of them open the real window under
 `xvfb-run`: the example
 scripts end to end (for `examples/list.cmd`, every line it prints, and that
 the picture changes only where the slot is marked; `examples/snaps.cmd` at
@@ -1018,7 +1541,45 @@ the marked quarter of the circle in its picture; `examples/array.cmd` at
 two zooms, with every line it lists; `examples/array-refused.cmd`, with
 its ten refusals, its exit status and the drawing listed the same before
 and after; `examples/array-clicks.cmd`, with what it says and the three
-dashed copies in its picture), a
+dashed copies in its picture; `examples/layers.cmd`, with what it says of
+its six layers and, in its picture, each layer's colour in the drawing
+area, the dashes of the centre lines and of the two sides of the groove,
+none of the layer that is off or the one that is frozen, and the lamps,
+the snowflake, the padlock and the sample lines of the panel, two of them
+in dashes; `examples/layers-far.cmd` and `examples/layers-close.cmd` after
+it, where the dashes of the same centre line and the same groove are
+measured in the three pictures and are the same ones, three tenths as
+long from far off and 5.4 times as long from close to, with the crosses
+on the holes whole from far off; `examples/ltscale.cmd` after it, with
+what `list` says of the hidden edges at 1 and at 2 and their dashes twice
+as long in its picture; `examples/ltscale-own.cmd` after that, where the
+groove alone has the dashes it had at 1; `examples/ltscale-refused.cmd`,
+with its nine refusals, its exit status and both scales as they were;
+`examples/lwdisplay.cmd` after the plate, where the outline is one full
+row of white between two half covered ones with lineweights shown and one
+row alone without, the lines that were one pixel wide are the same pixel
+for pixel, and the panel's sample of the outline is unchanged;
+`examples/lineweight-refused.cmd`, with its nine refusals, its exit status,
+no layer OLD and the layers listed as they were;
+`examples/layers-housekeeping.cmd` after the plate, with its fourteen
+refusals by line number, its exit status, the six layers it lists and, in
+its picture, the hatching in yellow where there was none, the outline and
+the dimensions pixel for pixel as they were, six rows, five lamps, no
+snowflake and the fifth row marked;
+`examples/match.cmd` after the plate and `examples/properties.cmd`, with
+its one refusal by line number, its exit status, what `properties` says
+of the two centre lines, the layers it lists and, in its picture, the
+dimension line red from end to end where it was green, both centre lines
+with two thirds of their length drawn where three quarters were, and the
+layer panel the same to the pixel;
+`examples/layers-locked.cmd` after it, with its six refusals, its exit
+status, the outline listed the same before and after and the snaps that
+still land on it; `examples/properties.cmd` after the plate, with what it
+says, the panel in its picture and, in a second picture taken after
+letting go, the hatching counted by colour: three gray lines, two yellow
+dashed and one red dashed; `examples/properties-refused.cmd`, with its ten
+refusals, its exit status and the line listed the same before and after),
+a
 script with
 mistakes, a script of refused shapes whose picture must not change,
 `tests/drive_select.sh`, where `xdotool` clicks an object, Shift-clicks it,
@@ -1042,17 +1603,113 @@ to end (the screen is checked for the marked piece),
 `tests/drive_array.sh`, where `xdotool` selects a hole with a click, gives
 the centre of the flange with a click, types 6 and takes the rest with the
 right button, then carries a key round unturned by a clicked corner (the
-screen is checked for the three dashed copies), and
+screen is checked for the three dashed copies),
+`tests/drive_layers.sh`, where `xdotool` clicks names in the layer panel to
+choose the layer for a circle and a line, is refused the lamp of the
+current layer, turns a layer off and on, locks it, is refused a click on
+its circle, deletes the line and freezes the layer (the screen is checked
+for each layer's colour, for the layer that is off and for the marks of
+the panel),
+`tests/drive_layer_buttons.sh`, where `xdotool` clicks Rename and the lamp
+of a layer and types its new name, clicks Delete and an empty layer,
+Delete and a layer with a line on it and then the layer the line goes on,
+Delete and layer 0, which is refused, and Set by object and the line (the
+screen is checked for the lit button while the question stands, for the
+lamps of the layers that are left, and for the line, green and one wide
+before, red and two wide after),
+`tests/drive_match.sh`, where `xdotool` types `match`, clicks an orange
+circle to copy from and a green line to change, types `only color` and
+clicks a white line, clicks a locked line, which is refused, and ends
+with the right button (the screen is checked for the circle and the line
+under the mouse being marked, and for the green line orange and two wide
+and the white line orange and one wide afterwards),
+`tests/drive_props.sh`, where `xdotool` selects a line by a click and, by
+clicks on the arrowheads of the properties panel, puts it on another
+layer and gives it a colour, a lineweight and a line type scale of its own, clicks on the value of
+its line type and types the answer, then selects it together with a
+circle and steps their colour from `varies` (the screen is checked for
+the panel with one object, with none and with two that differ, and for
+the line red, eight wide and whole on a layer that is green, one wide and
+dashed), and
 `tests/drive_window.sh`, where `xdotool` types, clicks, scrolls and drags,
 snaps a click onto the corner of a rectangle, types a length with the mouse
 on a polar guide, lists a circle by a click and scrolls the history with
 PageUp and the wheel; the snapshot is compared with the X server's copy of
 the window, and the screen is checked for the rubber band, the snap marker,
-the polar guide, the marked circle and the scrolled history. Those thirty-two need
+the polar guide, the marked circle and the scrolled history. Those forty-one need
 `xvfb-run`, `xdotool`, `xwd` and ImageMagick.
 
 ## Known limits
 
+- A lineweight is drawn 4 pixels to the millimetre at any zoom and any
+  size of screen: there is no paper yet, and no setting for how heavy the
+  weights look. Everything from 0.13 to 0.25 mm is one pixel wide and
+  cannot be told apart in the drawing. `lwdisplay` has no button: it is
+  typed. The dashes of a line type are drawing units, with no size in
+  millimetres either.
+- The properties panel is shown only with the layer panel, so in a drawing
+  with no layer besides `0` the typed command is the way, or `layer panel
+  on`. A selected object is drawn in the colour of the selection, so its
+  own colour is seen in the panel's patch and, in the drawing, once it is
+  let go of. Stepping the layer in the panel moves the selection to each
+  layer passed on the way. Nothing a `properties` or a `layer` line does
+  can be undone but by doing the opposite; a deleted layer is made again
+  with `layer new` and its objects put back on it by hand.
+- A refused line changes nothing only for `layer`, `properties` and
+  `ltscale`. A command that draws or edits keeps what it did before a
+  wrong word on the same line, on purpose: `line 0,0 10,0 nowhere` has
+  drawn the line, `circle 0,0 5 extra` the circle, and `match` has changed
+  the objects before the wrong word.
+- `match` takes its targets one at a time: there is no window or crossing
+  box for them, and it does not act on the selection. It copies what the
+  source has, so `only color` from an object that is `bylayer` gives
+  `bylayer`, which on another layer is another colour. Copied from an
+  object on a locked layer, the target lands on that layer and is locked,
+  where `properties layer` and `layer put` refuse a locked layer. What
+  is copied is asked for anew by every `match`; it is not remembered.
+  There is no button for it in a panel.
+- `layer delete` moves the objects of one layer to one other; they cannot
+  be shared out, and several layers cannot be deleted in one line. A typed
+  point after `layer set` takes the nearest object however far off it is,
+  and says how far.
+- There are three line types, and a layer has no line type scale of its
+  own. An object goes from dashes to whole at one zoom, with no fading
+  between, and the objects of a drawing do not all go at the same zoom.
+  Seen from very close, one dash or one gap can fill the window, and in a
+  gap nothing shows that an object is there. The dashes of an object are
+  fitted to it, so they are about the size the scale says and not exactly;
+  an object too short for the scale has smaller ones, down to a third,
+  before it is drawn whole. A corner of a dashed polyline can fall in a
+  gap. The line type scale is not saved, like the rest of the drawing.
+- Where a straight side of a polyline meets an arc side, the two can be up
+  to half a pixel apart on the screen: level and upright lines are moved
+  onto whole pixels to stay sharp and arcs are not. It was so before line
+  types; a dash that runs through such a join shows it more than a solid
+  line did.
+- Layers are not saved, like the rest of the drawing: a script is the only
+  way to make them again.
+- A locked object cannot be a boundary for `trim` or `extend`, since the
+  boundaries are the selection and the selection never holds a locked
+  object. To trim against a locked outline, unlock it, trim, lock it again.
+- `layer` ends the command it is typed in, and so does a click in the
+  layer panel: the current layer cannot be changed between two points of a
+  line. There is no undo for a `layer` change other than the opposite one.
+- A layer's colour can be one the program uses for a mark of its own: the
+  rubber band is a yellow, what a click would pick a light blue, the
+  selection an orange, a snap marker a pink, a polar guide a green. Those
+  marks are wider or dashed, but a layer in the same colour is harder to
+  tell from them.
+- `select all` takes objects on layers that are off, and they can then be
+  moved or deleted unseen; the report says how many there are. Objects on
+  a layer that is off also still act as boundaries or join if they were
+  selected that way.
+- The layer panel has a fixed width with room for the longest name, takes
+  that width from the drawing area, and is not shown in a window less than
+  twice as wide. Its rows are in the order the layers were made; they
+  cannot be sorted or dragged, and a layer cannot be made or recoloured
+  there, only by `layer`. A layer is renamed there by a click on Rename
+  and on its row, but the new name is typed at the command line; there is
+  no box to type in beside the row.
 - A drawing cannot be saved or opened yet; a script is the only way to
   rebuild one. `quit` and the close button do not ask first.
 - Every change redraws the whole window. Measured when the first window was
@@ -1182,7 +1839,7 @@ the polar guide, the marked circle and the scrolled history. Those thirty-two ne
 ## What comes next
 
 See `FEATURES.md`. The order planned: undo for everything, the rest of
-editing (rotate, mirror, scale), layers, dimensions and text, then DXF
-and printing. Entities stay a plain enum in `drawing.rs`; undo will replace
+editing (rotate, mirror, scale), dimensions and
+text, then DXF and printing. Entities stay a plain enum in `drawing.rs`; undo will replace
 the bookkeeping `line` and `polyline` do for themselves, and has to restore
 the selection along with the drawing.
